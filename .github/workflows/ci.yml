@@ -41,28 +41,38 @@ jobs:
         run: .github/scripts/check.sh
 
   smoke:
-    name: Smoke (${{ matrix.os }}, Node ${{ matrix.node }})
+    name: Smoke (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: ['22.15.0', '24']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ matrix.node }}
-
       - name: Install zsh and fish on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh fish
 
-      - name: Run OS, Node, and shell hook smoke tests
+      - name: Setup Node 22.15.0
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.15.0'
+
+      - name: Run smoke tests on Node 22.15.0
+        env:
+          REQUIRE_ALL_SHELLS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: node .github/scripts/smoke-os-shells.mjs
+
+      - name: Setup Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Run smoke tests on Node 24
         env:
           REQUIRE_ALL_SHELLS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: node .github/scripts/smoke-os-shells.mjs
