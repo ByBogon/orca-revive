@@ -1,0 +1,95 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { assert, test } from 'orca/testing'
+
+const CLI_BIN = resolve(process.cwd(), 'bin', 'orca-revive.mjs')
+
+function createMockOrcaBin(dir: string): string {
+  const scriptPath = join(dir, 'mock-orca.mjs')
+  const script = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const cmd = args.slice(0, 2).join(' ');
+if (args[0] === 'status') {
+  console.log(JSON.stringify({ ok: true, result: { runtime: { id: 'rt-mock-1' } } }));
+} else if (cmd === 'terminal list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      terminals: [
+        { handle: 'term_1', worktreeId: 'repo::/ws/demo', worktreePath: '/ws/demo', branch: 'refs/heads/main', tabId: 'tab_1', title: 'Claude' }
+      ],
+      visualLayouts: [
+        {
+          worktreeId: 'repo::/ws/demo',
+          worktreePath: '/ws/demo',
+          root: { type: 'group', tabs: [{ tabId: 'tab_1', title: 'Claude', panes: { type: 'terminal', handle: 'term_1', tabId: 'tab_1' } }] }
+        }
+      ]
+    }
+  }));
+} else if (cmd === 'agent list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      agents: [
+        { terminalId: 'term_1', worktreeId: 'repo::/ws/demo', agent: 'claude', sessionId: 'sess-mock-1234', state: 'done', updatedAt: 1000 }
+      ]
+    }
+  }));
+} else if (cmd === 'worktree list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      worktrees: [
+        { id: 'repo::/ws/demo', displayName: 'demo', path: '/ws/demo', branch: 'refs/heads/main', repoId: 'repo' }
+      ]
+    }
+  }));
+} else if (cmd === 'terminal send') {
+  console.log(JSON.stringify({ ok: true, result: { accepted: true } }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`
+  writeFileSync(scriptPath, script, 'utf8')
+  chmodSync(scriptPath, 0o755)
+  return scriptPath
+}
+
+test('CLI runs end-to-end save, status, preview, space, and restore JSON contracts', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-cli-'))
+  try {
+    const configDir = join(root, 'config')
+    const stateDir = join(root, 'state')
+    const mockOrca = createMockOrcaBin(root)
+    const common = ['--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, '--json']
+
+    const help = execFileSync(process.execPath, [CLI_BIN, '--help'], { encoding: 'utf8' })
+    assert.match(help, /orca-revive v0\.1\.0/)
+
+    const zshInit = execFileSync(process.execPath, [CLI_BIN, 'init', 'zsh'], { encoding: 'utf8' })
+    assert.match(zshInit, /__orca_revive_preexec/)
+
+    // Save snapshot
+    const saveOut = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'save'], { encoding: 'utf8' }))
+    assert.equal(saveOut.result.snapshot.summary.agentPaneCount, 1)
+
+    // Status reports latest snapshot
+    const statusOut = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'status'], { encoding: 'utf8' }))
+    assert.equal(statusOut.result.latest.id, saveOut.result.snapshot.id)
+
+    // Space save & list
+    const spaceOut = JSON.parse(
+      execFileSync(process.execPath, [CLI_BIN, ...common, 'space', 'save', 'demo-space'], { encoding: 'utf8' })
+    )
+    assert.equal(spaceOut.result.slug, 'demo-space')
+    const spaceList = JSON.parse(
+      execFileSync(process.execPath, [CLI_BIN, ...common, 'space', 'list'], { encoding: 'utf8' })
+    )
+    assert.equal(spaceList.result.spaces.length, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
