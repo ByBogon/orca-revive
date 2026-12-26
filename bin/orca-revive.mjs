@@ -4,6 +4,30 @@ if (process.argv.length === 3 && (process.argv[2] === '--version' || process.arg
   process.exit(0)
 }
 
+if (
+  !process.features?.typescript &&
+  !process.execArgv.includes('--experimental-strip-types') &&
+  process.env.__ORCA_REVIVE_STRIP_REEXEC !== '1'
+) {
+  const { spawnSync } = await import('node:child_process')
+  const { fileURLToPath: toPath } = await import('node:url')
+  const res = spawnSync(
+    process.execPath,
+    [
+      '--experimental-strip-types',
+      '--no-warnings',
+      ...process.execArgv,
+      toPath(import.meta.url),
+      ...process.argv.slice(2)
+    ],
+    {
+      stdio: 'inherit',
+      env: { ...process.env, __ORCA_REVIVE_STRIP_REEXEC: '1' }
+    }
+  )
+  process.exit(res.status ?? 1)
+}
+
 import { existsSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { dirname, extname, join, resolve } from 'node:path'

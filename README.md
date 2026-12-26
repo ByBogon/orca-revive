@@ -5,6 +5,8 @@
 <p align="center"><b>Reboot it. Crash it. Restart the terminal daemon. It all comes back.</b></p>
 
 <p align="center">
+  <a href="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml"><img src="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/ByBogon/orca-revive/releases/latest"><img src="https://img.shields.io/github/v/release/ByBogon/orca-revive?label=release&color=0284c7" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.15-339933.svg" alt="Node >= 22.15" />
   <img src="https://img.shields.io/badge/orca-%3E%3D1.4.259-0284c7.svg" alt="Orca >= 1.4.259" />
