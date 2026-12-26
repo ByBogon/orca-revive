@@ -1,0 +1,165 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "revive",
+  "name": "Revive",
+  "version": "0.1.0",
+  "description": "Save and revive terminal CLI programs, split layouts, named spaces, worktree clones, and exact AI coding agent conversations across reboots and daemon restarts.",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "bybogon",
+    "url": "https://github.com/ByBogon"
+  },
+  "repository": "https://github.com/ByBogon/orca-revive",
+  "homepage": "https://github.com/ByBogon/orca-revive#readme",
+  "icon": "assets/icon.webp",
+  "cover": {
+    "path": "assets/cover.webp",
+    "alt": "Revive sidebar panel showing saved terminal commands, exact AI agent resume decisions, named spaces, and recovery controls."
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.webp",
+      "alt": "Revive in the dark theme: Restore decisions for Claude and SSH beside Named Spaces and Worktree Clone planning.",
+      "caption": "Restore decisions, Named Spaces, and Worktree Clone",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.webp",
+      "alt": "Revive in the light theme: Interrupted recovery journal safeguard beside Zsh, Bash, and Fish shell hook setup.",
+      "caption": "Interrupted recovery journal and shell hook setup",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "revive",
+        "title": "Revive",
+        "icon": "refresh",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "revive-status",
+        "text": "Revive",
+        "icon": "refresh",
+        "tone": "neutral",
+        "tooltip": "Revive — save or inspect terminal session snapshots",
+        "command": "revive.inspectStatus"
+      }
+    ],
+    "commands": [
+      {
+        "id": "revive.inspectStatus",
+        "title": "Revive: Show Snapshot & Recovery Status",
+        "when": "global"
+      },
+      {
+        "id": "revive.saveNow",
+        "title": "Revive: Save Snapshot Now",
+        "when": "global"
+      },
+      {
+        "id": "revive.relaunchIdle",
+        "title": "Revive: Relaunch Eligible Idle Panes",
+        "when": "global"
+      },
+      {
+        "id": "revive.acknowledgeRecovery",
+        "title": "Revive: Acknowledge Interrupted Recovery",
+        "when": "global"
+      },
+      {
+        "id": "revive.saveSpace",
+        "title": "Revive: Save Focused Workspace as Named Space",
+        "when": "workspace"
+      },
+      {
+        "id": "revive.installCli",
+        "title": "Revive: Install orca-revive CLI & Shell Hook",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "revive.inspectStatus",
+        "key": "Mod+Alt+R",
+        "when": "global"
+      }
+    ],
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ],
+    "settings": [
+      {
+        "key": "autoSave",
+        "title": "Auto save",
+        "description": "Save debounced snapshots automatically when Orca workspaces or agent sessions change.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoRestore",
+        "title": "Auto restore",
+        "description": "Attempt a safe once-per-boot relaunch for idle panes after a daemon restart or reboot.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "allowedPrograms",
+        "title": "Allowed programs",
+        "description": "Comma-separated executables permitted to relaunch automatically (use * to allow all).",
+        "type": "string",
+        "default": "",
+        "placeholder": "ssh, tail, top, claude, codex"
+      },
+      {
+        "key": "matchProgramBasename",
+        "title": "Match program basename",
+        "description": "Match allowlist entries against executable basenames (case-insensitive) as well as full argv[0].",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "resumeAgents",
+        "title": "Resume agents",
+        "description": "Resume exact saved AI coding agent conversations instead of plain agent commands.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "retention",
+        "title": "Snapshot retention",
+        "description": "Maximum number of historical snapshots to retain on disk.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 100
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "history:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
