@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a bug in the Revive Orca plugin, orca-revive CLI, or shell hooks.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy & security:** Use sample paths and session IDs only. Redact usernames, prompts, tokens, and transcripts from any `orca plugin logs` output or screenshots. For security vulnerabilities, follow [SECURITY.md](https://github.com/ByBogon/orca-revive/blob/main/SECURITY.md) instead of opening a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Revive version, Orca version (`orca --version`), Node version (`node -v`), OS, shell (zsh/bash/fish), and agent CLI if relevant.
+      placeholder: e.g. Revive 0.1.0, Orca 1.4.323, Node 24.14.0, macOS 15, zsh, claude
+    validations:
+      required: true

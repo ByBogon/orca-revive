@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an enhancement, agent CLI integration, or workflow improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow gap or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should Revive (panel, CLI, or config.toml) behave? Note if any new Orca capability would be needed.
+    validations:
+      required: true
