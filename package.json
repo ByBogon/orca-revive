@@ -1,0 +1,39 @@
+{
+  "name": "orca-revive",
+  "version": "0.1.0",
+  "description": "Session, terminal program, and exact AI agent conversation revival for Orca",
+  "license": "Apache-2.0",
+  "author": "bybogon",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ByBogon/orca-revive.git"
+  },
+  "homepage": "https://github.com/ByBogon/orca-revive#readme",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "orca-revive": "./bin/orca-revive.mjs"
+  },
+  "files": [
+    "assets",
+    "bin",
+    "src",
+    "orca-plugin.json",
+    "config.example.toml",
+    "docs",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "validate": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin validate . --json",
+    "check": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin check . --json",
+    "test": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin test . --json && node bin/orca-revive.mjs --help > /dev/null",
+    "inspect": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin inspect . --json",
+    "release-entry": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin release-entry . --json"
+  }
+}
