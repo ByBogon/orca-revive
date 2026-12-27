@@ -29,7 +29,7 @@ Only the following non-secret keys are extracted from live foreground processes 
 
 - **Capture previous pane & Restore live target:** `ptyId` → `handle` → `worktreeId + tabId + leafId` (or `leafId`).
 - **Hook rehydration:** `ptyId` → `handle` → `paneKey` (`tabId:leafId`).
-- **Agent session resolution:** `orca-live` → `argv` → `hook` → unique running `orca-history` → strict unique `session-file` (`~/.claude`, `~/.codex`, `~/.omp/agent/sessions`).
+- **Agent session resolution:** `orca-live` → `argv` → `hook` → unique running `orca-history` → strict unique `session-file` (open-FD `.jsonl` path inspection via `lsof -Fn` / `/proc/<pid>/fd` ahead of timestamp-window directory walks across `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, and `~/.pi/agent/sessions`).
 
 ## `orca-revive status --json`
 
@@ -37,7 +37,7 @@ Returns `{ "result": ReviveStatusResult }`, or `{ "status": "operation_in_progre
 
 ## Snapshot, Journal & Migration Schemas (`schemaVersion: 1`)
 
-- **Snapshot:** `id`, `createdAt`, `createdAtMs`, `runtimeId` (daemon generation ID when available), `trigger` (`manual | autosave | hook | timer`), `workspaces[]` (with `panes[]` including optional `ptyId`, `tabId`, `leafId`, `executable`, `argv`, `command`, `agent`), and `summary`.
+- **Snapshot:** `id`, `createdAt`, `createdAtMs`, `runtimeId` (daemon generation ID when available), `trigger` (`manual | autosave | hook | timer`), `workspaces[]` (with `panes[]` including optional `ptyId`, `tabId`, `leafId`, `executable`, `argv`, `command`, `agent` — raw launch `argv`/`command` prompts are scrubbed for recognized agent executables), and `summary`.
 - **Journal (`journal.json`):** `pending` (`generation`, `mode`, `state`, `startedAt`, `runtimeId`, `targets[]`) | `null`, `claims[generationId]`, and `acknowledgedHistory[]`.
 - **Migration Ledger (`migrated.json`):** `entries["<sourceWorktreeId>::<targetKey>"]` with `fingerprint`, `targetWorktreeId`, `targetName`, `copiedAt`, and counts.
 

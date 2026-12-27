@@ -6,9 +6,9 @@
 
 - **`src/core/toml.ts`**: Strict zero-dependency TOML parser/formatter rejecting unknown keys, invalid types, symlinked `config.toml` files, forbidden session/prompt flags in `[agent_extra_args]`, and non-absolute or ambiguous `[[agent_launchers]]` rules.
 - **`src/core/storage.ts`**: Atomic JSON persistence (`temp -> fsync -> rename`), exclusive PID-checked operation locks (`operation.lock`), retained snapshot store, synced recovery journal (`journal.json`), named spaces (`spaces/`), hook state (`panes/`), and clone ledger (`migrated.json`).
-- **`src/core/agents.ts`**: Agent identification, control-character validation (`hasControlCharacters`), exact session-ID extraction (`orca-live`, `argv`, `hook`, unique `orca-history`, strict unique `session-file` including `~/.omp/agent/sessions`), wrapper launcher matching, allowlist enforcement, and shell-quoted resume command generation.
-- **`src/core/capture.ts`**: Hookless OS process-tree inspection (`analyzeProcessTree` / `inspectLiveOrcaProcesses` reading `tpgid`, `tty`, whitelisted non-secret env hints, and `cwd`s), `ptyId`-first previous-pane lookup, autosave agent-session retention, and startup shell-init protection.
-- **`src/core/restore.ts`**: Pure `previewRestore` classifier (`ptyId`-first matching, `tpgid` busy check, duplicate running agent suppression, control-character rejection), journaled `runRestore` executor (`rehydrate`, `restore`, `recreate`), Named Space materialization, and idempotent worktree clone/migration.
+- **`src/core/agents.ts`**: Agent identification (including `agy` ↔ `antigravity` mapping), control-character validation (`hasControlCharacters`), exact session-ID extraction (`orca-live`, `argv`, `hook`, unique `orca-history`, open-FD `.jsonl` inspection via `lsof -Fn` / `/proc/<pid>/fd`, and strict unique timestamp-window checks across `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, and `~/.pi/agent/sessions`), wrapper launcher matching, allowlist enforcement, and shell-quoted resume command generation.
+- **`src/core/capture.ts`**: Hookless OS process-tree inspection (`analyzeProcessTree` / `inspectLiveOrcaProcesses` reading `tpgid`, `tty`, whitelisted non-secret env hints, `cwd`s, and batched `ps lstart` foreground start times), `ptyId`-first previous-pane lookup, raw launch prompt/flag scrubbing for recognized agent executables, autosave agent-session retention, and startup shell-init protection.
+- **`src/core/restore.ts`**: Pure `previewRestore` classifier (`ptyId`-first matching, `tpgid` busy check, duplicate running agent suppression, control-character rejection, and raw launch replay refusal when a recognized agent's `sessionId` is unavailable), journaled `runRestore` executor (`rehydrate`, `restore`, `recreate`), Named Space materialization, and idempotent worktree clone/migration.
 - **`src/core/hooks.ts`**: Idempotent `# >>> orca-revive >>>` rc-file installer/uninstaller and `zsh`/`bash`/`fish` init scripts passing `--pty-id` / `--pane-key` with shutdown exit-code guards (`129`, `137`, `143`).
 - **`src/core/install-cli.ts`**: Safe symlink installer (`~/.local/bin/orca-revive`), non-clobbering starter `config.toml` creator, and rc hook installer shared by the panel and palette command.
 - **`src/worker.ts` & `src/panel.tsx`**: **Revive** `trusted-worker` plugin (opportunistic `orca` CLI enrichment for `ptyId` and `visualLayouts`, `splitTerminal` with `terminal.create` fallback, and once-per-boot `auto_restore` after `settle_ms`) and build-less TSX `components` panel with click-to-focus live rows (`terminal.focus`) and one-click CLI/hook setup.
@@ -55,10 +55,12 @@ orca-revive recovery acknowledge <generation>
 
 Acknowledging clears `pending` and records the incident in `acknowledgedHistory` **without** replaying commands.
 
-## Publishing to GitHub & `onorca.dev/plugins`
+## Publishing to GitHub & `orca.dev/plugins`
+
+See [`RELEASING.md`](RELEASING.md) for the full catalog-lock, SemVer, and re-approval checklist.
 
 1. Keep `"id": "revive"`, `"name": "Revive"`, and omit `"publisher"` in `orca-plugin.json` (complies with Orca's *No impersonation* review policy).
 2. Push publicly to `https://github.com/ByBogon/orca-revive`.
 3. Add the GitHub repository topic **`orca-plugin`**.
-4. Tag and push **`v0.1.0`** (`git tag v0.1.0 && git push origin v0.1.0`). Never move an already indexed version tag.
-5. Run `npm run release-entry` to inspect the pinned commit/content hash entry.
+4. Tag and push a strictly newer `vX.Y.Z` release on `main` (never move or force-push an indexed tag).
+5. Run `npm run release:check` and `npm run release-entry` to verify locked tag integrity and inspect the pinned commit/content hash entry.

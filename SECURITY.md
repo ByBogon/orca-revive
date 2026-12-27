@@ -14,7 +14,7 @@ Revive runs as a `trusted-worker` Orca plugin (a Node.js process on the Orca hos
 - `~/.local/state/orca-revive/` (snapshots, recovery journal, named spaces, migration ledger, hook state, observed session metadata).
 - `<orca-user-data>/daemon/pty-host-v2.pid` (only `pid` and `startedAtMs`, to compute daemon boot generation identity).
 - Whitelisted non-secret process environment hints (`ORCA_TERMINAL_HANDLE`, `ORCA_PANE_KEY`, `ORCA_PTY_ID`, `ORCA_WORKTREE_ID`, `ORCA_WORKSPACE_ID`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `MIMOCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`).
-- Strict local session metadata fallback (read-only PID/directory checks under `~/.claude`, `~/.codex`, or `~/.omp/agent/sessions` only when live metadata is absent).
+- Strict local session metadata fallback (read-only open-FD `.jsonl` path inspection via `lsof -Fn` / `/proc/<pid>/fd` and PID/directory checks under `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, or `~/.pi/agent/sessions` only when live metadata is absent).
 
 ### Local files written
 
@@ -43,6 +43,7 @@ Revive runs as a `trusted-worker` Orca plugin (a Node.js process on the Orca hos
 
 - Automation (`auto_save`, `auto_restore`) starts **off**, and `allowed_programs` starts **empty** (`[]`).
 - The allowlist decides what may relaunch; it is **not** a sandbox.
+- Recognized agent binaries have raw launch flags and initial prompt arguments scrubbed from snapshots and `panes/*.json` hook records, and are never replayed when a `sessionId` is unavailable.
 - Commands containing ASCII control characters or newlines are refused during restore.
 - Interrupted or partial restores remain in `journal.json` and block further saves/restores until explicitly acknowledged (`recovery acknowledge <generation>`).
 - Tests, `orca plugin check` scenarios, and marketplace artwork use sample fixtures only (`/projects/app`), never real user sessions.

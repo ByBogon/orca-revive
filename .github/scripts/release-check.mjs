@@ -11,7 +11,8 @@ const ROOT = resolve(process.cwd())
 // Immutable releases locked in stablyai/orca-community-plugins/releases.lock.json (first-seen wins).
 const LOCKED_TAGS = {
   'v0.1.0': 'af101e974fac1026f04e0560503791720a60c4cb',
-  'v0.2.0': 'd4496b387100e3203466ec7b8e8d2a0b8ee51d4e'
+  'v0.2.0': 'd4496b387100e3203466ec7b8e8d2a0b8ee51d4e',
+  'v0.2.1': '385b3e3b34b276c2a4a20a796ec40f4fa6171d74'
 }
 
 const EXECUTION_RANK = {
