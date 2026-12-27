@@ -16,6 +16,8 @@ Revive runs as a `trusted-worker` Orca plugin (a Node.js process on the Orca hos
 - Whitelisted non-secret process environment hints (`ORCA_TERMINAL_HANDLE`, `ORCA_PANE_KEY`, `ORCA_PTY_ID`, `ORCA_WORKTREE_ID`, `ORCA_WORKSPACE_ID`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `MIMOCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`).
 - Strict local session metadata fallback (read-only open-FD `.jsonl` path inspection via `lsof -Fn` / `/proc/<pid>/fd` and PID/directory checks under `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, or `~/.pi/agent/sessions` only when live metadata is absent).
 
+Codex fallback looks at the first JSONL metadata line of regular `rollout-*.jsonl` files. It reads in 4 KiB chunks up to 256 KiB per file. Bytes after the first newline are never decoded. The temporary index keeps only directories, timestamps, and session IDs for one capture. Symbolic links inside the sessions tree, oversized headers and ambiguous matches are skipped.
+
 ### Local files written
 
 - `~/.local/state/orca-revive/` (owner-only `0700` directories and `0600` files, written atomically via temp file + `fsync` + `rename`).
@@ -41,9 +43,15 @@ Revive runs as a `trusted-worker` Orca plugin (a Node.js process on the Orca hos
 
 ## Safety defaults and limitations
 
+- Local diagnostics read configuration, executable availability, shell markers, access permissions and saved state. They never invoke Orca or install hooks. Diagnostic messages omit file contents. Snapshot comparisons name workspaces, pane handles and changed fields without printing raw commands, profile paths or session IDs.
+- Pinned snapshots stay on disk outside the retention limit and may include ordinary commands in plain text. Unpinning permits deletion or automatic pruning on a later save. Boot session claims and per-pane copy decisions use digests. These digests provide no encryption.
+- An explicit `false` or empty array in the file overrides Orca Settings. Invalid configuration or unreadable latest or journal data prevents automatic execution. Status may show an older valid snapshot for inspection with a warning.
 - Automation (`auto_save`, `auto_restore`) starts **off**, and `allowed_programs` starts **empty** (`[]`).
 - The allowlist decides what may relaunch; it is **not** a sandbox.
 - Recognized agent binaries have raw launch flags and initial prompt arguments scrubbed from snapshots and `panes/*.json` hook records, and are never replayed when a `sessionId` is unavailable.
+- The CLI hook and the snapshot engine share agent detection, including configured launchers, common package runners and simple shell chains such as `cd api && codex`. This detection cannot resolve arbitrary scripts, aliases or shell expansions. Older on-disk records are not rewritten retroactively. Ordinary commands and their arguments can be saved in plain text. Avoid secrets in command lines.
+- A copy remaps working directories inside the source tree. A directory outside that tree opens a blank shell when copying to another workspace. Literal paths in program arguments or scripts are preserved.
+- Disconnected, read-only, orphaned and busy terminals cannot receive a relaunch. Each accepted send is recorded immediately. A refusal or uncertain result stops further sends.
 - Commands containing ASCII control characters or newlines are refused during restore.
 - Interrupted or partial restores remain in `journal.json` and block further saves/restores until explicitly acknowledged (`recovery acknowledge <generation>`).
 - Tests, `orca plugin check` scenarios, and marketplace artwork use sample fixtures only (`/projects/app`), never real user sessions.

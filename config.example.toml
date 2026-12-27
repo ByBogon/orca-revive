@@ -1,4 +1,6 @@
 # Copy to ~/.config/orca-revive/config.toml (or $XDG_CONFIG_HOME/orca-revive/config.toml).
+# Explicit values, including false and [], take precedence over Orca Settings.
+# Comment out a key to let the plugin inherit it. CLI and hooks use built-in defaults for omitted keys.
 # Unknown keys, invalid values, or a symlinked config.toml file are rejected.
 # A symlinked parent directory (~/.config/orca-revive) is allowed.
 
@@ -7,7 +9,9 @@ auto_save = false
 debounce_ms = 5000
 settle_ms = 2500
 timeout_ms = 5000
+# Keep this many unpinned snapshots. Pinned snapshots are extra.
 retention = 10
+# With auto_save enabled, the worker also checks for changes at this interval (minimum 1 second).
 interval_seconds = 900
 
 # Exact executable strings by default; [] denies all ordinary command launches.

@@ -27,19 +27,47 @@ Only the following non-secret keys are extracted from live foreground processes 
 
 ## Matching Priority
 
+Live targets must belong to the saved workspace. Conflicting persistent PTY IDs rule out a match even when the runtime handle is reused. Resolve the complete snapshot before filtering by pane. A stronger match reserves its terminal. Ties and ambiguous candidates stay blocked. Creating a tab requires a live workspace. Bare selectors prefer an exact ID. The prefixes `id:`, `name:`, `path:` and `branch:` restrict the field. Multiple matches are rejected.
+
 - **Capture previous pane & Restore live target:** `ptyId` → `handle` → `worktreeId + tabId + leafId` (or `leafId`).
 - **Hook rehydration:** `ptyId` → `handle` → `paneKey` (`tabId:leafId`).
 - **Agent session resolution:** `orca-live` → `argv` → `hook` → unique running `orca-history` → strict unique `session-file` (open-FD `.jsonl` path inspection via `lsof -Fn` / `/proc/<pid>/fd` ahead of timestamp-window directory walks across `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, and `~/.pi/agent/sessions`).
+
+A cached or completed agent must agree with the current provider, session selector and process lifetime. An observation from a previous process cannot supply a new session's identity. Codex fallback builds an in-memory index per sessions root for one capture and filters by exact working directory and process start window. Ambiguous matches produce no ID.
+
+## Preview and execution
+
+- A panel row key is `<worktreeId>::<saved-handle>`. Treat it as opaque because worktree IDs themselves can contain `::`.
+- `revive.status({ snapshotId })` returns the selected snapshot as `latest` and its decisions in `panes`. The full history remains in `snapshots`. With no selector the newest snapshot is used.
+- Status and preview rows can carry `autoRestoreBlocked: true` after an acknowledged interruption. The panel leaves those rows unselected initially. Manual recovery still checks the allowlist and the live destination.
+- `revive.preview` and `revive.restore` take optional `paneKeys`. Omitting the field includes all matching rows. An empty array includes none. A worktree filter and pane selection are intersected.
+- The panel sends the displayed snapshot ID, action-specific keys and `expectedTargets` (key, command, target handle and target PTY when present). Execution checks the current eligible set and identities under the operation lock before creating a journal entry.
+- The CLI accepts repeatable `--pane <saved-handle>` or a full key. Preview, dry run and execution consult the same local hook records. Invalid or ambiguous handles fail without running commands.
+- Named space and clone plans include `planId`. Sending it as `expectedPlanId` binds confirmation to the source layout, target and command decisions. A changed plan requires a new preview.
 
 ## `orca-revive status --json`
 
 Returns `{ "result": ReviveStatusResult }`, or `{ "status": "operation_in_progress" }` when another live process holds `operation.lock`.
 
+Status can include `snapshotWarning` when the last valid record is displayed for inspection. Both `latest` and history entries expose `pinned`. A malformed journal sets `recovery.error` and blocks execution. The plugin reports `config.fileKeys`, `config.settingsKeys` and an optional `config.error`. Explicit TOML wins over plugin settings even when equal to built-in defaults.
+
+## Local operations
+
+- The CLI validates options, arity, exclusivity and required values before host access. A malformed invocation with `--json` returns `error.code = "invalid_params"` and exits with 1.
+- `pin ID`, `unpin ID` and `diff [FROM] [TO]` also accept a `snapshot` command prefix. They only accept retained IDs. `revive.snapshot.pin({ snapshotId, pinned })` returns the ID, flag and refreshed status. Pinning leaves the latest reference and capture time untouched. Unpinning defers pruning until the next save. A deletion dry run returns `dryRun`, `wouldDelete` and `deleted: false`.
+- `revive.snapshot.diff({ fromId, toId })` and `diff --json` expose both IDs, pane counts (`added`, `removed`, `changed`, `unchanged`), `workspaces`, `panes` and `warnings`. Changes include field names without command or profile values.
+- `revive.doctor` and `doctor --json` return `counts` plus `checks[]` with `id`, `level` (`ok`, `warning`, `error`), `message` and optional `hint`. A completed check with errors still returns a result, with CLI exit code 1.
+- A repeat clone with different launch decisions reports `changedPanes` for newly executable or changed commands. Pass `paneHandles` to `revive.clone.plan` and `revive.clone.apply` or repeat CLI `--pane`. Only the chosen commands create fresh tabs. `selectedPanes` records the selection.
+
 ## Snapshot, Journal & Migration Schemas (`schemaVersion: 1`)
 
-- **Snapshot:** `id`, `createdAt`, `createdAtMs`, `runtimeId` (daemon generation ID when available), `trigger` (`manual | autosave | hook | timer`), `workspaces[]` (with `panes[]` including optional `ptyId`, `tabId`, `leafId`, `executable`, `argv`, `command`, `agent` — raw launch `argv`/`command` prompts are scrubbed for recognized agent executables), and `summary`.
+- **Snapshot:** `id`, optional `pinned`, `createdAt`, `createdAtMs`, `runtimeId` (daemon generation ID when available), `trigger` (`manual | autosave | hook | timer`), `workspaces[]` (with `panes[]` including optional `autoRestoreBlocked`, `ptyId`, `tabId`, `leafId`, `executable`, `argv`, `command`, `agent` — raw launch `argv`/`command` prompts are scrubbed for recognized agent executables), and `summary`.
 - **Journal (`journal.json`):** `pending` (`generation`, `mode`, `state`, `startedAt`, `runtimeId`, `targets[]`) | `null`, `claims[generationId]`, and `acknowledgedHistory[]`.
-- **Migration Ledger (`migrated.json`):** `entries["<sourceWorktreeId>::<targetKey>"]` with `fingerprint`, `targetWorktreeId`, `targetName`, `copiedAt`, and counts.
+- **Migration Ledger (`migrated.json`):** `entries["<sourceWorktreeId>::<targetKey>"]` with `fingerprint`, optional `layoutFingerprint` and `launchFingerprints` (one digest per command, null for a plain shell), `targetWorktreeId`, `targetName`, `copiedAt`, and counts.
+
+An accepted send and its handle/PTY claims share an atomic journal write. The worker and hook also reserve one session per provider, explicit profile and session ID using an opaque boot claim. Unattempted targets after a failure count as skipped in the result and remain planned in the journal. An explicit refusal is a failed target. For a new worktree the initial target is `new:<name>`. Its actual ID replaces the placeholder before any tab is created. An acknowledged recovery can include `snapshotId` and `targetKeys` so later boots skip those automatic retries. Older entries without these optional fields remain readable.
+
+A debounced or unchanged automatic save returns the previous snapshot and an empty `filePath`. An explicit manual or forced save writes a new snapshot.
 
 ## Reviewed `[agent_extra_args]` Allowlist
 

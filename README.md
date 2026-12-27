@@ -64,10 +64,11 @@ orca-revive install           # detects zsh/bash/fish; asks y/N
 
 ### 3. Configure `~/.config/orca-revive/config.toml`
 
-Copy [`config.example.toml`](config.example.toml) to `~/.config/orca-revive/config.toml`:
+Edit the file created by Setup, or start from [`config.example.toml`](config.example.toml). An explicit value wins over Orca Settings, including `false` and `[]`. The plugin can inherit omitted keys from Settings. The CLI and shell hooks use the file and built-in defaults. The example below enables automation. Review the programs first.
 
 ```toml
 auto_save = true
+interval_seconds = 900
 auto_restore = true
 retention = 10
 match_program_basename = true
@@ -75,7 +76,34 @@ resume_agents = true
 allowed_programs = ["ssh", "top", "tail", "claude", "codex", "omp"]
 ```
 
-Everything defaults to **off** (`auto_save = false`, `auto_restore = false`, `allowed_programs = []`).
+Automatic saving and restoration default to **off**, with an empty program allowlist. When you turn on `auto_save`, the plugin checks for changes every `interval_seconds` (default 900). It also saves after terminal and workspace changes or agent status events settle. Unchanged automatic captures leave your snapshot history intact.
+
+### 4. Review and restore individual panes
+
+In **Restore**, choose a snapshot and check the panes you want. **Commands and reasons** shows the command for each eligible pane and explains why others are blocked. **Relaunch idle panes** sends commands to existing prompts. **Restore missing** creates only the selected missing tabs. Verify the commands and check for unsent input before confirming.
+
+For the CLI, take the saved handle from the preview. Repeat `--pane` to select multiple panes. Use the same snapshot ID for both calls if autosave is enabled.
+
+```sh
+orca-revive list
+orca-revive preview --snapshot SNAPSHOT_ID --rehydrate
+orca-revive restore --snapshot SNAPSHOT_ID --rehydrate --pane term_1 --pane term_2
+```
+
+### 5. Protect, compare and check saved work
+
+Use **Pin snapshot** to keep a checkpoint outside the retention limit. Select **Compare snapshots** to review changes to panes, folders, commands, agent sessions and layouts. Comparison results omit command contents and session IDs. **Setup → Run diagnostics** checks local state without contacting Orca or changing files.
+
+```sh
+orca-revive doctor
+orca-revive pin SNAPSHOT_ID
+orca-revive diff                   # previous save to latest
+orca-revive diff FROM_ID TO_ID
+orca-revive unpin SNAPSHOT_ID
+orca-revive delete SNAPSHOT_ID --dry-run
+```
+
+If the latest record is damaged, status shows a warning and the last valid record when available. Automatic actions pause. Choose a valid ID explicitly for recovery or take a fresh manual snapshot. See the [guide](docs/GUIDE.md) for recovery, named spaces and worktree copies.
 
 ---
 
@@ -127,6 +155,13 @@ Everything defaults to **off** (`auto_save = false`, `auto_restore = false`, `al
 
 **Revive**(`orca-revive`)는 `stablyai/orca#24152` 이슈처럼 Orca 데몬(`pty-host`) 종료나 재부팅 이후 사라지는 실행 프로세스·작업 디렉터리·AI 에이전트 세션을 안전하게 복구하는 **Orca 플러그인 + `orca-revive` CLI + Zsh/Bash/Fish 쉘 훅** 패키지입니다.
 
+- **설정 우선순위**는 파일에 명시한 값이 가장 높습니다. `false`와 빈 목록도 그대로 적용합니다. 플러그인은 생략된 항목을 Orca 설정에서 가져올 수 있고 CLI와 셸 훅은 파일과 기본값을 사용합니다.
+- **고정과 비교**는 Restore에서 이용할 수 있습니다. **Pin snapshot**으로 고정하면 일반 보관 한도와 별개로 유지됩니다. 삭제하려면 먼저 고정을 해제하세요. `orca-revive diff`는 최근 두 스냅샷을 비교하고 `orca-revive diff 이전ID 이후ID`는 지정한 두 시점을 비교합니다.
+- **환경 진단**은 Setup의 **Run diagnostics** 또는 `orca-revive doctor --json`으로 실행합니다. 파일을 수정하거나 Orca에 접속하지 않습니다. 최신 저장본이 손상되면 경고와 함께 마지막 정상본을 표시하고 자동 실행을 멈춥니다. 정상본 ID를 직접 선택하거나 수동으로 새로 저장하세요.
+- **선택 복구**는 **Restore**에서 스냅샷과 터미널을 고른 뒤 **Commands and reasons**로 실행 명령과 제외 사유를 확인하세요. **Relaunch idle panes**는 비어 있는 기존 셸에만 명령을 보내고 **Restore missing**은 사라진 터미널만 새 탭으로 엽니다. CLI에서는 `--pane term_1 --pane term_2`처럼 여러 번 지정할 수 있습니다.
+- **자동 저장**은 기본적으로 꺼져 있습니다. `auto_save = true`로 켜면 터미널 추가·삭제와 워크스페이스·에이전트 상태 변경을 감지하고, `interval_seconds`마다 일반 명령 변경도 확인합니다. 기본 주기는 900초이며 변경이 없으면 저장하지 않습니다.
+- **워크트리 복제** 시 원본 내부 폴더는 대상의 같은 상대 경로로 옮겨 실행합니다. 외부 폴더는 안내 후 빈 셸을 엽니다. 명령 인자에 직접 적힌 경로는 바뀌지 않으므로 복제 계획을 먼저 확인하세요. 이전에 빈 셸로 열었던 명령이 새로 허용되면 변경된 창만 골라 새 탭으로 열 수 있습니다.
+- **복구 중단** 시 `orca-revive recovery inspect`로 기록을 확인하고 **Acknowledge without retry**로 보류 상태를 해제하세요. 자동 저장으로 이어진 같은 명령이나 세션도 자동 재시도하지 않습니다. 다시 실행하려면 패널에서 **Manual retry**로 표시된 창을 직접 선택하세요.
 - **쉘 훅 없이도 실시간 캡처:** `orca-terminal-host` 하위 쉘의 포그라운드 그룹(`tpgid`)과 화이트리스트 환경 변수만 읽어 이미 열려 있던 터미널 명령도 캡처합니다.
 - **`ptyId` 우선 매칭 & 부팅 세대 구분:** 데몬 크래시/재부팅으로 런타임 핸들(`term_...`)이 바뀌어도 영속 `ptyId`로 정확히 매칭하며, 단순 UI 리로드에서는 중복 실행을 방지합니다. `auto_restore = true`일 때는 워커가 `settle_ms` 이후 쉘 훅이 없는 터미널까지 부트 세대당 1회 자동 복구하고, `ptyId`·`handle` 이중 claim을 기록해 쉘 훅과의 중복 실행을 막습니다.
 - **중복 에이전트 방지 & 보안 기본값:** Orca가 이미 복원한 에이전트 세션은 `pane_busy`로 건너뛰고, 제어문자/줄바꿈이 포함된 명령은 차단합니다. 네트워크 요청, 텔레메트리, `terminal:read` 권한은 일체 사용하지 않습니다.

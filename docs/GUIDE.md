@@ -18,6 +18,76 @@
 
 When Orca's UI reloads while `pty-host` stays alive, `resolveDaemonGenerationId()` hashes `<platform>:<bootId>:<ptyHostPid>:<startedAtMs>` into a stable `daemon-v1:<sha256>` ID so boot claims stay valid and nothing relaunches twice. When `pty-host` crashes or the OS reboots, the generation ID changes and `ptyId` (`<worktreeId>@@<hash>`) matches each saved pane to its fresh runtime handle (`term_...`).
 
+## Choosing what to recover
+
+The **Restore** tab follows the latest save until you choose a historical snapshot. The selection stays on screen across saves until you select the newest entry, save manually, or the selected snapshot is removed. History shows the UTC time and the last six characters of the ID. Recovery and deletion confirmations show the full ID.
+
+Open **Commands and reasons** to see the shell commands and the reasons for skipped panes. A missing agent ID, a running agent, an unavailable terminal and a disallowed executable have separate explanations. **Focus pane** lets you inspect a busy terminal without selecting it for relaunch.
+
+Check one or more rows. **Relaunch idle panes** sends only to selected idle prompts. **Restore missing** opens only selected missing panes. A confirmation lists the target and command. Orca can resume a supported agent in a new tab by the same exact ID via its native API. If the snapshot, target or command changes, review the new plan before confirming. Revive cannot see unsent text at a shell prompt.
+
+```sh
+orca-revive list
+orca-revive preview --snapshot SNAPSHOT_ID --rehydrate
+orca-revive restore --snapshot SNAPSHOT_ID --pane term_1 --pane term_4 --dry-run
+orca-revive restore --snapshot SNAPSHOT_ID --pane term_1 --pane term_4
+```
+
+After **Acknowledge without retry**, the panel marks affected panes **Manual retry** and leaves them unchecked. Inspect the command and select a pane to retry it. Automatic saves preserve this protection for the same command or agent session. A manual CLI restore can include those panes, so use `--pane` to limit a retry.
+
+Use the **saved** handle even if the live handle has rotated. The CLI accepts a full row key as well. A missing or ambiguous selector fails before any send. CLI restore includes idle and missing panes by default. Add `--rehydrate` for existing prompts only. A normal interactive restore asks for confirmation. Both `--yes` and `--json` skip that prompt, so use `--dry-run` when reviewing JSON.
+
+## Keeping and comparing snapshots
+
+Choosing a snapshot changes what you see. To keep it on disk, choose **Pin snapshot**. Revive keeps all pins plus the newest `retention` unpinned snapshots. **Unpin snapshot** makes it eligible for deletion, including pruning on the next save. You can preview deletion without changing anything.
+
+```sh
+orca-revive pin SNAPSHOT_ID
+orca-revive diff
+orca-revive diff FROM_ID
+orca-revive diff FROM_ID TO_ID --json
+orca-revive unpin SNAPSHOT_ID
+orca-revive delete SNAPSHOT_ID --dry-run
+orca-revive space delete "API 개발" --dry-run
+```
+
+With no arguments, `diff` compares the previous valid record to the latest one. One ID chooses the starting record. Two IDs specify the direction explicitly. In **Compare snapshots**, choose the starting record under **Compare from**. The displayed history entry is the destination. The comparison includes empty workspaces, pane additions and removals, folder changes, launch and session changes and the layout. It omits the raw commands and session IDs. Use **Commands and reasons** for the actual launch text.
+
+## Checking setup and damaged state
+
+**Setup → Run diagnostics** and `orca-revive doctor` check local files and executable availability without invoking Orca, creating directories, modifying hooks, sending commands or clearing recovery evidence. Warnings cover optional setup and conditions such as an active lock. Errors include an invalid configuration, an interrupted recovery or unreadable latest data. The command exits with 1 for an error. With `--json`, read the individual results under `result.checks`.
+
+The panel evaluates plugin settings. The CLI and shell hooks use TOML and built-in defaults. A file value always takes precedence, even `false`, `[]` or the default number. The installer comments out starter values so omitted plugin keys can follow Orca Settings. Existing files are preserved. To use Settings for an existing key, comment out that line and refresh. Invalid configuration stops automatic execution.
+
+When `latest.json` or its snapshot cannot be read, the status view shows a warning and the last valid record if available. Automatic saves, shell relaunches and automatic recovery stop. Inspect a specific ID with `preview --snapshot SNAPSHOT_ID` and explicitly select the record before restoring it. A manual save from a verified workspace writes a new latest reference. Preserve damaged files, especially an unreadable `journal.json`, for inspection. A fresh save cannot bypass a pending or invalid journal.
+
+## Automatic saves
+
+Enable `auto_save` in the plugin or config file. Terminal additions and removals, workspace creation and removal, and agent events trigger a save after `debounce_ms`. Changing focus by itself does not trigger a save. The worker also checks for changes every `interval_seconds` (900 by default, minimum 1), including changes to shell commands without an agent event. Short-lived commands between checks can be missed.
+
+Unchanged captures preserve retention slots. **Save now**, `orca-revive save`, and `orca-revive autosave --force` explicitly write snapshots. Timers stop when the worker deactivates. After editing TOML, use **Refresh** to apply timing changes. A pending recovery, incomplete workspace or terminal list, or an active operation prevents an automatic save.
+
+## Copying into a worktree
+
+```sh
+orca-revive clone --from main --to feature --dry-run
+orca-revive space open backend --new-worktree feature-copy --dry-run
+```
+
+Review the listed commands and any panes that will open as plain shells. For a pane saved in `/ws/main/api`, a copy into `/ws/feature` uses `/ws/feature/api`. When Orca returns only the new worktree ID, Revive uses `./api` relative to the new terminal's starting directory. Working directories outside the source tree open as empty shells when copied to a different workspace. This mapping applies to the working directory only. Check absolute paths in command arguments and scripts yourself.
+
+Revive keeps known split directions. For missing layout metadata it groups panes by tab and uses horizontal splits, falling back to new tabs when no split executor is available. If an agent already runs elsewhere, the copy gets a fresh shell. A failed split stops the operation and leaves recovery evidence.
+
+An existing destination or a new worktree name is required in both the preview and execution. Creating a worktree requires a project. Use `id:`, `path:`, `name:` or `branch:` to limit a selector to one field. If several workspaces match, choose one of the listed IDs. The panel shows paths and IDs for workspaces with the same display name. Named spaces support Unicode. Existing ASCII filenames still work when the stored display name matches. If two different names normalize to the same filename, choose a distinct name.
+
+When the layout was already copied, a later change to the allowlist or agent arguments may change which commands would launch. Review the changed decisions with **Plan copy** or a dry run. Choose **Review** for one pane and confirm, or repeat `--pane` for several changed handles. Revive opens each selected command in a new tab in the previous destination and leaves existing terminals alone. A previous ledger without per-pane decisions is reported as unverifiable.
+
+```sh
+orca-revive clone --from branch:main --to branch:feature --dry-run
+orca-revive clone --from branch:main --to branch:feature --pane term_1 --dry-run
+orca-revive clone --from branch:main --to branch:feature --pane term_1
+```
+
 ## Shell Hooks
 
 Run `orca-revive install` (or click **Install CLI & hook** in the **Setup** tab):
@@ -39,7 +109,7 @@ executable = "claude-local"
 match_env = { CLAUDE_CONFIG_DIR = "/absolute/path/to/.claude-local" }
 ```
 
-Paths in `match_env` must be absolute (no `~` or `$HOME`), the wrapper must be allowlisted, and ambiguous rules fail explicitly.
+Captured profile directories such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are retained even when the session ID comes from arguments. Revive uses the explicit wrapper or a quoted provider-specific environment assignment when the native resume API cannot specify a profile. Paths in `match_env` must be absolute (no `~` or `$HOME`), the wrapper must be allowlisted, and ambiguous rules fail explicitly.
 
 ## Safety & Recovery Journal
 
@@ -53,7 +123,9 @@ orca-revive recovery inspect
 orca-revive recovery acknowledge <generation>
 ```
 
-Acknowledging clears `pending` and records the incident in `acknowledgedHistory` **without** replaying commands.
+Inspect the affected terminals and worktree first. The journal records a newly assigned worktree ID before the first tab is opened. Both the panel and `recovery inspect` show this destination if the copy stops. Each accepted send records its handle and persistent PTY ID together. A rejected send stops the operation. Remaining targets count as skipped in the result and remain planned in the journal.
+
+Acknowledgement uses the same operation lock as restoration. It clears `pending` and records the incident in `acknowledgedHistory` without sending anything. Automatic recovery skips those targets for that snapshot, even after a daemon restart. To retry, preview and explicitly choose the affected panes. An automatic capture that retains the same session or command carries this block forward. A fresh manual save or a genuinely new session starts a new recovery decision.
 
 ## Publishing to GitHub & `orca.dev/plugins`
 
