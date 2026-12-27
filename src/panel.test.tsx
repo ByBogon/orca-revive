@@ -114,6 +114,15 @@ test('renders restore tab, confirms relaunch in two steps, and handles spaces/cl
         }
         return { status: state, snapshotId: 'snap-002', message: 'Saved 2 of 2 panes.' }
       },
+      'revive.snapshot.delete': ({ snapshotId }) => {
+        state = {
+          ...state,
+          latest: null,
+          snapshots: [],
+          panes: []
+        }
+        return { deleted: true, deletedId: snapshotId, status: state }
+      },
       'revive.restore': () => {
         restoreCalls += 1
         return {
@@ -224,6 +233,14 @@ test('renders restore tab, confirms relaunch in two steps, and handles spaces/cl
   assert.ok(view.find({ text: 'Install CLI & hook' }))
   await view.press({ text: 'Install CLI & hook' })
   assert.equal(view.find({ text: 'Install CLI & hook' }), null)
+
+  // Two-step manual snapshot deletion on Restore tab
+  await view.select({ type: 'Tabs' }, 'restore')
+  assert.ok(view.find({ text: 'Delete snapshot' }))
+  await view.press({ text: 'Delete snapshot' })
+  assert.ok(view.find({ text: 'Confirm delete snapshot' }))
+  await view.press({ text: 'Confirm delete snapshot' })
+  assert.ok(view.find({ text: /No snapshot yet/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

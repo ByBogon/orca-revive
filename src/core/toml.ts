@@ -66,7 +66,16 @@ export const ALLOWED_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   copilot: new Set(['--model', '--reasoning-effort']),
   cursor: new Set(['--model']),
   'cursor-agent': new Set(['--model']),
-  antigravity: new Set(['--model'])
+  antigravity: new Set(['--model']),
+  droid: new Set(['--model', '-m']),
+  kiro: new Set(['--model', '-m']),
+  'qwen-code': new Set(['--model', '-m']),
+  kimi: new Set(['--model', '-m']),
+  codebuddy: new Set(['--model', '-m']),
+  qoder: new Set(['--model', '-m']),
+  'qoder-cn': new Set(['--model', '-m']),
+  'mimo-code': new Set(['--model', '-m']),
+  hermes: new Set(['--model', '-m'])
 }
 
 export const ALLOWED_BOOLEAN_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -80,7 +89,16 @@ export const ALLOWED_BOOLEAN_FLAGS: Record<string, ReadonlySet<string>> = {
   copilot: new Set([]),
   cursor: new Set([]),
   'cursor-agent': new Set([]),
-  antigravity: new Set([])
+  antigravity: new Set([]),
+  droid: new Set([]),
+  kiro: new Set([]),
+  'qwen-code': new Set([]),
+  kimi: new Set([]),
+  codebuddy: new Set([]),
+  qoder: new Set([]),
+  'qoder-cn': new Set([]),
+  'mimo-code': new Set([]),
+  hermes: new Set([])
 }
 
 function stripInlineComment(line: string): string {

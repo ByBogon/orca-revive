@@ -20,7 +20,16 @@ const CANONICAL_AGENT_NAMES = new Set([
   'copilot',
   'cursor',
   'cursor-agent',
-  'antigravity'
+  'antigravity',
+  'droid',
+  'kiro',
+  'qwen-code',
+  'kimi',
+  'codebuddy',
+  'qoder',
+  'qoder-cn',
+  'mimo-code',
+  'hermes'
 ])
 
 const ORCA_RESUME_AGENTS = new Set([
@@ -121,6 +130,7 @@ export function normalizeAgentName(raw: string | null | undefined): string | nul
   if (!raw) return null
   const base = basename(raw.trim()).toLowerCase()
   if (base === 'claude-code') return 'claude'
+  if (base === 'qwen') return 'qwen-code'
   if (base === 'cursor-agent') return 'cursor-agent'
   if (base === 'gh' || base === 'github-copilot') return null
   if (CANONICAL_AGENT_NAMES.has(base)) return base
@@ -155,23 +165,23 @@ export function extractAgentSessionFromArgv(argv: string[]): { agent: string; se
 
   const rest = argv.slice(exeIndex + 1)
 
-  if (agent === 'codex') {
-    for (let i = 0; i < rest.length; i += 1) {
-      if (rest[i] === 'resume' && isValidSessionId(rest[i + 1])) {
-        return { agent, sessionId: rest[i + 1] }
-      }
-    }
-    return null
-  }
-
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]
-    if (token === '--resume' || token === '-r' || token === '--session' || token === '--session-id') {
+    if (token === 'resume' && isValidSessionId(rest[i + 1])) {
+      return { agent, sessionId: rest[i + 1] }
+    }
+    if (
+      token === '--resume' ||
+      token === '-r' ||
+      token === '--session' ||
+      token === '--session-id' ||
+      token === '--chat-id'
+    ) {
       if (isValidSessionId(rest[i + 1])) {
         return { agent, sessionId: rest[i + 1] }
       }
     }
-    for (const prefix of ['--resume=', '--session=', '--session-id=']) {
+    for (const prefix of ['--resume=', '--session=', '--session-id=', '--chat-id=']) {
       if (token.startsWith(prefix)) {
         const val = token.slice(prefix.length)
         if (isValidSessionId(val)) {

@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/ByBogon/orca-revive.git"
   },
-  "homepage": "https://github.com/ByBogon/orca-revive#readme",
+  "homepage": "https://orca.dev/plugins/ByBogon/orca-revive",
   "type": "module",
   "engines": {
     "node": ">=22.15.0"
@@ -24,11 +24,14 @@
     "config.example.toml",
     "docs",
     "README.md",
+    "AGENTS.md",
     "SECURITY.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
+    "hygiene": "node .github/scripts/hygiene.mjs",
+    "release:check": "node .github/scripts/release-check.mjs",
     "typecheck": "tsc -p . --noEmit",
     "validate": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin validate . --json",
     "check": "ORCA=\"${ORCA_BIN:-$(command -v orca || echo /Applications/Orca.app/Contents/Resources/bin/orca)}\"; \"$ORCA\" plugin check . --json",

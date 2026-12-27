@@ -136,6 +136,22 @@ test('extracts agent session IDs, matches wrappers, and enforces allowlist', () 
     agent: 'omp',
     sessionId: 'omp-987654'
   })
+  assert.deepEqual(extractAgentSessionFromArgv(['droid', '--resume', 'droid-112233']), {
+    agent: 'droid',
+    sessionId: 'droid-112233'
+  })
+  assert.deepEqual(extractAgentSessionFromArgv(['kiro', 'resume', 'kiro-445566']), {
+    agent: 'kiro',
+    sessionId: 'kiro-445566'
+  })
+  assert.deepEqual(extractAgentSessionFromArgv(['qwen', '--session', 'qwen-778899']), {
+    agent: 'qwen-code',
+    sessionId: 'qwen-778899'
+  })
+  assert.deepEqual(extractAgentSessionFromArgv(['hermes', '--chat-id=hermes-990011']), {
+    agent: 'hermes',
+    sessionId: 'hermes-990011'
+  })
 
   const cfg: ReviveConfig = {
     ...DEFAULT_CONFIG,

@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Manual snapshot deletion across core storage (`deleteSnapshot`), locked engine helper (`performDeleteSnapshot`), CLI (`orca-revive delete <snapshot-id>` / `orca-revive snapshot delete <snapshot-id>`), worker request (`revive.snapshot.delete`), and 2-step **Delete snapshot** button in the Restore tab.
+- AI agent instructions ([`AGENTS.md`](AGENTS.md)), official Orca release/tagging rules ([`docs/RELEASING.md`](docs/RELEASING.md)), and static verification script (`.github/scripts/release-check.mjs`) enforcing locked tag immutability, SemVer monotonicity, runtime diff classification, and re-approval trigger checks.
+- Expanded `[agent_extra_args]` and CLI `argv` session-ID extraction for `droid`, `kiro`, `qwen-code` (`qwen`), `kimi`, `codebuddy`, `qoder`, `qoder-cn`, `mimo-code`, and `hermes`, plus generic `resume <session-id>` and `--chat-id` matching.
+- Automatic `--experimental-strip-types` re-exec fallback in `bin/orca-revive.mjs` for Node.js `22.15.0`–`22.17.x`.
+
+### Fixed
+
+- Preserve explicit `config.toml` values (`resume_agents`, `match_program_basename`, `retention`, `auto_save`, `auto_restore`, `allowed_programs`) over untouched Orca Settings defaults, and refresh panel status live via `orca.settings.onDidChange`.
+- Updated `homepage` in `orca-plugin.json` and `package.json` to the canonical Orca plugin directory page (`https://orca.dev/plugins/ByBogon/orca-revive`).
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

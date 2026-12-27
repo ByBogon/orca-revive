@@ -11,7 +11,7 @@
     "url": "https://github.com/ByBogon"
   },
   "repository": "https://github.com/ByBogon/orca-revive",
-  "homepage": "https://github.com/ByBogon/orca-revive#readme",
+  "homepage": "https://orca.dev/plugins/ByBogon/orca-revive",
   "icon": "assets/icon.webp",
   "cover": {
     "path": "assets/cover.webp",

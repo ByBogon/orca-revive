@@ -7,6 +7,7 @@ import {
   getReviveStatus,
   performAcknowledgeRecovery,
   performApplyClone,
+  performDeleteSnapshot,
   performDeleteSpace,
   performOpenSpace,
   performPlanClone,
@@ -78,18 +79,38 @@ function mergeConfigWithSettings(
 
   return {
     ...fileConfig,
-    auto_save: fileConfig.auto_save || settings.autoSave === true,
-    auto_restore: fileConfig.auto_restore || settings.autoRestore === true,
+    auto_save:
+      fileConfig.auto_save !== DEFAULT_CONFIG.auto_save
+        ? fileConfig.auto_save
+        : typeof settings.autoSave === 'boolean'
+          ? settings.autoSave
+          : fileConfig.auto_save,
+    auto_restore:
+      fileConfig.auto_restore !== DEFAULT_CONFIG.auto_restore
+        ? fileConfig.auto_restore
+        : typeof settings.autoRestore === 'boolean'
+          ? settings.autoRestore
+          : fileConfig.auto_restore,
     resume_agents:
-      typeof settings.resumeAgents === 'boolean' ? settings.resumeAgents : fileConfig.resume_agents,
+      fileConfig.resume_agents !== DEFAULT_CONFIG.resume_agents
+        ? fileConfig.resume_agents
+        : typeof settings.resumeAgents === 'boolean'
+          ? settings.resumeAgents
+          : fileConfig.resume_agents,
     match_program_basename:
-      typeof settings.matchProgramBasename === 'boolean'
-        ? settings.matchProgramBasename
-        : fileConfig.match_program_basename,
+      fileConfig.match_program_basename !== DEFAULT_CONFIG.match_program_basename
+        ? fileConfig.match_program_basename
+        : typeof settings.matchProgramBasename === 'boolean'
+          ? settings.matchProgramBasename
+          : fileConfig.match_program_basename,
     retention:
-      typeof settings.retention === 'number' && Number.isInteger(settings.retention) && settings.retention >= 1
-        ? settings.retention
-        : fileConfig.retention,
+      fileConfig.retention !== DEFAULT_CONFIG.retention
+        ? fileConfig.retention
+        : typeof settings.retention === 'number' &&
+            Number.isInteger(settings.retention) &&
+            settings.retention >= 1
+          ? settings.retention
+          : fileConfig.retention,
     allowed_programs:
       fileConfig.allowed_programs.length > 0 ? fileConfig.allowed_programs : parsedAllowed
   }
@@ -402,7 +423,10 @@ async function loadEffectiveConfig(orca: OrcaWorkerApi): Promise<{
   const hasSettingsOverride =
     settings.autoSave === true ||
     settings.autoRestore === true ||
-    (typeof settings.allowedPrograms === 'string' && settings.allowedPrograms.trim().length > 0)
+    (typeof settings.allowedPrograms === 'string' && settings.allowedPrograms.trim().length > 0) ||
+    settings.matchProgramBasename === true ||
+    settings.resumeAgents === false ||
+    (typeof settings.retention === 'number' && settings.retention !== DEFAULT_CONFIG.retention)
   return {
     config: mergeConfigWithSettings(fileConfig, settings),
     exists,
@@ -632,6 +656,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   )
 
+  activeDisposables.push(
+    orca.settings.onDidChange(() => {
+      void (async () => {
+        const nextStatus = await computeStatus(orca)
+        await emitChanged(orca, nextStatus)
+      })().catch((err) => {
+        orca.log(`Settings refresh skipped: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    })
+  )
+
   // Panel request handlers.
   activeDisposables.push(
     orca.panels.handle('revive.status', async (input) => {
@@ -701,6 +736,57 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         snapshotId: res.snapshot.id,
         message: `Saved ${res.snapshot.summary.commandPaneCount} of ${res.snapshot.summary.paneCount} panes.`
       }
+    })
+  )
+
+  activeDisposables.push(
+    orca.panels.handle('revive.snapshot.delete', async ({ snapshotId }) => {
+      const trimmed = snapshotId.trim()
+      if (!trimmed) {
+        const err = new Error('Snapshot ID is required.') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const fixture = await readFixture(orca)
+      if (fixture) {
+        const before = fixture.status.snapshots.length
+        fixture.status.snapshots = fixture.status.snapshots.filter((s) => s.id !== trimmed)
+        const deleted = fixture.status.snapshots.length < before
+        if (deleted && fixture.status.latest?.id === trimmed) {
+          if (fixture.status.snapshots.length > 0) {
+            const next = fixture.status.snapshots[0]
+            fixture.status.latest = {
+              id: next.id,
+              createdAt: next.createdAt,
+              createdAtMs: next.createdAtMs,
+              runtimeId: fixture.runtimeId ?? 'fixture',
+              trigger: next.trigger,
+              summary: {
+                workspaceCount: fixture.status.workspaces.length,
+                paneCount: next.paneCount,
+                commandPaneCount: next.commandPaneCount,
+                agentPaneCount: next.agentPaneCount
+              }
+            }
+          } else {
+            fixture.status.latest = null
+            fixture.status.panes = []
+          }
+        }
+        const nextStatus = cloneJson(fixture.status)
+        await emitChanged(orca, nextStatus)
+        return { deleted, deletedId: deleted ? trimmed : null, status: nextStatus }
+      }
+      const paths = resolvePaths()
+      const res = await performDeleteSnapshot(paths, trimmed)
+      if (!res.ok) {
+        const err = new Error('Another orca-revive operation is already running.') as Error & { code: string }
+        err.code = 'conflict'
+        throw err
+      }
+      const nextStatus = await computeStatus(orca)
+      await emitChanged(orca, nextStatus)
+      return { deleted: res.deleted, deletedId: res.deletedId, status: nextStatus }
     })
   )
 

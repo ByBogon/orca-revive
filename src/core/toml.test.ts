@@ -46,6 +46,20 @@ match_env = { CLAUDE_CONFIG_DIR = "/opt/profiles/claude-local" }
   assert.deepEqual(roundTripped, cfg)
 })
 
+test('accepts reviewed extra args for newly supported agents', () => {
+  const cfg = parseConfigToml(`
+[agent_extra_args]
+droid = ["--model", "sonnet"]
+kiro = ["-m", "auto"]
+qwen-code = ["--model", "qwen3-coder"]
+hermes = ["--model", "default"]
+`)
+  assert.deepEqual(cfg.agent_extra_args.droid, ['--model', 'sonnet'])
+  assert.deepEqual(cfg.agent_extra_args.kiro, ['-m', 'auto'])
+  assert.deepEqual(cfg.agent_extra_args['qwen-code'], ['--model', 'qwen3-coder'])
+  assert.deepEqual(cfg.agent_extra_args.hermes, ['--model', 'default'])
+})
+
 const isConfigErr = (err: unknown): boolean => err instanceof ConfigValidationError
 
 test('rejects unknown keys and invalid types', () => {

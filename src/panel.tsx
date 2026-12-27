@@ -38,6 +38,7 @@ const busyActionAtom = atom<string | null>('busyAction', null)
 const noticeAtom = atom<{ tone: Tone; text: string } | null>('notice', null)
 const errorAtom = atom<string | null>('error', null)
 const confirmRelaunchAtom = atom<boolean>('confirmRelaunch', false)
+const snapshotDeleteConfirmAtom = atom<string | null>('snapshotDeleteConfirm', null)
 
 // Spaces tab state
 const newSpaceNameAtom = atom<string>('newSpaceName', '')
@@ -119,6 +120,29 @@ async function handleSaveNow(): Promise<void> {
     applyStatus(res.status)
     set(selectedSnapshotId, res.snapshotId)
     set(noticeAtom, { tone: 'success', text: res.message })
+  } catch (err) {
+    set(errorAtom, errorMessage(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
+  if (read(busyActionAtom)) return
+  set(busyActionAtom, 'snapshot-delete')
+  set(snapshotDeleteConfirmAtom, null)
+  set(errorAtom, null)
+  set(noticeAtom, null)
+  try {
+    const res = await plugin.request('revive.snapshot.delete', { snapshotId })
+    set(selectedSnapshotId, res.status.latest?.id ?? '')
+    applyStatus(res.status)
+    set(noticeAtom, {
+      tone: res.deleted ? 'neutral' : 'warning',
+      text: res.deleted
+        ? `Deleted snapshot ${res.deletedId ?? snapshotId}.`
+        : `Snapshot ${snapshotId} was already removed.`
+    })
   } catch (err) {
     set(errorAtom, errorMessage(err))
   } finally {
@@ -403,6 +427,8 @@ export default function Panel() {
     label: `${s.id.slice(0, 20)} (${s.commandPaneCount}/${s.paneCount} cmd)`
   }))
 
+  const currentSnapshotId = read(selectedSnapshotId) || status.latest?.id || ''
+
   const workspaceOptions = status.workspaces.map((w) => ({
     value: w.id,
     label: w.name
@@ -504,10 +530,46 @@ export default function Panel() {
                     options={snapshotOptions}
                     disabled={isBusy}
                     onChange={(value) => {
+                      set(snapshotDeleteConfirmAtom, null)
                       set(selectedSnapshotId, value)
                       void refreshStatus(value)
                     }}
                   />
+                ) : null}
+
+                {status.latest && currentSnapshotId ? (
+                  <Row justify="end" gap="xs" align="center">
+                    {read(snapshotDeleteConfirmAtom) === currentSnapshotId ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={isBusy}
+                          onPress={() => set(snapshotDeleteConfirmAtom, null)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          size="xs"
+                          tone="danger"
+                          disabled={isBusy}
+                          onPress={() => void handleDeleteSnapshot(currentSnapshotId)}
+                        >
+                          Confirm delete snapshot
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        tone="danger"
+                        disabled={isBusy}
+                        onPress={() => set(snapshotDeleteConfirmAtom, currentSnapshotId)}
+                      >
+                        Delete snapshot
+                      </Button>
+                    )}
+                  </Row>
                 ) : null}
               </Stack>
             </Card>

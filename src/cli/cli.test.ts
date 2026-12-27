@@ -80,6 +80,20 @@ test('CLI runs end-to-end save, status, preview, space, and restore JSON contrac
     const statusOut = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'status'], { encoding: 'utf8' }))
     assert.equal(statusOut.result.latest.id, saveOut.result.snapshot.id)
 
+    // Save a second snapshot, delete the second one, and confirm latest falls back to the first
+    const saveOut2 = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'save'], { encoding: 'utf8' }))
+    assert.notEqual(saveOut2.result.snapshot.id, saveOut.result.snapshot.id)
+    const delLatest = JSON.parse(
+      execFileSync(process.execPath, [CLI_BIN, ...common, 'delete', saveOut2.result.snapshot.id], { encoding: 'utf8' })
+    )
+    assert.equal(delLatest.result.deleted, true)
+    assert.equal(delLatest.result.nextLatestId, saveOut.result.snapshot.id)
+    const delLast = JSON.parse(
+      execFileSync(process.execPath, [CLI_BIN, ...common, 'snapshot', 'delete', saveOut.result.snapshot.id], { encoding: 'utf8' })
+    )
+    assert.equal(delLast.result.deleted, true)
+    assert.equal(delLast.result.nextLatestId, null)
+
     // Space save & list
     const spaceOut = JSON.parse(
       execFileSync(process.execPath, [CLI_BIN, ...common, 'space', 'save', 'demo-space'], { encoding: 'utf8' })

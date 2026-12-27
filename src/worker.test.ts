@@ -117,10 +117,14 @@ test('worker answers panel requests, tracks agent sessions, and updates status b
   assert.equal(status.latest?.id, 'snap-1')
   assert.equal(status.panes.length, 2)
 
-  // Save creates a new snapshot and posts revive.changed
+  // Save creates a new snapshot, posts revive.changed, and manual delete removes it
   const saved = await worker.request('revive.save')
   assert.equal(saved.status.snapshots.length, 2)
   assert.ok(worker.posts.some((p) => p.event === 'revive.changed'))
+  const deletedSnap = await worker.request('revive.snapshot.delete', { snapshotId: saved.snapshotId })
+  assert.equal(deletedSnap.deleted, true)
+  assert.equal(deletedSnap.status.snapshots.length, 1)
+  assert.equal(deletedSnap.status.latest?.id, 'snap-1')
 
   // Save space and delete space
   const spaceRes = await worker.request('revive.space.save', { name: 'dev-stack' })
@@ -355,6 +359,108 @@ test('worker auto_restore runs once per daemon boot generation and skips re-acti
     )
     assert.equal(host2.callsOf('terminal.sendText').length, 0)
     await worker2.deactivate()
+  } finally {
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('worker preserves explicit config.toml values over Orca Settings defaults and refreshes on settings change', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-settings-'))
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = createFastMockOrcaBin(root)
+
+  try {
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(
+      join(configDir, 'config.toml'),
+      [
+        'resume_agents = false',
+        'match_program_basename = true',
+        'retention = 25',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const host = mockHost({
+      settings: {
+        resumeAgents: true,
+        matchProgramBasename: false,
+        retention: 10,
+        allowedPrograms: 'ssh, top'
+      },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const status = await worker.request('revive.status')
+    assert.equal(status.config.resume_agents, false)
+    assert.equal(status.config.match_program_basename, true)
+    assert.equal(status.config.retention, 25)
+    assert.deepEqual(status.config.allowed_programs, ['ssh', 'top'])
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+
+    // Verify settings.onDidChange immediately emits revive.changed
+    const holder: { onSettingsChange: (() => void) | null } = { onSettingsChange: null }
+    const posted: string[] = []
+    const noop = () => ({ dispose() {} })
+    await main.default({
+      api: { major: 1, minor: 10 },
+      commands: { register: noop },
+      events: { on: noop },
+      hooks: { on: noop },
+      host: {
+        has: () => false,
+        call: async () => ({ workspaces: [], agents: [], sessions: [], truncated: false })
+      },
+      panels: {
+        handle: noop,
+        post: (event: string) => {
+          posted.push(event)
+        }
+      },
+      storage: {
+        get: async () => makeFixture().__check_fixture__,
+        set: async () => {},
+        delete: async () => {},
+        keys: async () => [],
+        onDidChange: noop
+      },
+      settings: {
+        get: async () => ({}),
+        set: async () => {},
+        onDidChange: (cb: () => void) => {
+          holder.onSettingsChange = cb
+          return { dispose() {} }
+        }
+      },
+      secrets: { get: async () => null, set: async () => {}, delete: async () => {} },
+      grantedCapabilities: [],
+      log: () => {}
+    } as never)
+    assert.ok(holder.onSettingsChange, 'expected worker to subscribe to orca.settings.onDidChange')
+    holder.onSettingsChange()
+    await waitFor(
+      () => posted.includes('revive.changed'),
+      () => JSON.stringify({ posted })
+    )
+    main.deactivate()
   } finally {
     if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
     else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir

@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml"><img src="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/ByBogon/orca-revive/releases/latest"><img src="https://img.shields.io/github/v/release/ByBogon/orca-revive?label=release&color=0284c7" alt="Latest release" /></a>
+  <a href="https://orca.dev/plugins/ByBogon/orca-revive"><img src="https://img.shields.io/badge/orca%20directory-listed-0284c7" alt="Orca Plugin Directory" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.15-339933.svg" alt="Node >= 22.15" />
   <img src="https://img.shields.io/badge/orca-%3E%3D1.4.259-0284c7.svg" alt="Orca >= 1.4.259" />
@@ -118,7 +119,7 @@ Everything defaults to **off** (`auto_save = false`, `auto_restore = false`, `al
 - **macOS and Linux local workspaces** for hookless OS process-tree inspection (`ps`, `lsof`, `sysctl` / `/proc/sys/kernel/random/boot_id`) and Zsh/Bash/Fish hooks. Remote SSH and WSL daemon process trees are not inspected directly.
 - **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
 
-[Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Releasing](docs/RELEASING.md) · [AI Agent Guide](AGENTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 ---
 

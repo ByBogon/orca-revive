@@ -232,6 +232,43 @@ export function pruneSnapshots(paths: RevivePaths, retention: number): number {
   return removed
 }
 
+export function deleteSnapshot(
+  paths: RevivePaths,
+  selector: string
+): { deleted: boolean; deletedId: string | null; nextLatestId: string | null } {
+  const trimmed = selector.trim()
+  const id = trimmed.endsWith('.json') ? trimmed.slice(0, -'.json'.length) : trimmed
+  if (!id || id === '.' || id === '..' || id.includes('..') || !/^[A-Za-z0-9._-]+$/.test(id)) {
+    throw new Error(`Invalid snapshot ID: "${selector}"`)
+  }
+  const targetPath = join(paths.snapshotsDir, `${id}.json`)
+  if (!existsSync(targetPath)) {
+    return {
+      deleted: false,
+      deletedId: null,
+      nextLatestId: loadLatestSnapshot(paths)?.id ?? null
+    }
+  }
+  unlinkSync(targetPath)
+  const remaining = listSnapshots(paths)
+  if (remaining.length > 0) {
+    const next = remaining[0]
+    atomicWriteJson(paths.latestFile, {
+      id: next.snapshot.id,
+      filePath: next.filePath,
+      createdAt: next.snapshot.createdAt,
+      createdAtMs: next.snapshot.createdAtMs
+    })
+    return { deleted: true, deletedId: id, nextLatestId: next.snapshot.id }
+  }
+  try {
+    if (existsSync(paths.latestFile)) unlinkSync(paths.latestFile)
+  } catch {
+    // Ignore missing latest pointer file.
+  }
+  return { deleted: true, deletedId: id, nextLatestId: null }
+}
+
 export function loadJournal(paths: RevivePaths): RecoveryJournal {
   const existing = readJsonIfExists<RecoveryJournal>(paths.journalFile)
   if (existing && existing.schemaVersion === 1) {

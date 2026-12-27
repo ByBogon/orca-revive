@@ -16,6 +16,7 @@ import {
 import {
   acknowledgeRecovery,
   deleteNamedSpace,
+  deleteSnapshot,
   isBootPaneClaimed,
   isLockHeld,
   listNamedSpaces,
@@ -720,6 +721,18 @@ export async function performApplyClone(params: {
 
 export function performAcknowledgeRecovery(paths: RevivePaths, generation: string) {
   return acknowledgeRecovery(paths, generation)
+}
+
+export async function performDeleteSnapshot(
+  paths: RevivePaths,
+  selector: string
+): Promise<
+  | { ok: true; deleted: boolean; deletedId: string | null; nextLatestId: string | null }
+  | { ok: false; busy: LockBusyResponse }
+> {
+  const locked = await withOperationLock(paths, 'snapshot-delete', () => deleteSnapshot(paths, selector))
+  if (!locked.locked) return { ok: false, busy: locked.busy }
+  return { ok: true, ...locked.value }
 }
 
 export function handleHookEvent(params: {

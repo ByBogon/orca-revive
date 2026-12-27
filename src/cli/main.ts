@@ -133,6 +133,7 @@ Commands:
   restore [--snapshot <id|file>] [--rehydrate | --recreate] [--worktree <sel>] [--dry-run] [--yes]
                                           Relaunch idle panes and/or rebuild missing tabs/panes
   list                                    List retained snapshots
+  delete <snapshot-id>                    Delete a retained snapshot by ID (alias: snapshot delete)
 
   space save <name> [--worktree <sel>]    Save a workspace layout & commands as a named space
   space preview <name>                    Preview opening a named space
@@ -421,6 +422,28 @@ export async function runCli(argv: string[]): Promise<number> {
             `${item.id}\t${item.createdAt}\t${item.trigger}\t${item.summary.commandPaneCount}/${item.summary.paneCount} cmd\n`
           )
         }
+      }
+      return 0
+    }
+
+    if (cmd === 'delete' || (cmd === 'snapshot' && sub === 'delete')) {
+      const targetId = cmd === 'delete' ? sub : positionals[2]
+      if (!targetId) throw new Error('Usage: orca-revive delete <snapshot-id>')
+      const { performDeleteSnapshot } = await import('../core/engine')
+      const res = await performDeleteSnapshot(paths, targetId)
+      if (!res.ok) {
+        if (asJson) emitJson(res.busy)
+        else process.stdout.write('Another orca-revive operation is running.\n')
+        return 1
+      }
+      if (asJson) {
+        emitJson({ result: { deleted: res.deleted, deletedId: res.deletedId, nextLatestId: res.nextLatestId } })
+      } else if (res.deleted) {
+        process.stdout.write(
+          `Deleted snapshot ${res.deletedId}${res.nextLatestId ? ` (latest is now ${res.nextLatestId})` : ' (no snapshots remain)'}.\n`
+        )
+      } else {
+        process.stdout.write(`Snapshot "${targetId}" not found.\n`)
       }
       return 0
     }

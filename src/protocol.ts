@@ -36,6 +36,10 @@ declare module 'orca' {
     'revive.save': {
       output: { status: ReviveStatusResult; snapshotId: string; message: string }
     }
+    'revive.snapshot.delete': {
+      input: { snapshotId: string }
+      output: { deleted: boolean; deletedId: string | null; status: ReviveStatusResult }
+    }
     'revive.preview': {
       input: { snapshotId?: string; mode?: RestoreMode; worktreeFilter?: string } | undefined
       output: RestorePreviewResult
