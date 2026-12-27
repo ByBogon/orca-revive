@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+### Fixed
+
+- Emit `--resume=<sessionId>` for `omp` and `pi` instead of the invalid `--session` flag (`opencode` and `opencode2` continue to use `--session <sessionId>`).
+- Map `agy` to `antigravity` in agent normalization, `--conversation` / `--restore` argv extraction, allowlist cross-matching, and `PATH`-aware resume binary selection.
+- Extract exact live session IDs from open `.jsonl` file descriptors (`lsof -Fn` on macOS/BSD and `/proc/<pid>/fd` on Linux) for `codex`, `omp`, `pi`, and `claude`, strip `<ISO-timestamp>_` prefixes from `omp`/`pi` session filenames, and pass batched `ps lstart` foreground start times (`codex` line-1 `timestamp` fallback) into session-file matching.
+- Scrub raw launch flags and prompt arguments from `SavedPaneRecord` and `panes/<handle>.json` for recognized agent executables, and refuse raw launch replay in `buildCommandForPane` when an agent's `sessionId` is unresolved (even if the executable or `"*"` is allowlisted).
+- Fix `Rule 1` pre-boot retention `commandPaneCount` to count retained agent-only panes without raw `command`.
+- Map `paneKey` (`tabId:leafId`) to terminal handles in CLI `orca agent list` parsing (ignoring chat agents and never treating internal `orcaSessionId` as provider `sessionId`), and mirror worker `agents.list` observations into `observed-sessions.json` for immediate CLI visibility.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

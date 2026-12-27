@@ -11,7 +11,7 @@ import {
 } from '../core/storage'
 import type { RestoreMode, ReviveStatusResult, SupportedShell } from '../core/types'
 
-const VERSION = '0.2.0'
+const VERSION = '0.2.1'
 
 type ParsedArgs = {
   positionals: string[]

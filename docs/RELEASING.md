@@ -28,12 +28,15 @@ Run `npm run release:check` to inspect which files changed since the latest SemV
 
 The community catalog locks every published `<plugin-id>@<version>` permanently to its first-seen commit SHA and `contentHash`.
 
-Currently locked release:
+Currently locked releases:
 
 - **`bybogon.revive@0.1.0`**
   - Tag: `v0.1.0`
   - Commit: `af101e974fac1026f04e0560503791720a60c4cb`
   - `contentHash`: `f7a3f3d726ba80a81eeb52dd59ec1c87f609be387af9d24490c653479e4492d8`
+- **`bybogon.revive@0.2.0`**
+  - Tag: `v0.2.0`
+  - Commit: `d4496b387100e3203466ec7b8e8d2a0b8ee51d4e`
 
 **Never delete, move, recreate, or force-push an indexed tag.** A moved tag is refused by `stablyai/orca-community-plugins`. Always ship fixes under a strictly newer `vX.Y.Z` tag.
 
