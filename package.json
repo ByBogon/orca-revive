@@ -1,6 +1,6 @@
 {
   "name": "orca-revive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Session, terminal program, and exact AI agent conversation revival for Orca",
   "license": "Apache-2.0",
   "author": "bybogon",

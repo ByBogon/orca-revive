@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 if (process.argv.length === 3 && (process.argv[2] === '--version' || process.argv[2] === '-v')) {
-  process.stdout.write('0.1.0\n')
+  process.stdout.write('0.2.0\n')
   process.exit(0)
 }
 

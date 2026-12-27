@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -36,15 +37,22 @@ jobs:
 
       - name: Extract release notes from CHANGELOG.md
         run: |
-          awk -v v="$VERSION" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
-            on && /^## \[/ { exit }
-            on { print }
-          ' CHANGELOG.md > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then
-            echo "::error::CHANGELOG.md has no section for $VERSION"
-            exit 1
-          fi
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const ver = process.env.VERSION;
+            const lines = readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+            const header = "## [" + ver + "]";
+            let on = false;
+            const out = [];
+            for (const line of lines) {
+              if (!on) { if (line.startsWith(header)) on = true; continue; }
+              if (line.startsWith("## [")) break;
+              out.push(line);
+            }
+            const notes = out.join("\n").trim();
+            if (!notes) { console.error("::error::CHANGELOG.md has no section for " + ver); process.exit(1); }
+            writeFileSync("notes.md", notes + "\n", "utf8");
+          '
 
       - name: Cache the Orca package
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

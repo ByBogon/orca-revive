@@ -35,8 +35,9 @@ try {
   }
 
   // 1. CLI smoke on active Node runtime.
+  const expectedVer = JSON.parse(readFileSync(join(ROOT, 'orca-plugin.json'), 'utf8')).version
   const ver = execFileSync(process.execPath, [CLI, '--version'], { encoding: 'utf8', env: isolatedEnv }).trim()
-  assert(ver === '0.1.0', `unexpected version output: "${ver}"`)
+  assert(ver === expectedVer, `unexpected version output: "${ver}" (expected "${expectedVer}")`)
 
   const help = execFileSync(process.execPath, [CLI, '--help'], { encoding: 'utf8', env: isolatedEnv })
   assert(help.includes('orca-revive'), '--help missing program name')

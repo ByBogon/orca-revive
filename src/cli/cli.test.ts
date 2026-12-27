@@ -66,8 +66,11 @@ test('CLI runs end-to-end save, status, preview, space, and restore JSON contrac
     const mockOrca = createMockOrcaBin(root)
     const common = ['--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, '--json']
 
+    const manifestVer = (
+      JSON.parse(readFileSync(resolve(process.cwd(), 'orca-plugin.json'), 'utf8')) as { version: string }
+    ).version
     const help = execFileSync(process.execPath, [CLI_BIN, '--help'], { encoding: 'utf8' })
-    assert.match(help, /orca-revive v0\.1\.0/)
+    assert.ok(help.includes(`orca-revive v${manifestVer}`), `Expected help to contain orca-revive v${manifestVer}`)
 
     const zshInit = execFileSync(process.execPath, [CLI_BIN, 'init', 'zsh'], { encoding: 'utf8' })
     assert.match(zshInit, /__orca_revive_preexec/)
