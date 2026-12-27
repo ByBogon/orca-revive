@@ -1,15 +1,19 @@
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
   buildAgentResumeCommand,
   extractAgentSessionFromArgv,
+  extractSessionIdFromOpenFiles,
+  findUniqueSessionFromFiles,
+  isAgentAllowed,
   isProgramAllowed,
   matchAgentLauncher,
+  normalizeAgentName,
   resolveCapturedAgent
 } from './agents'
-import { analyzeProcessTree, buildSnapshotFromInputs, parsePsEwwBatchOutput } from './capture'
+import { analyzeProcessTree, buildSnapshotFromInputs, parsePsEwwBatchOutput, parsePsLstartBatchOutput } from './capture'
 import {
   handleHookEvent,
   handleHookRehydrate,
@@ -964,6 +968,254 @@ test('performSave reads daemonGenerationId claims, GCs stale panes and journal h
     const ctrlPreview = previewRestore({ snapshot: badSnap, runtime: before, config: cfg, mode: 'rehydrate' })
     assert.equal(ctrlPreview.rows[0].decision, 'not_allowed')
     assert.match(ctrlPreview.rows[0].reason, /control characters/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('agent resume syntax, agy mapping, open-FD extraction, start-time fallback, and prompt scrubbing', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-agents-'))
+  try {
+    // Resume syntax per agent CLI contract.
+    const cfg: ReviveConfig = { ...DEFAULT_CONFIG, allowed_programs: ['agy', 'omp', 'codex'] }
+    assert.equal(
+      buildAgentResumeCommand({ agent: 'omp', sessionId: '01a29155-8578-7040-b31a-fc613f5df92a', source: 'session-file' }, cfg),
+      'omp --resume=01a29155-8578-7040-b31a-fc613f5df92a'
+    )
+    assert.equal(
+      buildAgentResumeCommand({ agent: 'pi', sessionId: 'pi-sess-123456', source: 'session-file' }, cfg),
+      'pi --resume=pi-sess-123456'
+    )
+    assert.equal(
+      buildAgentResumeCommand({ agent: 'opencode', sessionId: 'oc-sess-123456', source: 'orca-live' }, cfg),
+      'opencode --session oc-sess-123456'
+    )
+    assert.equal(
+      buildAgentResumeCommand({ agent: 'codex', sessionId: '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7', source: 'session-file' }, cfg),
+      'codex resume 01a2b255-5d8e-7a12-aa02-e12d9ce63ca7'
+    )
+    assert.equal(
+      buildAgentResumeCommand({ agent: 'claude', sessionId: 'cl-sess-123456', source: 'orca-live' }, cfg),
+      'claude --resume cl-sess-123456'
+    )
+
+    // agy <-> antigravity normalization, argv parsing, allowlist cross-match, and PATH selection.
+    assert.equal(normalizeAgentName('agy'), 'antigravity')
+    assert.deepEqual(extractAgentSessionFromArgv(['agy', '--conversation', 'conv-123456']), {
+      agent: 'antigravity',
+      sessionId: 'conv-123456'
+    })
+    assert.deepEqual(extractAgentSessionFromArgv(['agy', '--restore=conv-654321']), {
+      agent: 'antigravity',
+      sessionId: 'conv-654321'
+    })
+    assert.equal(
+      isAgentAllowed({ agent: 'antigravity', sessionId: 'conv-123456', source: 'argv' }, cfg),
+      true
+    )
+    const emptyBin = join(root, 'empty-bin')
+    const agyBin = join(root, 'agy-bin')
+    mkdirSync(emptyBin, { recursive: true })
+    mkdirSync(agyBin, { recursive: true })
+    writeFileSync(join(agyBin, 'agy'), '#!/bin/sh\n', 'utf8')
+    chmodSync(join(agyBin, 'agy'), 0o755)
+    assert.equal(
+      buildAgentResumeCommand(
+        { agent: 'antigravity', sessionId: 'conv-123456', source: 'argv' },
+        cfg,
+        { envPath: emptyBin }
+      ),
+      'antigravity --resume conv-123456'
+    )
+    assert.equal(
+      buildAgentResumeCommand(
+        { agent: 'antigravity', sessionId: 'conv-123456', source: 'argv' },
+        cfg,
+        { envPath: agyBin }
+      ),
+      'agy --resume conv-123456'
+    )
+
+    // Open-FD extraction for omp, pi, codex, claude, plus ambiguity rejection.
+    assert.equal(
+      extractSessionIdFromOpenFiles('omp', [
+        '/test-home/.omp/agent/sessions/-ws-app/2026-12-20T02-43-50-776Z_01a29155-8578-7040-b31a-fc613f5df92a.jsonl',
+        '/test-home/.omp/agent/sessions/-ws-app/2026-12-20T02-43-50-776Z_01a29155-8578-7040-b31a-fc613f5df92a.jsonl.lock.os'
+      ]),
+      '01a29155-8578-7040-b31a-fc613f5df92a'
+    )
+    assert.equal(
+      extractSessionIdFromOpenFiles('pi', [
+        '/test-home/.pi/agent/sessions/proj/2026-12-20T02-43-50-776Z_pi-open-123456.jsonl'
+      ]),
+      'pi-open-123456'
+    )
+    assert.equal(
+      extractSessionIdFromOpenFiles('codex', [
+        '/test-home/.codex/sessions/2026/12/26/rollout-2026-12-26T21-31-08-01a2b255-5d8e-7a12-aa02-e12d9ce63ca7.jsonl'
+      ]),
+      '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7'
+    )
+    assert.equal(
+      extractSessionIdFromOpenFiles('claude', [
+        '/test-home/.claude/projects/-ws-main/sess-openfd-123456.jsonl'
+      ]),
+      'sess-openfd-123456'
+    )
+    assert.equal(
+      extractSessionIdFromOpenFiles('claude', [
+        '/test-home/.claude/projects/-ws-main/sess-one-111111.jsonl',
+        '/test-home/.claude/projects/-ws-main/sess-two-222222.jsonl'
+      ]),
+      null
+    )
+
+    // findUniqueSessionFromFiles prefers open-FD lookup and falls back to timestamp metadata.
+    const fdMatch = findUniqueSessionFromFiles('omp', '/ws/main', {
+      homeDir: root,
+      pid: 4242,
+      readOpenFiles: () => [
+        `${root}/.omp/agent/sessions/-ws-main/2026-12-20T02-43-50-776Z_01a29155-8578-7040-b31a-fc613f5df92a.jsonl`
+      ]
+    })
+    assert.equal(fdMatch?.sessionId, '01a29155-8578-7040-b31a-fc613f5df92a')
+
+    const codexDir = join(root, '.codex', 'sessions', '2026', '12', '26')
+    mkdirSync(codexDir, { recursive: true })
+    const startIso = '2026-12-26T12:31:08.000Z'
+    writeFileSync(
+      join(codexDir, 'rollout-2026-12-26T21-31-08-01a2b255-5d8e-7a12-aa02-e12d9ce63ca7.jsonl'),
+      JSON.stringify({
+        timestamp: startIso,
+        payload: { id: '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7', cwd: '/ws/main' }
+      }) + '\n',
+      'utf8'
+    )
+    const fallbackCodex = findUniqueSessionFromFiles('codex', '/ws/main', {
+      homeDir: root,
+      startedAtMs: Date.parse(startIso) + 5000,
+      readOpenFiles: () => []
+    })
+    assert.equal(fallbackCodex?.sessionId, '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7')
+
+    const ompDir = join(root, '.omp', 'agent', 'sessions', '-ws-main')
+    mkdirSync(ompDir, { recursive: true })
+    writeFileSync(
+      join(ompDir, '2026-12-20T02-43-50-776Z_omp-walk-123456.jsonl'),
+      '{}\n',
+      'utf8'
+    )
+    const fallbackOmp = findUniqueSessionFromFiles('omp', '/ws/main', {
+      homeDir: root,
+      startedAtMs: Date.now(),
+      readOpenFiles: () => []
+    })
+    assert.equal(fallbackOmp?.sessionId, 'omp-walk-123456')
+
+    // parsePsLstartBatchOutput parses C-locale ps lstart output.
+    const startTimes = parsePsLstartBatchOutput(
+      '  321 Sat Dec 26 21:31:08 2026\n  bad line\n'
+    )
+    assert.equal(startTimes.get(321), Date.parse('Sat Dec 26 21:31:08 2026'))
+
+    // Prompt scrubbing & raw-launch-replay refusal for unresolved and resolved agents.
+    const rtUnresolved = makeRuntime({
+      observedAgents: [],
+      liveProcesses: [
+        {
+          handle: 'term_1',
+          tty: 'ttys001',
+          shellPid: 100,
+          shellPgid: 100,
+          tpgid: 101,
+          isIdle: false,
+          isStartup: false,
+          executable: 'codex',
+          argv: ['codex', '--full-auto', 'secret prompt text'],
+          command: 'codex --full-auto "secret prompt text"',
+          cwd: '/ws/main'
+        }
+      ]
+    })
+    const unresolvedSnap = buildSnapshotFromInputs({
+      runtime: rtUnresolved,
+      config: { ...DEFAULT_CONFIG, allowed_programs: ['codex'] },
+      trigger: 'manual',
+      nowMs: 1000
+    })
+    assert.equal(JSON.stringify(unresolvedSnap).includes('secret prompt text'), false)
+    for (const allowed_programs of [['codex'], ['*']]) {
+      const preview = previewRestore({
+        snapshot: unresolvedSnap,
+        runtime: rtUnresolved,
+        config: { ...DEFAULT_CONFIG, allowed_programs },
+        mode: 'rehydrate'
+      })
+      const row = preview.rows.find((r) => r.handle === 'term_1')
+      assert.equal(row?.decision, 'not_allowed')
+      assert.match(row?.reason ?? '', /agent session ID unavailable/)
+    }
+
+    const rtResolved = makeRuntime({
+      observedAgents: [
+        {
+          terminalId: 'term_1',
+          workspaceId: 'repo::/ws/main',
+          agent: 'codex',
+          sessionId: '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7',
+          state: 'working',
+          updatedAt: 2000
+        }
+      ],
+      liveProcesses: rtUnresolved.liveProcesses
+    })
+    const resolvedSnap = buildSnapshotFromInputs({
+      runtime: rtResolved,
+      config: { ...DEFAULT_CONFIG, allowed_programs: ['codex'] },
+      trigger: 'manual',
+      nowMs: 2000
+    })
+    assert.equal(JSON.stringify(resolvedSnap).includes('secret prompt text'), false)
+    const resolvedPreview = previewRestore({
+      snapshot: resolvedSnap,
+      runtime: makeRuntime({ observedAgents: [] }),
+      config: { ...DEFAULT_CONFIG, allowed_programs: ['codex'] },
+      mode: 'rehydrate'
+    })
+    const resolvedRow = resolvedPreview.rows.find((r) => r.handle === 'term_1')
+    assert.equal(resolvedRow?.decision, 'will_resume_agent')
+    assert.equal(resolvedRow?.command, 'codex resume 01a2b255-5d8e-7a12-aa02-e12d9ce63ca7')
+
+    // Hook events extract sessionId when present and scrub raw prompts for agents.
+    const { paths } = tempPaths()
+    try {
+      handleHookEvent({
+        paths,
+        handle: 'term_h_res',
+        cwd: '/ws/main',
+        phase: 'start',
+        command: 'codex --resume sess-hook-123456'
+      })
+      const recRes = loadPaneHookRecords(paths).get('term_h_res')
+      assert.equal(recRes?.agent, 'codex')
+      assert.equal(recRes?.sessionId, 'sess-hook-123456')
+      assert.equal(recRes?.command, 'codex')
+
+      handleHookEvent({
+        paths,
+        handle: 'term_h_prompt',
+        cwd: '/ws/main',
+        phase: 'start',
+        command: 'codex "secret hook prompt"'
+      })
+      const recPrompt = loadPaneHookRecords(paths).get('term_h_prompt')
+      assert.equal(recPrompt?.agent, 'codex')
+      assert.equal(recPrompt?.sessionId, undefined)
+      assert.equal(JSON.stringify(recPrompt).includes('secret hook prompt'), false)
+    } finally {
+      rmSync(paths.stateDir, { recursive: true, force: true })
+      rmSync(paths.configDir, { recursive: true, force: true })
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

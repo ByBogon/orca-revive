@@ -5,6 +5,7 @@ import {
   hasControlCharacters,
   isAgentAllowed,
   isProgramAllowed,
+  isRecognizedAgentExecutable,
   orcaResumeAgentId,
   shellQuote
 } from './agents'
@@ -103,6 +104,14 @@ function buildCommandForPane(
       allowed: false,
       isAgent: false,
       reason: 'idle shell'
+    }
+  }
+
+  if (isRecognizedAgentExecutable(pane.executable, config.agent_launchers)) {
+    return {
+      allowed: false,
+      isAgent: true,
+      reason: 'agent session ID unavailable (refusing raw launch replay)'
     }
   }
 

@@ -5,7 +5,7 @@ import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { performSave } from './core/engine'
 import { resolvePaths } from './core/paths'
-import { loadJournal } from './core/storage'
+import { loadJournal, loadObservedSessions } from './core/storage'
 import { DEFAULT_CONFIG } from './core/toml'
 import * as main from './worker'
 
@@ -549,6 +549,79 @@ test('worker honors configured debounce_ms for auto_save and defaults space.save
       () => JSON.stringify({ posts: worker.posts, logs: worker.logs, refusals: worker.refusals }),
       3000
     )
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('worker mirrors agents.list sessionIds into observed-sessions.json without status events', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-mirror-'))
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = createFastMockOrcaBin(root)
+
+  try {
+    mkdirSync(configDir, { recursive: true })
+    const host = mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'repo::/ws/main',
+              name: 'main',
+              path: '/ws/main',
+              branch: 'refs/heads/main',
+              projectId: 'repo',
+              project: 'demo',
+              kind: 'worktree',
+              hostId: null,
+              status: { state: 'inactive', unread: false, terminalCount: 1, lastActivityAt: null }
+            }
+          ],
+          truncated: false
+        },
+        'terminal.list': {
+          terminals: [{ id: 'term_rotated_1', title: 'Codex' }],
+          truncated: false
+        },
+        'agents.list': {
+          agents: [
+            {
+              terminalId: 'term_rotated_1',
+              agent: 'codex',
+              sessionId: '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7',
+              title: 'Live Codex',
+              state: 'working',
+              stateStartedAt: 1798290005000
+            }
+          ]
+        },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    await worker.request('revive.status')
+
+    const mirrored = loadObservedSessions(resolvePaths())
+    assert.equal(mirrored.get('term_rotated_1')?.agent, 'codex')
+    assert.equal(mirrored.get('term_rotated_1')?.sessionId, '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7')
+
+    const stored = host.data().storage.observed_sessions as Record<string, { sessionId?: string }>
+    assert.equal(stored.term_rotated_1.sessionId, '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7')
+
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {

@@ -1,7 +1,12 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
-import { splitCommandLine } from './agents'
+import {
+  extractAgentSessionFromArgv,
+  isRecognizedAgentExecutable,
+  normalizeAgentName,
+  splitCommandLine
+} from './agents'
 import { buildSnapshotFromInputs, inspectLiveOrcaProcesses } from './capture'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
@@ -181,14 +186,25 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
         }
       }
 
+      const handleByPaneKey = new Map<string, string>()
+      for (const term of terminals) {
+        if (term.tabId && term.leafId) {
+          handleByPaneKey.set(`${term.tabId}:${term.leafId}`, term.handle)
+        }
+      }
+
       const agentsList = Array.isArray(agentRaw.agents) ? agentRaw.agents : []
       const observedAgents: ObservedAgentSession[] = []
       for (const item of agentsList as Array<Record<string, unknown>>) {
+        if (item.kind === 'chat') continue
+        const paneKey = typeof item.paneKey === 'string' ? item.paneKey : ''
         const terminalId = typeof item.terminalHandle === 'string'
           ? item.terminalHandle
           : typeof item.terminalId === 'string'
             ? item.terminalId
-            : ''
+            : paneKey
+              ? (handleByPaneKey.get(paneKey) ?? '')
+              : ''
         if (!terminalId) continue
         observedAgents.push({
           terminalId,
@@ -762,6 +778,16 @@ export function handleHookEvent(params: {
     return
   }
   const tokens = params.command ? splitCommandLine(params.command.trim()) : []
+  const argvAgent = params.phase === 'start' && tokens.length > 0 ? extractAgentSessionFromArgv(tokens) : null
+  const recognizedAgent =
+    params.phase === 'start' && tokens.length > 0
+      ? (argvAgent?.agent ?? normalizeAgentName(tokens[0]))
+      : null
+  const isAgentExe =
+    params.phase === 'start' &&
+    tokens.length > 0 &&
+    (Boolean(recognizedAgent) || isRecognizedAgentExecutable(tokens[0]))
+
   savePaneHookRecord(params.paths, {
     handle: params.handle,
     paneKey: params.paneKey,
@@ -770,7 +796,15 @@ export function handleHookEvent(params: {
     cwd: params.cwd,
     state: params.phase === 'start' ? 'running' : 'idle',
     ...(params.phase === 'start' && tokens.length > 0
-      ? { executable: tokens[0], argv: tokens, command: params.command }
+      ? isAgentExe
+        ? {
+            executable: tokens[0],
+            argv: [tokens[0]],
+            command: tokens[0],
+            ...(recognizedAgent ? { agent: recognizedAgent } : {}),
+            ...(argvAgent ? { sessionId: argvAgent.sessionId } : {})
+          }
+        : { executable: tokens[0], argv: tokens, command: params.command }
       : {}),
     ...(params.envHints ? { envHints: params.envHints } : {}),
     exitCode: params.exitCode ?? null,

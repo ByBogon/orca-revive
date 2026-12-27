@@ -111,6 +111,7 @@ declare module 'node:child_process' {
     encoding?: 'utf8'
     timeout?: number
     maxBuffer?: number
+    env?: NodeJS.ProcessEnv
   }
   export function execFile(
     file: string,

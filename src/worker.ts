@@ -314,6 +314,41 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi): Promise<RuntimeStateSna
     hostWorkspaceIds.has(l.worktreeId)
   )
 
+  if (!fixture && observedMap.size > 0) {
+    const activeHandles =
+      enrichedTerminals.length > 0 ? new Set(enrichedTerminals.map((t) => t.handle)) : undefined
+    const pruned = pruneObservedSessionEntries([...observedMap.values()], {
+      activeHandles,
+      maxEntries: MAX_OBSERVED_SESSIONS
+    })
+    const mapObj: Record<string, JsonValue> = {}
+    for (const item of pruned) {
+      mapObj[item.terminalId] = item as unknown as JsonValue
+    }
+    try {
+      await orca.storage.set(OBSERVED_KEY, mapObj)
+    } catch {
+      // Ignore if storage:own is unavailable.
+    }
+    try {
+      const paths = resolvePaths()
+      const disk = loadObservedSessions(paths)
+      for (const item of pruned) {
+        const existing = disk.get(item.terminalId)
+        if (!existing || item.updatedAt >= existing.updatedAt || (item.sessionId && !existing.sessionId)) {
+          disk.set(item.terminalId, {
+            ...existing,
+            ...item,
+            sessionId: item.sessionId ?? existing?.sessionId ?? null
+          })
+        }
+      }
+      saveObservedSessions(paths, disk, { activeHandles, maxEntries: MAX_OBSERVED_SESSIONS })
+    } catch {
+      // Ignore filesystem errors in restricted environments.
+    }
+  }
+
   return {
     runtimeId: 'orca-worker',
     daemonGenerationId: resolveDaemonGenerationId({ fallbackRuntimeId: 'orca-worker' }),

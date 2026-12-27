@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
-import { resolveCapturedAgent, splitCommandLine } from './agents'
+import { isRecognizedAgentExecutable, resolveCapturedAgent, splitCommandLine } from './agents'
 import { generateSnapshotId } from './storage'
 import type {
   DetectedLiveProcess,
@@ -186,12 +186,45 @@ export function readProcessEnvHints(pid: number): Record<string, string> {
   return readProcessEnvHintsBatch([pid]).get(pid) ?? {}
 }
 
+export function parsePsLstartBatchOutput(output: string): Map<number, number> {
+  const result = new Map<number, number>()
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
+    if (!match) continue
+    const pid = Number(match[1])
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    const parsed = Date.parse(match[2])
+    if (Number.isFinite(parsed)) {
+      result.set(pid, parsed)
+    }
+  }
+  return result
+}
+
+export function readProcessStartTimesBatch(pids: number[]): Map<number, number> {
+  const result = new Map<number, number>()
+  const unique = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))]
+  if (unique.length === 0) return result
+  try {
+    const out = execFileSync('ps', ['-o', 'pid=,lstart=', '-p', unique.join(',')], {
+      encoding: 'utf8',
+      timeout: 2000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C' }
+    })
+    return parsePsLstartBatchOutput(out)
+  } catch {
+    return result
+  }
+}
+
 export function analyzeProcessTree(
   entries: ProcessTableEntry[],
   options: {
     ptyHostPids?: number[]
     readEnvHints?: (pid: number) => Record<string, string>
     cwds?: Map<number, string>
+    startTimes?: Map<number, number>
   } = {}
 ): DetectedLiveProcess[] {
   const byPid = new Map<number, ProcessTableEntry>()
@@ -294,6 +327,8 @@ export function analyzeProcessTree(
 
     const cwdPid = foregroundPid ?? shell.pid
     const cwd = options.cwds?.get(cwdPid) ?? options.cwds?.get(shell.pid)
+    const foregroundStartedAtMs =
+      foregroundPid !== undefined ? options.startTimes?.get(foregroundPid) : undefined
 
     results.push({
       handle: envHints.ORCA_TERMINAL_HANDLE,
@@ -307,6 +342,7 @@ export function analyzeProcessTree(
       isIdle,
       isStartup,
       ...(foregroundPid !== undefined ? { foregroundPid } : {}),
+      ...(foregroundStartedAtMs !== undefined ? { foregroundStartedAtMs } : {}),
       ...(executable ? { executable } : {}),
       ...(argv ? { argv } : {}),
       ...(command ? { command } : {}),
@@ -323,12 +359,15 @@ export function inspectLiveOrcaProcesses(ptyHostPids?: number[]): DetectedLivePr
   if (table.length === 0) return []
   const pre = analyzeProcessTree(table, { ptyHostPids })
   const pidsToStat = pre.flatMap((p) => (p.foregroundPid ? [p.shellPid, p.foregroundPid] : [p.shellPid]))
+  const fgPids = pre.flatMap((p) => (p.foregroundPid ? [p.foregroundPid] : []))
   const cwds = readProcessCwds(pidsToStat)
   const envByPid = readProcessEnvHintsBatch(pidsToStat)
+  const startTimes = readProcessStartTimesBatch(fgPids)
   return analyzeProcessTree(table, {
     ptyHostPids,
     readEnvHints: (pid) => envByPid.get(pid) ?? {},
-    cwds
+    cwds,
+    startTimes
   })
 }
 
@@ -526,7 +565,8 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         historySessions: input.runtime.historySessions,
         launchers: input.config.agent_launchers,
         allowSessionFileLookup: input.allowSessionFileLookup ?? false,
-        pid: liveProc?.foregroundPid
+        pid: liveProc?.foregroundPid,
+        startedAtMs: liveProc?.foregroundStartedAtMs
       })
 
       let retainedFromPrevious = false
@@ -575,7 +615,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
           retainedFromPrevious: true
         })
         paneCount += 1
-        if (previous.command) commandPaneCount += 1
+        if (previous.command || previous.agent) commandPaneCount += 1
         if (previous.agent) agentPaneCount += 1
         continue
       }
@@ -597,6 +637,16 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
 
       if (finalAgent && !executable) {
         executable = finalAgent.launcherExecutable ?? finalAgent.agent
+      }
+
+      // Never persist raw launch flags or initial prompt text for recognized agents.
+      const recognizedAgentExe = isRecognizedAgentExecutable(executable, input.config.agent_launchers)
+      if (finalAgent) {
+        argv = undefined
+        command = undefined
+      } else if (!isIdleShell && recognizedAgentExe && executable) {
+        argv = [executable]
+        command = executable
       }
 
       const finalIsIdle = !finalAgent && (!command || isShellExecutable(executable))

@@ -424,6 +424,7 @@ export type DetectedLiveProcess = {
   isIdle: boolean
   isStartup: boolean
   foregroundPid?: number
+  foregroundStartedAtMs?: number
   executable?: string
   argv?: string[]
   command?: string

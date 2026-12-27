@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { accessSync, constants, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type {
@@ -131,10 +132,24 @@ export function normalizeAgentName(raw: string | null | undefined): string | nul
   const base = basename(raw.trim()).toLowerCase()
   if (base === 'claude-code') return 'claude'
   if (base === 'qwen') return 'qwen-code'
+  if (base === 'agy') return 'antigravity'
   if (base === 'cursor-agent') return 'cursor-agent'
   if (base === 'gh' || base === 'github-copilot') return null
   if (CANONICAL_AGENT_NAMES.has(base)) return base
   return null
+}
+
+export function isRecognizedAgentExecutable(
+  executable: string | undefined,
+  launchers: AgentLauncherRule[] = []
+): boolean {
+  if (!executable || !executable.trim()) return false
+  if (normalizeAgentName(executable) !== null) return true
+  const trimmed = executable.trim()
+  const targetBase = basename(trimmed).toLowerCase()
+  return launchers.some(
+    (rule) => rule.executable === trimmed || basename(rule.executable).toLowerCase() === targetBase
+  )
 }
 
 export function isValidSessionId(id: string | null | undefined): id is string {
@@ -175,13 +190,22 @@ export function extractAgentSessionFromArgv(argv: string[]): { agent: string; se
       token === '-r' ||
       token === '--session' ||
       token === '--session-id' ||
-      token === '--chat-id'
+      token === '--chat-id' ||
+      token === '--conversation' ||
+      token === '--restore'
     ) {
       if (isValidSessionId(rest[i + 1])) {
         return { agent, sessionId: rest[i + 1] }
       }
     }
-    for (const prefix of ['--resume=', '--session=', '--session-id=', '--chat-id=']) {
+    for (const prefix of [
+      '--resume=',
+      '--session=',
+      '--session-id=',
+      '--chat-id=',
+      '--conversation=',
+      '--restore='
+    ]) {
       if (token.startsWith(prefix)) {
         const val = token.slice(prefix.length)
         if (isValidSessionId(val)) {
@@ -245,6 +269,7 @@ export function isAgentAllowed(
   }
   if (info.agent === 'cursor' && isProgramAllowed('cursor-agent', config)) return true
   if (info.agent === 'cursor-agent' && isProgramAllowed('cursor', config)) return true
+  if (info.agent === 'antigravity' && isProgramAllowed('agy', config)) return true
   return false
 }
 
@@ -257,20 +282,42 @@ export function orcaResumeAgentId(agent: string): string {
   return agent === 'cursor-agent' ? 'cursor' : agent
 }
 
+function resolveInstalledExecutable(candidates: string[], envPath?: string): string | null {
+  const pathEnv = envPath ?? process.env.PATH ?? ''
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const dirs = pathEnv.split(sep).filter(Boolean)
+  for (const name of candidates) {
+    for (const dir of dirs) {
+      try {
+        accessSync(join(dir, name), constants.X_OK)
+        return name
+      } catch {
+        // Continue scanning PATH entries.
+      }
+    }
+  }
+  return null
+}
+
 export function buildAgentResumeCommand(
   info: CapturedAgentInfo,
-  config: ReviveConfig
+  config: ReviveConfig,
+  options: { envPath?: string } = {}
 ): string {
-  const exe = info.launcherExecutable ?? info.agent
+  const exe =
+    info.launcherExecutable ??
+    (info.agent === 'antigravity'
+      ? (resolveInstalledExecutable(['antigravity', 'agy'], options.envPath) ?? 'antigravity')
+      : info.agent)
   const extra = config.agent_extra_args[info.agent] ?? []
   const args: string[] = []
 
   if (info.agent === 'codex') {
     args.push(exe, 'resume', info.sessionId, ...extra)
-  } else if (info.agent === 'omp' || info.agent === 'pi' || info.agent === 'opencode' || info.agent === 'opencode2') {
+  } else if (info.agent === 'omp' || info.agent === 'pi') {
+    args.push(exe, `--resume=${info.sessionId}`, ...extra)
+  } else if (info.agent === 'opencode' || info.agent === 'opencode2') {
     args.push(exe, '--session', info.sessionId, ...extra)
-  } else if (info.agent === 'antigravity') {
-    args.push(exe, '--resume', info.sessionId, ...extra)
   } else {
     args.push(exe, '--resume', info.sessionId, ...extra)
   }
@@ -280,6 +327,78 @@ export function buildAgentResumeCommand(
     return `CLAUDE_CONFIG_DIR=${shellQuote(info.profileDir)} ${cmd}`
   }
   return cmd
+}
+
+const CODEX_OPEN_SESSION_RE =
+  /\/sessions\/.*\/rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+const OMP_PI_OPEN_SESSION_RE = /\/sessions\/(?:[^/]+\/)*([^/]+)\.jsonl$/
+const CLAUDE_OPEN_SESSION_RE = /\/projects\/[^/]+\/([^/]+)\.jsonl$/
+const TIMESTAMP_SESSION_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_/
+
+export function extractSessionIdFromOpenFiles(agent: string, openFiles: string[]): string | null {
+  const ids = new Set<string>()
+  for (const rawFile of openFiles) {
+    const file = rawFile.replaceAll('\\', '/')
+    if (agent === 'codex') {
+      const m = CODEX_OPEN_SESSION_RE.exec(file)
+      if (m && isValidSessionId(m[1])) ids.add(m[1])
+    } else if (agent === 'omp' || agent === 'pi') {
+      const m = OMP_PI_OPEN_SESSION_RE.exec(file)
+      if (m) {
+        const id = m[1].replace(TIMESTAMP_SESSION_PREFIX_RE, '')
+        if (isValidSessionId(id)) ids.add(id)
+      }
+    } else if (agent === 'claude') {
+      const m = CLAUDE_OPEN_SESSION_RE.exec(file)
+      if (m && isValidSessionId(m[1])) ids.add(m[1])
+    }
+  }
+  return ids.size === 1 ? ([...ids][0] ?? null) : null
+}
+
+export function readOpenFilesForPid(pid: number): string[] {
+  if (!Number.isInteger(pid) || pid <= 0) return []
+  if (process.platform === 'linux') {
+    const fdDir = `/proc/${pid}/fd`
+    if (!existsSync(fdDir)) return []
+    const files: string[] = []
+    try {
+      for (const entry of readdirSync(fdDir)) {
+        try {
+          const target = readlinkSync(join(fdDir, entry))
+          if (target.startsWith('/')) files.push(target)
+        } catch {
+          // Descriptor closed while scanning.
+        }
+      }
+    } catch {
+      return []
+    }
+    return files
+  }
+
+  let output = ''
+  try {
+    output = execFileSync('lsof', ['-Fn', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 1500,
+      maxBuffer: 2 * 1024 * 1024
+    })
+  } catch (err) {
+    const stdout = (err as { stdout?: unknown })?.stdout
+    if (typeof stdout === 'string') {
+      output = stdout
+    } else {
+      return []
+    }
+  }
+  const files: string[] = []
+  for (const line of output.split(/\r?\n/)) {
+    if (line.startsWith('n/')) {
+      files.push(line.slice(1))
+    }
+  }
+  return files
 }
 
 function encodeClaudeProjectDir(cwd: string): string {
@@ -297,10 +416,13 @@ export function findUniqueSessionFromFiles(
     pid?: number
     startedAtMs?: number
     windowMs?: number
+    readOpenFiles?: (pid: number) => string[]
   } = {}
 ): { sessionId: string; profileDir?: string; profileExplicit?: boolean } | null {
   const home = options.homeDir ?? process.env.HOME ?? homedir()
   const windowMs = options.windowMs ?? 60_000
+  const getOpenFiles = (): string[] =>
+    options.pid ? (options.readOpenFiles ?? readOpenFilesForPid)(options.pid) : []
 
   if (agent === 'claude') {
     const profileExplicit = Boolean(options.claudeConfigDir)
@@ -316,8 +438,12 @@ export function findUniqueSessionFromFiles(
             return { sessionId: parsed.sessionId, profileDir: configDir, profileExplicit }
           }
         } catch {
-          // Fall through to strict unique transcript check.
+          // Fall through to open-FD and strict unique transcript checks.
         }
+      }
+      const fdSession = extractSessionIdFromOpenFiles('claude', getOpenFiles())
+      if (fdSession) {
+        return { sessionId: fdSession, profileDir: configDir, profileExplicit }
       }
     }
 
@@ -350,9 +476,16 @@ export function findUniqueSessionFromFiles(
     return null
   }
 
-  if (agent === 'omp') {
+  if (agent === 'omp' || agent === 'pi') {
+    const baseDir = options.piCodingAgentDir ?? join(home, agent === 'pi' ? '.pi' : '.omp', 'agent')
+    const profileExplicit = Boolean(options.piCodingAgentDir)
+    if (options.pid) {
+      const fdSession = extractSessionIdFromOpenFiles(agent, getOpenFiles())
+      if (fdSession) {
+        return { sessionId: fdSession, profileDir: baseDir, profileExplicit }
+      }
+    }
     if (!options.startedAtMs) return null
-    const baseDir = options.piCodingAgentDir ?? join(home, '.omp', 'agent')
     const sessionsDir = join(baseDir, 'sessions')
     if (!existsSync(sessionsDir)) return null
     const matched: string[] = []
@@ -373,7 +506,7 @@ export function findUniqueSessionFromFiles(
           } else if (entry.endsWith('.json') || entry.endsWith('.jsonl')) {
             const refMs = st.birthtimeMs || st.mtimeMs
             if (Math.abs(refMs - options.startedAtMs!) > windowMs) continue
-            const id = entry.replace(/\.(jsonl|json)$/, '')
+            const id = entry.replace(/\.(jsonl|json)$/, '').replace(TIMESTAMP_SESSION_PREFIX_RE, '')
             if (isValidSessionId(id)) {
               matched.push(id)
             }
@@ -388,17 +521,24 @@ export function findUniqueSessionFromFiles(
       return {
         sessionId: matched[0],
         profileDir: baseDir,
-        profileExplicit: Boolean(options.piCodingAgentDir)
+        profileExplicit
       }
     }
     return null
   }
 
   if (agent === 'codex') {
+    const codexHome = options.codexHome ?? join(home, '.codex')
+    const profileExplicit = Boolean(options.codexHome)
+    if (options.pid) {
+      const fdSession = extractSessionIdFromOpenFiles('codex', getOpenFiles())
+      if (fdSession) {
+        return { sessionId: fdSession, profileDir: codexHome, profileExplicit }
+      }
+    }
     // Only match when a session file explicitly matches the exact cwd and start window uniquely.
     const startedAtMs = options.startedAtMs
     if (!startedAtMs) return null
-    const codexHome = options.codexHome ?? join(home, '.codex')
     const sessionsRoot = join(codexHome, 'sessions')
     if (!existsSync(sessionsRoot)) return null
     const matched: string[] = []
@@ -417,11 +557,16 @@ export function findUniqueSessionFromFiles(
           if (st.isDirectory()) {
             walk(full, depth + 1)
           } else if (entry.startsWith('rollout-') && entry.endsWith('.jsonl')) {
-            const refMs = st.birthtimeMs || st.mtimeMs
-            if (Math.abs(refMs - startedAtMs) > windowMs) continue
             const firstLine = readFileSync(full, 'utf8').split('\n', 1)[0]
             if (!firstLine) continue
-            const meta = JSON.parse(firstLine) as { payload?: { id?: string; cwd?: string } }
+            const meta = JSON.parse(firstLine) as {
+              timestamp?: string
+              payload?: { id?: string; timestamp?: string; cwd?: string }
+            }
+            const rawTs = meta.payload?.timestamp ?? meta.timestamp
+            const parsedTs = rawTs ? Date.parse(rawTs) : NaN
+            const refMs = Number.isFinite(parsedTs) ? parsedTs : (st.birthtimeMs || st.mtimeMs)
+            if (Math.abs(refMs - startedAtMs) > windowMs) continue
             if (meta.payload?.cwd === cwd && isValidSessionId(meta.payload.id)) {
               matched.push(meta.payload.id)
             }
@@ -433,7 +578,7 @@ export function findUniqueSessionFromFiles(
     }
     walk(sessionsRoot, 0)
     if (matched.length === 1) {
-      return { sessionId: matched[0], profileDir: codexHome, profileExplicit: Boolean(options.codexHome) }
+      return { sessionId: matched[0], profileDir: codexHome, profileExplicit }
     }
     return null
   }
@@ -464,6 +609,7 @@ export function resolveCapturedAgent(params: {
   allowSessionFileLookup?: boolean
   pid?: number
   startedAtMs?: number
+  readOpenFiles?: (pid: number) => string[]
 }): CapturedAgentInfo | undefined {
   const envHints = params.envHints ?? params.hook?.envHints
   const argvHit = params.argv ? extractAgentSessionFromArgv(params.argv) : null
@@ -511,7 +657,8 @@ export function resolveCapturedAgent(params: {
       codexHome: envHints?.CODEX_HOME,
       piCodingAgentDir: envHints?.PI_CODING_AGENT_DIR,
       pid: params.pid,
-      startedAtMs: params.startedAtMs
+      startedAtMs: params.startedAtMs,
+      readOpenFiles: params.readOpenFiles
     })
     if (fileMatch) {
       sessionId = fileMatch.sessionId
