@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Pin snapshots beyond normal retention, compare saved panes and layouts, and run read-only diagnostics in the panel or with `pin`, `unpin`, `diff` and `doctor`.
+- Preview snapshot and named space deletion with `--dry-run`. Review changed launch decisions after a clone and open selected commands in new tabs.
+- Select individual restore rows in the panel or repeat `--pane` in CLI preview and restore. Review exact commands and reasons, then confirm idle relaunches separately from missing tabs.
+- Check for changed terminal state at `interval_seconds` and after terminal additions or removals when automatic saves are enabled. Skip duplicate captures and incomplete host lists.
+
+### Fixed
+
+- Honor explicit file settings, preserve provider-specific profiles and carry acknowledged interruptions through automatic saves. Pause automation when configuration, the latest snapshot or the recovery journal is unreadable.
+- Reserve each live terminal once, suppress duplicate agent sessions and block missing workspaces. Account for unattempted targets after a failure.
+- Reject unknown CLI options and ambiguous workspace selectors before execution. Preserve Unicode space names and never silently replace a different name.
+- Validate destinations during copy planning. Record per-pane launch decisions without storing raw commands in the migration ledger.
+- Scrub recognized agent launch arguments at the CLI hook and during startup retention. Keep session IDs tied to the current process and provider.
+- Keep snapshot selection, preview, confirmation and deletion aligned across background saves. Recheck changed targets, commands and copy plans before mutation.
+- Refuse unavailable terminals, honor rejected sends and persist successful claims before processing the next pane. Serialize hook claims and recovery acknowledgement. Keep acknowledged interruptions out of automatic retries.
+- Record a pending copy before workspace creation, preserve all available panes and nested splits, and map local working directories into the destination. Never split a live source session.
+- Bound Codex metadata reads and share the session index within each capture.
+
 ## [0.2.1] - 2026-12-27
 
 ### Fixed
