@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Packaging, privacy, link, version-sync, and config.example.toml hygiene check.
-// Pure Node built-ins; runs in CI before Orca directory indexing.
+// Packaging, privacy, link, version-sync, Orca policy, erasable-TS, offline, and config.example.toml hygiene check.
+// Pure Node built-ins; runs locally and in CI before Orca directory indexing.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, normalize, relative, resolve } from 'node:path'
@@ -16,6 +16,11 @@ const ASSET_LIMITS = {
 }
 const DEFAULT_SCREENSHOT_LIMIT = 1536 * 1024
 
+const REQUIRED_DOCS = ['AGENTS.md', 'docs/RELEASING.md', 'SECURITY.md']
+
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const PLUGIN_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/
+
 const HOME_PATH_PATTERNS = [
   new RegExp(['', 'Users', '[A-Za-z0-9._-]+'].join('/')),
   new RegExp(['', 'home', '[A-Za-z0-9._-]+'].join('/'))
@@ -29,9 +34,78 @@ const SECRET_PATTERNS = [
   new RegExp('-----BEGIN [A-Z ]*PRIVATE KEY-----')
 ]
 
+const FORBIDDEN_NET_MODULE_RE = /['"`]node:(?:http|https|http2|net|tls|dgram|dns)['"`]/
+const FORBIDDEN_ERASABLE_CHECKS = [
+  { label: 'non-erasable enum declaration', re: /\b(?:const\s+)?enum\s+[A-Za-z_]/ },
+  { label: 'non-erasable namespace declaration', re: /\bnamespace\s+[A-Za-z_]/ },
+  { label: 'non-erasable constructor parameter property', re: /\bconstructor\s*\([^)]*\b(?:public|private|protected|readonly)\s+/ }
+]
+const FORBIDDEN_FETCH_RE = /\bfetch\s*\(/
+
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
 const errors = []
 const files = []
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isRuntimeSource(rel) {
+  if (rel === 'src/node.d.ts') return false
+  if (rel.endsWith('.test.ts') || rel.endsWith('.test.tsx') || rel.endsWith('.check.ts')) return false
+  if (rel.startsWith('bin/') && /\.(mjs|js|ts|mts)$/.test(rel)) return true
+  if (rel.startsWith('src/') && /\.(ts|tsx|mts|mjs|js)$/.test(rel)) return true
+  return false
+}
+
+// Removes comments (preserving line/quote structure) and optionally blanks string literal interiors.
+function stripSyntax(src, blankStrings) {
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    const next = src[i + 1]
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < src.length && src[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n'
+        i += 1
+      }
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      out += quote
+      i += 1
+      while (i < src.length) {
+        const c = src[i]
+        if (c === '\\') {
+          if (!blankStrings) out += c + (src[i + 1] ?? '')
+          i += 2
+          continue
+        }
+        if (c === quote) {
+          out += quote
+          i += 1
+          break
+        }
+        if (c === '\n') out += '\n'
+        else if (!blankStrings) out += c
+        i += 1
+      }
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
 
 function walk(dir) {
   for (const entry of readdirSync(dir)) {
@@ -65,19 +139,78 @@ if (totalBytes > MAX_TOTAL_BYTES) {
   errors.push(`total bytes ${totalBytes} exceeds limit ${MAX_TOTAL_BYTES}`)
 }
 
-// 1. Version sync across orca-plugin.json, package.json, and CHANGELOG.md.
+// 1. Required AI/release/security guide files.
+for (const docPath of REQUIRED_DOCS) {
+  if (!existsSync(join(ROOT, docPath))) {
+    errors.push(`required guide file missing: ${docPath}`)
+  }
+}
+
+// 2. Five-way version sync and Orca manifest/listing policy checks.
 const manifest = JSON.parse(readFileSync(join(ROOT, 'orca-plugin.json'), 'utf8'))
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const changelog = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8')
+const cliEntry = readFileSync(join(ROOT, 'bin/orca-revive.mjs'), 'utf8')
+const cliMain = readFileSync(join(ROOT, 'src/cli/main.ts'), 'utf8')
+const securityDoc = existsSync(join(ROOT, 'SECURITY.md')) ? readFileSync(join(ROOT, 'SECURITY.md'), 'utf8') : ''
+
+if (!SEMVER_RE.test(String(manifest.version ?? ''))) {
+  errors.push(`orca-plugin.json version must be strict X.Y.Z SemVer, got: ${String(manifest.version)}`)
+}
 if (manifest.version !== pkg.version) {
   errors.push(`version mismatch: orca-plugin.json=${manifest.version} vs package.json=${pkg.version}`)
 }
-const versionHeading = new RegExp(`^## \\[${manifest.version.replaceAll('.', '\\.')}\\]`, 'm')
+const cliBinMatch = cliEntry.match(/process\.stdout\.write\('([^'\\]+)\\n'\)/)
+if (!cliBinMatch || cliBinMatch[1] !== manifest.version) {
+  errors.push(`version mismatch: bin/orca-revive.mjs=${cliBinMatch?.[1] ?? '<missing>'} vs orca-plugin.json=${manifest.version}`)
+}
+const cliMainMatch = cliMain.match(/^const VERSION = '([^']+)'/m)
+if (!cliMainMatch || cliMainMatch[1] !== manifest.version) {
+  errors.push(`version mismatch: src/cli/main.ts=${cliMainMatch?.[1] ?? '<missing>'} vs orca-plugin.json=${manifest.version}`)
+}
+const versionHeading = new RegExp(`^## \\[${escapeRegExp(manifest.version)}\\]`, 'm')
 if (!versionHeading.test(changelog)) {
   errors.push(`CHANGELOG.md missing section header "## [${manifest.version}]"`)
 }
 
-// 2. Binary/asset policy + privacy/secret scan + markdown links.
+if (manifest.manifestVersion !== 2) {
+  errors.push(`orca-plugin.json manifestVersion must be 2, got: ${String(manifest.manifestVersion)}`)
+}
+if ('publisher' in manifest) {
+  errors.push('orca-plugin.json must omit deprecated "publisher" field (Orca derives it from repo owner)')
+}
+if (typeof manifest.id !== 'string' || !PLUGIN_ID_RE.test(manifest.id)) {
+  errors.push(`orca-plugin.json id must be lowercase kebab-case, got: ${String(manifest.id)}`)
+} else if (manifest.id.startsWith('orca-')) {
+  errors.push(`orca-plugin.json id must not start with reserved prefix "orca-": ${manifest.id}`)
+}
+if (typeof manifest.name !== 'string' || /^orca(\b|[-_ ])/i.test(manifest.name)) {
+  errors.push(`orca-plugin.json name must not start with reserved word "Orca": ${String(manifest.name)}`)
+}
+
+for (const depField of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+  const deps = pkg[depField]
+  if (deps && typeof deps === 'object' && Object.keys(deps).length > 0) {
+    errors.push(`package.json must have zero runtime dependencies (${depField} is non-empty)`)
+  }
+}
+
+const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : []
+for (const cap of caps) {
+  const kind = typeof cap === 'string' ? cap : cap?.kind
+  if (!kind) {
+    errors.push(`invalid capability entry in orca-plugin.json: ${JSON.stringify(cap)}`)
+    continue
+  }
+  if (kind === 'terminal:read') {
+    errors.push('orca-plugin.json must not request forbidden capability "terminal:read"')
+  }
+  if (securityDoc && !securityDoc.includes(kind)) {
+    errors.push(`capability "${kind}" in orca-plugin.json is not documented verbatim in SECURITY.md`)
+  }
+}
+
+// 3. Binary/asset policy + privacy/secret scan + markdown links + runtime source lint.
 for (const file of files) {
   const buf = readFileSync(file.full)
   if (file.rel.startsWith('assets/')) {
@@ -120,6 +253,22 @@ for (const file of files) {
     }
   }
 
+  if (isRuntimeSource(file.rel)) {
+    const noComments = stripSyntax(text, false)
+    if (FORBIDDEN_NET_MODULE_RE.test(noComments)) {
+      errors.push(`forbidden network module import in runtime source: ${file.rel}`)
+    }
+    const codeOnly = stripSyntax(text, true)
+    if (FORBIDDEN_FETCH_RE.test(codeOnly)) {
+      errors.push(`forbidden fetch() call in runtime source: ${file.rel}`)
+    }
+    for (const check of FORBIDDEN_ERASABLE_CHECKS) {
+      if (check.re.test(codeOnly)) {
+        errors.push(`${check.label} in runtime source: ${file.rel}`)
+      }
+    }
+  }
+
   if (file.rel.endsWith('.md')) {
     const dir = dirname(file.full)
     for (const match of text.matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)) {
@@ -141,7 +290,7 @@ for (const file of files) {
   }
 }
 
-// 3. Parse config.example.toml with the strict zero-dep TOML parser.
+// 4. Parse config.example.toml with the strict zero-dep TOML parser.
 const stripFlags = process.features?.typescript ? [] : ['--experimental-strip-types', '--no-warnings']
 try {
   execFileSync(

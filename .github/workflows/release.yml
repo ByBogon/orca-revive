@@ -29,19 +29,10 @@ jobs:
         with:
           node-version: 24
 
-      - name: Verify tag matches manifest and package versions
+      - name: Verify tag matches manifest, CLI, changelog, and lock rules
         run: |
-          manifest_ver="$(jq -r .version orca-plugin.json)"
-          pkg_ver="$(jq -r .version package.json)"
-          if [ "v$manifest_ver" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match orca-plugin.json version $manifest_ver"
-            exit 1
-          fi
-          if [ "$manifest_ver" != "$pkg_ver" ]; then
-            echo "::error::orca-plugin.json version $manifest_ver does not match package.json version $pkg_ver"
-            exit 1
-          fi
-          echo "VERSION=$manifest_ver" >> "$GITHUB_ENV"
+          node .github/scripts/release-check.mjs --tag "$GITHUB_REF_NAME"
+          echo "VERSION=$(jq -r .version orca-plugin.json)" >> "$GITHUB_ENV"
 
       - name: Extract release notes from CHANGELOG.md
         run: |

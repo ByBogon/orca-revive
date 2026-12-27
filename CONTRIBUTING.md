@@ -11,12 +11,16 @@ Thank you for your interest in **orca-revive**!
 
 ## Local Checks
 
+See [`AGENTS.md`](AGENTS.md) for AI-agent invariants and [`docs/RELEASING.md`](docs/RELEASING.md) for Orca's official tagging and catalog-lock rules.
+
 ```sh
-npm run typecheck   # tsc -p . --noEmit
-npm run validate    # orca plugin validate . --json
-npm run check       # orca plugin check . --json
-npm test            # orca plugin test . --json && CLI smoke test
-npm run inspect     # orca plugin inspect . --json
+npm run hygiene       # 5-way version sync, manifest/policy, erasable TS, offline/privacy, links, TOML
+npm run release:check # Locked tag integrity, SemVer monotonicity, runtime diff & re-approval report
+npm run typecheck     # tsc -p . --noEmit
+npm run validate      # orca plugin validate . --json
+npm run check         # orca plugin check . --json
+npm test              # orca plugin test . --json && CLI smoke test
+npm run inspect       # orca plugin inspect . --json
 ```
 
 ## Regenerating Marketplace Assets

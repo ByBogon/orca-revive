@@ -1,0 +1,89 @@
+# Orca Release & Tagging Guide (`bybogon.revive`)
+
+This document captures Orca's official plugin directory and community catalog rules for **Revive** (`ByBogon/orca-revive`), sourced from:
+
+- `stablyai/orca`: `docs/site/content/docs/plugins/publish.mdx`, `docs/reference/plugin-authoring.md`, `docs/reference/plugin-catalog.md`, `docs/reference/plugin-listing-policy.md`
+- `stablyai/orca-community-plugins`: `README.md`, `identities.json`, `releases.lock.json`
+- Directory listing: `https://orca.dev/plugins/ByBogon/orca-revive`
+
+## 1. Core Rule: Pushes Without a New Tag Change Nothing
+
+Orca's community catalog indexes **tagged releases (`vX.Y.Z`)**, not branch heads.
+
+- Pushing commits to `main` alone **does not** update `orca.dev/plugins/ByBogon/orca-revive` or any user's installed copy.
+- Only pushing a strictly newer SemVer tag (`vX.Y.Z`) publishes a new release to the community catalog.
+
+## 2. When to Cut a Tag vs. When to Skip
+
+| Change Scope | Cut a `vX.Y.Z` tag? | Suggested Bump |
+| --- | --- | --- |
+| Bug fixes, compatibility patches, or internal perf changes in installable files (`orca-plugin.json`, `assets/**`, `bin/**`, `src/**` excluding tests/checks) | Yes | Patch (`v0.1.1`) |
+| Backwards-compatible features, settings, CLI subcommands, or agent extractors in installable files | Yes | Minor (`v0.2.0`) |
+| Breaking CLI, config, or contract changes | Yes | Major (`v1.0.0`) |
+| CI workflows (`.github/**`), tests (`*.test.*`, `*.check.ts`), Dependabot updates, or repo docs (`README.md`, `AGENTS.md`, `docs/**`) only | No — leave on `main` and batch with the next runtime release | None |
+
+Run `npm run release:check` to inspect which files changed since the latest SemVer tag and whether any of them affect Orca's `contentHash`.
+
+## 3. Immutable Tag Lock (`releases.lock.json`, First-Seen Wins)
+
+The community catalog locks every published `<plugin-id>@<version>` permanently to its first-seen commit SHA and `contentHash`.
+
+Currently locked release:
+
+- **`bybogon.revive@0.1.0`**
+  - Tag: `v0.1.0`
+  - Commit: `af101e974fac1026f04e0560503791720a60c4cb`
+  - `contentHash`: `f7a3f3d726ba80a81eeb52dd59ec1c87f609be387af9d24490c653479e4492d8`
+
+**Never delete, move, recreate, or force-push an indexed tag.** A moved tag is refused by `stablyai/orca-community-plugins`. Always ship fixes under a strictly newer `vX.Y.Z` tag.
+
+`node .github/scripts/release-check.mjs` verifies that every locked tag still points to its recorded commit.
+
+## 4. Silent Auto-Updates vs. User Re-Approval
+
+Orca asks users to approve a plugin once per authority level:
+
+- **Silent update (no re-prompt):** Code changes, bug fixes, and internal UI/CLI improvements that do not increase authority install without asking again. With **Update plugins automatically** enabled (default), community catalog updates apply automatically **12 hours** after listing (or immediately when clicked manually).
+- **Re-approval required:** Any release that:
+  - adds a `capabilities` entry,
+  - raises `execution`,
+  - adds `contributes.commands`, `contributes.keybindings`, `contributes.panels`, `contributes.events`, or `contributes.vmRecipes`, or
+  - moves the repository or plugin root directory.
+
+`npm run release:check` diffs the current `orca-plugin.json` against the latest tag's `orca-plugin.json` and lists any `reapprovalTriggers`. If you add a capability, document its exact reason in [`SECURITY.md`](../SECURITY.md) (`npm run hygiene` enforces this).
+
+## 5. Five-Way Version Sync
+
+Before tagging `vX.Y.Z`, all five locations must match `X.Y.Z`:
+
+1. [`orca-plugin.json`](../orca-plugin.json) — `"version"`
+2. [`package.json`](../package.json) — `"version"`
+3. [`bin/orca-revive.mjs`](../bin/orca-revive.mjs) — `--version` fast-path output (`process.stdout.write('X.Y.Z\n')`)
+4. [`src/cli/main.ts`](../src/cli/main.ts) — `const VERSION = 'X.Y.Z'`
+5. [`CHANGELOG.md`](../CHANGELOG.md) — `## [X.Y.Z] - YYYY-MM-DD` heading with non-empty release notes
+
+`npm run hygiene` and `npm run release:check -- --tag vX.Y.Z` enforce all five checks automatically.
+
+## 6. Official Release Checklist
+
+Do **not** tag or push unless explicitly instructed by the repository maintainer. When releasing `vX.Y.Z`:
+
+1. Update all 5 version locations listed above (move `## [Unreleased]` items into `## [X.Y.Z] - YYYY-MM-DD`).
+2. Run the full local verification suite:
+   ```sh
+   .github/scripts/check.sh
+   node .github/scripts/smoke-os-shells.mjs
+   npm run release:check -- --tag vX.Y.Z --allow-dirty
+   ```
+3. Commit the version bump on `main` (clean working tree) and run:
+   ```sh
+   npm run release:check -- --tag vX.Y.Z
+   ```
+4. Push `main`, wait for CI to pass, then create and push an annotated tag:
+   ```sh
+   git push origin main
+   git tag -a vX.Y.Z -m "vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+5. Pushing `vX.Y.Z` triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which validates the tag via `release-check.mjs`, runs checks, builds a source archive, attaches SLSA build provenance, and publishes the GitHub Release.
+6. Confirm the new version appears at `https://orca.dev/plugins/ByBogon/orca-revive` after the next community catalog sync.
