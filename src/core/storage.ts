@@ -345,6 +345,35 @@ export function recordTargetProgress(
   atomicWriteJson(paths.journalFile, journal, true)
 }
 
+export const MAX_JOURNAL_CLAIM_GENERATIONS = 32
+export const MAX_ACKNOWLEDGED_HISTORY = 50
+export const MAX_OBSERVED_SESSIONS = 256
+export const MAX_PANE_HOOK_RECORDS = 256
+export const PANE_HOOK_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+export function pruneJournal(journal: RecoveryJournal, keepRuntimeId?: string): void {
+  if (journal.acknowledgedHistory.length > MAX_ACKNOWLEDGED_HISTORY) {
+    journal.acknowledgedHistory = journal.acknowledgedHistory.slice(-MAX_ACKNOWLEDGED_HISTORY)
+  }
+  const claimKeys = Object.keys(journal.claims)
+  if (claimKeys.length > MAX_JOURNAL_CLAIM_GENERATIONS) {
+    claimKeys.sort((a, b) => {
+      if (keepRuntimeId) {
+        if (a === keepRuntimeId) return -1
+        if (b === keepRuntimeId) return 1
+      }
+      const timeA = Date.parse(journal.claims[a]?.claimedAt ?? '') || 0
+      const timeB = Date.parse(journal.claims[b]?.claimedAt ?? '') || 0
+      return timeB - timeA || b.localeCompare(a)
+    })
+    const nextClaims: RecoveryJournal['claims'] = {}
+    for (const key of claimKeys.slice(0, MAX_JOURNAL_CLAIM_GENERATIONS)) {
+      nextClaims[key] = journal.claims[key]
+    }
+    journal.claims = nextClaims
+  }
+}
+
 export function completeMutation(
   paths: RevivePaths,
   generation: string,
@@ -360,17 +389,20 @@ export function completeMutation(
     return
   }
   journal.pending = null
-  const existing = journal.claims[runtimeId] ?? {
-    claimedAt: new Date().toISOString(),
-    panes: {}
-  }
-  journal.claims[runtimeId] = {
-    claimedAt: existing.claimedAt,
-    panes: {
-      ...existing.panes,
-      ...claimedPaneKeys
+  if (Object.keys(claimedPaneKeys).length > 0 || journal.claims[runtimeId]) {
+    const existing = journal.claims[runtimeId] ?? {
+      claimedAt: new Date().toISOString(),
+      panes: {}
+    }
+    journal.claims[runtimeId] = {
+      claimedAt: existing.claimedAt,
+      panes: {
+        ...existing.panes,
+        ...claimedPaneKeys
+      }
     }
   }
+  pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
 }
 
@@ -382,6 +414,7 @@ export function markBootPaneClaimed(paths: RevivePaths, runtimeId: string, paneK
   }
   existing.panes[paneKey] = decision
   journal.claims[runtimeId] = existing
+  pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
 }
 
@@ -409,6 +442,7 @@ export function acknowledgeRecovery(paths: RevivePaths, generation: string): Rec
     targetCount: journal.pending.targets.length
   })
   journal.pending = null
+  pruneJournal(journal)
   atomicWriteJson(paths.journalFile, journal, true)
   return journal
 }
@@ -501,10 +535,101 @@ export function loadObservedSessions(paths: RevivePaths): Map<string, ObservedAg
   return map
 }
 
-export function saveObservedSessions(paths: RevivePaths, sessions: Map<string, ObservedAgentSession>): void {
+export function prunePaneHookRecords(
+  paths: RevivePaths,
+  options: {
+    activeHandles?: ReadonlySet<string>
+    maxRecords?: number
+    maxAgeMs?: number
+    nowMs?: number
+  } = {}
+): number {
+  if (!existsSync(paths.panesDir)) return 0
+  const maxRecords = options.maxRecords ?? MAX_PANE_HOOK_RECORDS
+  const maxAgeMs = options.maxAgeMs ?? PANE_HOOK_MAX_AGE_MS
+  const nowMs = options.nowMs ?? Date.now()
+  let activeCount = 0
+  let removed = 0
+  const remainingInactive: Array<{ filePath: string; updatedMs: number }> = []
+
+  for (const file of readdirSync(paths.panesDir)) {
+    if (!file.endsWith('.json')) continue
+    const filePath = join(paths.panesDir, file)
+    let record: PaneHookRecord | null = null
+    try {
+      record = readJsonIfExists<PaneHookRecord>(filePath)
+    } catch {
+      record = null
+    }
+    if (record?.handle && options.activeHandles?.has(record.handle)) {
+      activeCount += 1
+      continue
+    }
+    const updatedMs = record?.updatedAt ? Date.parse(record.updatedAt) : NaN
+    if (Number.isFinite(updatedMs) && nowMs - updatedMs > maxAgeMs) {
+      try {
+        unlinkSync(filePath)
+        removed += 1
+      } catch {
+        // Ignore already removed hook file.
+      }
+      continue
+    }
+    remainingInactive.push({ filePath, updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0 })
+  }
+
+  const allowedInactive = Math.max(0, maxRecords - activeCount)
+  if (remainingInactive.length > allowedInactive) {
+    remainingInactive.sort((a, b) => b.updatedMs - a.updatedMs)
+    for (let i = allowedInactive; i < remainingInactive.length; i += 1) {
+      try {
+        unlinkSync(remainingInactive[i].filePath)
+        removed += 1
+      } catch {
+        // Ignore already removed hook file.
+      }
+    }
+  }
+  return removed
+}
+
+export function pruneObservedSessionEntries(
+  entries: ObservedAgentSession[],
+  options: {
+    activeHandles?: ReadonlySet<string>
+    maxEntries?: number
+  } = {}
+): ObservedAgentSession[] {
+  const maxEntries = options.maxEntries ?? MAX_OBSERVED_SESSIONS
+  const deduped = new Map<string, ObservedAgentSession>()
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || !entry.terminalId) continue
+    const existing = deduped.get(entry.terminalId)
+    if (!existing || entry.updatedAt >= existing.updatedAt) {
+      deduped.set(entry.terminalId, entry)
+    }
+  }
+  const sorted = [...deduped.values()].sort((a, b) => {
+    const activeA = options.activeHandles?.has(a.terminalId) ? 1 : 0
+    const activeB = options.activeHandles?.has(b.terminalId) ? 1 : 0
+    if (activeA !== activeB) return activeB - activeA
+    return b.updatedAt - a.updatedAt
+  })
+  return sorted.slice(0, Math.max(0, maxEntries))
+}
+
+export function saveObservedSessions(
+  paths: RevivePaths,
+  sessions: Map<string, ObservedAgentSession>,
+  options: {
+    activeHandles?: ReadonlySet<string>
+    maxEntries?: number
+  } = {}
+): void {
+  const pruned = pruneObservedSessionEntries([...sessions.values()], options)
   const obj: Record<string, ObservedAgentSession> = {}
-  for (const [k, v] of sessions.entries()) {
-    obj[k] = v
+  for (const entry of pruned) {
+    obj[entry.terminalId] = entry
   }
   atomicWriteJson(paths.observedSessionsFile, obj)
 }

@@ -368,6 +368,7 @@ export type ReviveStatusResult = {
     agentPaneCount: number
   }[]
   workspaces: LiveWorkspaceSummary[]
+  focusedWorkspaceId?: string | null
   runtimeId: string | null
   lockBusy: boolean
 }

@@ -295,7 +295,8 @@ export async function runCli(argv: string[]): Promise<number> {
       const hints = collectSelectorEnvHints()
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
       const command = getString(flags, '--command')
-      const tokens = command ? command.trim().split(/\s+/).filter(Boolean) : []
+      const { splitCommandLine } = await import('../core/agents')
+      const tokens = command ? splitCommandLine(command.trim()) : []
       savePaneHookRecord(paths, {
         handle,
         paneKey: getString(flags, '--pane-key') || process.env.ORCA_PANE_KEY,
@@ -624,6 +625,28 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         return 0
       }
+      if (!getBool(flags, '--yes') && !asJson) {
+        const preview = previewRestore({
+          snapshot,
+          runtime,
+          config,
+          mode,
+          worktreeFilter: getString(flags, '--worktree')
+        })
+        const actionable = preview.rows.filter(
+          (r) => r.decision === 'will_relaunch' || r.decision === 'will_resume_agent'
+        )
+        if (actionable.length > 0) {
+          process.stdout.write(
+            `Plan (${mode}): ${actionable.length} pane(s) will receive relaunch or agent resume commands.\n`
+          )
+          const ok = await confirmPrompt('Proceed with restoring panes?')
+          if (!ok) {
+            process.stdout.write('Aborted.\n')
+            return 1
+          }
+        }
+      }
       const res = await performRestore({
         paths,
         runtime,
@@ -705,6 +728,30 @@ export async function runCli(argv: string[]): Promise<number> {
         const runtime = await client.readRuntimeState()
         const wtSel = getString(flags, '--worktree')
         const resolvedWt = wtSel ? resolveWorkspaceSelector(runtime, wtSel)?.id ?? wtSel : undefined
+        const dryRun = getBool(flags, '--dry-run')
+        if (!dryRun && !getBool(flags, '--yes') && !asJson) {
+          const planRes = await performOpenSpace({
+            paths,
+            runtime,
+            config,
+            executor: client,
+            name,
+            targetWorktreeId: resolvedWt,
+            newWorktreeName: getString(flags, '--new-worktree'),
+            dryRun: true
+          })
+          if (planRes.ok && planRes.report.totalToCreate > 0) {
+            const row = planRes.report.rows[0]
+            process.stdout.write(
+              `Plan: open space "${name}" (${row.tabCount} tabs, ${row.paneCount} panes, ${row.agentCount} agents)\n`
+            )
+            const ok = await confirmPrompt('Proceed with opening named space?')
+            if (!ok) {
+              process.stdout.write('Aborted.\n')
+              return 1
+            }
+          }
+        }
         const res = await performOpenSpace({
           paths,
           runtime,
@@ -713,7 +760,7 @@ export async function runCli(argv: string[]): Promise<number> {
           name,
           targetWorktreeId: resolvedWt,
           newWorktreeName: getString(flags, '--new-worktree'),
-          dryRun: getBool(flags, '--dry-run')
+          dryRun
         })
         if (!res.ok) {
           if (asJson) emitJson(res.busy)

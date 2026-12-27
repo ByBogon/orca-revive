@@ -27,6 +27,8 @@ import {
   loadObservedSessions,
   loadSnapshotBySelector,
   markBootPaneClaimed,
+  MAX_OBSERVED_SESSIONS,
+  pruneObservedSessionEntries,
   saveObservedSessions
 } from './core/storage'
 import { DEFAULT_CONFIG, loadConfigFile } from './core/toml'
@@ -60,6 +62,7 @@ type CheckFixture = {
 
 let activeDisposables: Disposable[] = []
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let debounceSeq = 0
 let bootAutoRestoreTimer: ReturnType<typeof setTimeout> | null = null
 let activeFixtureState: CheckFixture | null = null
 
@@ -144,16 +147,23 @@ async function readObservedFromStorage(orca: OrcaWorkerApi): Promise<ObservedAge
 }
 
 async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSession): Promise<void> {
-  let mapObj: Record<string, JsonValue> = {}
+  let existingEntries: ObservedAgentSession[] = []
   try {
     const existing = await orca.storage.get(OBSERVED_KEY)
     if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-      mapObj = { ...(existing as Record<string, JsonValue>) }
+      existingEntries = Object.values(existing as Record<string, unknown>)
+        .filter((v): v is ObservedAgentSession => Boolean(v && typeof v === 'object' && 'terminalId' in v))
     }
   } catch {
-    mapObj = {}
+    existingEntries = []
   }
-  mapObj[entry.terminalId] = entry as unknown as JsonValue
+  const pruned = pruneObservedSessionEntries([...existingEntries, entry], {
+    maxEntries: MAX_OBSERVED_SESSIONS
+  })
+  const mapObj: Record<string, JsonValue> = {}
+  for (const item of pruned) {
+    mapObj[item.terminalId] = item as unknown as JsonValue
+  }
   try {
     await orca.storage.set(OBSERVED_KEY, mapObj)
   } catch {
@@ -167,10 +177,20 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
       const paths = resolvePaths()
       const disk = loadObservedSessions(paths)
       disk.set(entry.terminalId, entry)
-      saveObservedSessions(paths, disk)
+      saveObservedSessions(paths, disk, { maxEntries: MAX_OBSERVED_SESSIONS })
     } catch {
       // Ignore filesystem errors in restricted environments.
     }
+  }
+}
+
+async function resolveFocusedWorkspaceId(orca: OrcaWorkerApi): Promise<string | null> {
+  if (!orca.host.has('workspace.readContext')) return null
+  try {
+    const ctx = await orca.host.call('workspace.readContext')
+    return ctx?.workspaceId ?? null
+  } catch {
+    return null
   }
 }
 
@@ -523,6 +543,11 @@ async function computeStatus(
     }
   }
 
+  const focusedWorkspaceId = await resolveFocusedWorkspaceId(orca)
+  if (focusedWorkspaceId) {
+    status.focusedWorkspaceId = focusedWorkspaceId
+  }
+
   return status
 }
 
@@ -532,25 +557,38 @@ async function emitChanged(orca: OrcaWorkerApi, status: ReviveStatusResult): Pro
 }
 
 function scheduleDebouncedSave(orca: OrcaWorkerApi): void {
-  if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
     debounceTimer = null
-    void (async () => {
-      const fixture = await readFixture(orca)
-      if (fixture) return
-      const { config } = await loadEffectiveConfig(orca)
-      if (!config.auto_save) return
-      const paths = resolvePaths()
-      const runtime = await readRuntimeFromHost(orca)
-      const res = await performSave({ paths, runtime, config, trigger: 'autosave' })
-      if (res.ok) {
-        const status = await computeStatus(orca, undefined, runtime)
-        await emitChanged(orca, status)
-      }
-    })().catch((err) => {
-      orca.log(`Autosave skipped: ${err instanceof Error ? err.message : String(err)}`)
-    })
-  }, 5000)
+  }
+  const seq = ++debounceSeq
+  void (async () => {
+    const fixture = await readFixture(orca)
+    if (fixture || seq !== debounceSeq) return
+    const { config } = await loadEffectiveConfig(orca)
+    if (!config.auto_save || seq !== debounceSeq) return
+    const delayMs = Math.max(0, config.debounce_ms)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      if (seq !== debounceSeq) return
+      void (async () => {
+        if (await readFixture(orca)) return
+        const { config: activeConfig } = await loadEffectiveConfig(orca)
+        if (!activeConfig.auto_save || seq !== debounceSeq) return
+        const paths = resolvePaths()
+        const runtime = await readRuntimeFromHost(orca)
+        const res = await performSave({ paths, runtime, config: activeConfig, trigger: 'autosave', force: true })
+        if (res.ok && res.filePath) {
+          const status = await computeStatus(orca, undefined, runtime)
+          await emitChanged(orca, status)
+        }
+      })().catch((err) => {
+        orca.log(`Autosave skipped: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }, delayMs)
+  })().catch((err) => {
+    orca.log(`Autosave scheduling skipped: ${err instanceof Error ? err.message : String(err)}`)
+  })
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -924,16 +962,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (fixture) {
         const nowMs = Date.now()
         const slug = sanitizeSlug(trimmed)
+        const fixtureWsId =
+          worktreeId ?? fixture.status.focusedWorkspaceId ?? fixture.status.workspaces[0]?.id ?? 'ws-1'
+        const fixtureWs = fixture.status.workspaces.find((w) => w.id === fixtureWsId) ?? fixture.status.workspaces[0]
         const space: NamedSpace = {
           schemaVersion: 1,
           name: trimmed,
           slug,
           savedAt: new Date(nowMs).toISOString(),
           savedAtMs: nowMs,
-          sourceWorktreeId: worktreeId ?? fixture.status.workspaces[0]?.id ?? 'ws-1',
+          sourceWorktreeId: fixtureWsId,
           workspace: {
-            worktreeId: worktreeId ?? fixture.status.workspaces[0]?.id ?? 'ws-1',
-            worktreePath: fixture.status.workspaces[0]?.path ?? '/workspace',
+            worktreeId: fixtureWsId,
+            worktreePath: fixtureWs?.path ?? '/workspace',
             name: trimmed,
             branch: 'main',
             panes: []
@@ -960,7 +1001,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const paths = resolvePaths()
       const { config } = await loadEffectiveConfig(orca)
       const runtime = await readRuntimeFromHost(orca)
-      const space = await performSaveSpace({ paths, runtime, config, name: trimmed, worktreeSelector: worktreeId })
+      const effectiveWorktreeId = worktreeId || (await resolveFocusedWorkspaceId(orca)) || undefined
+      const space = await performSaveSpace({
+        paths,
+        runtime,
+        config,
+        name: trimmed,
+        worktreeSelector: effectiveWorktreeId
+      })
       const nextStatus = await computeStatus(orca, undefined, runtime)
       await emitChanged(orca, nextStatus)
       return { space, status: nextStatus }
@@ -1026,13 +1074,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const { config } = await loadEffectiveConfig(orca)
       const runtime = await readRuntimeFromHost(orca)
       const executor = createWorkerExecutor(orca)
+      const effectiveTargetId =
+        targetWorktreeId || (!newWorktreeName ? ((await resolveFocusedWorkspaceId(orca)) ?? runtime.workspaces[0]?.id) : undefined)
       const res = await performOpenSpace({
         paths,
         runtime,
         config,
         executor,
         name,
-        targetWorktreeId,
+        targetWorktreeId: effectiveTargetId,
         newWorktreeName,
         dryRun
       })
@@ -1352,6 +1402,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export function deactivate(): void {
+  debounceSeq += 1
   if (debounceTimer) {
     clearTimeout(debounceTimer)
     debounceTimer = null

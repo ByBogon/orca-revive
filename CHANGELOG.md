@@ -10,9 +10,16 @@ All notable changes to this project will be documented in this file.
 - AI agent instructions ([`AGENTS.md`](AGENTS.md)), official Orca release/tagging rules ([`docs/RELEASING.md`](docs/RELEASING.md)), and static verification script (`.github/scripts/release-check.mjs`) enforcing locked tag immutability, SemVer monotonicity, runtime diff classification, and re-approval trigger checks.
 - Expanded `[agent_extra_args]` and CLI `argv` session-ID extraction for `droid`, `kiro`, `qwen-code` (`qwen`), `kimi`, `codebuddy`, `qoder`, `qoder-cn`, `mimo-code`, and `hermes`, plus generic `resume <session-id>` and `--chat-id` matching.
 - Automatic `--experimental-strip-types` re-exec fallback in `bin/orca-revive.mjs` for Node.js `22.15.0`–`22.17.x`.
+- Bounded state garbage collection for closed-terminal `panes/*.json` hook records, `observed-sessions.json` / worker `storage`, and `journal.json` claim/acknowledged histories.
+- Interactive confirmation prompts (respecting `--yes`) for `orca-revive restore` and `orca-revive space open`.
 
 ### Fixed
 
+- Use `daemonGenerationId ?? runtimeId` consistently when reading boot claims in `performSave` and writing journal mutations in `openNamedSpace` / `applyClone`.
+- Honor configured `debounce_ms` in the worker's `scheduleDebouncedSave` timer instead of a hardcoded `5000ms` delay.
+- Reject ASCII control characters and newlines in agent resume commands (matching regular CLI relaunches).
+- Parse quoted arguments in `hook-event` using `splitCommandLine()` instead of whitespace splitting.
+- Default the **Spaces** tab to Orca's focused workspace (`workspace.readContext`) with an explicit workspace selector when multiple workspaces are open.
 - Preserve explicit `config.toml` values (`resume_agents`, `match_program_basename`, `retention`, `auto_save`, `auto_restore`, `allowed_programs`) over untouched Orca Settings defaults, and refresh panel status live via `orca.settings.onDidChange`.
 - Updated `homepage` in `orca-plugin.json` and `package.json` to the canonical Orca plugin directory page (`https://orca.dev/plugins/ByBogon/orca-revive`).
 

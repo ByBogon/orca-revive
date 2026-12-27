@@ -42,6 +42,7 @@ const snapshotDeleteConfirmAtom = atom<string | null>('snapshotDeleteConfirm', n
 
 // Spaces tab state
 const newSpaceNameAtom = atom<string>('newSpaceName', '')
+const spaceWorkspaceAtom = atom<string>('spaceWorkspace', '')
 const spaceDeleteConfirmAtom = atom<string | null>('spaceDeleteConfirm', null)
 
 // Clone tab state
@@ -94,6 +95,10 @@ function applyStatus(next: ReviveStatusResult): void {
   }
   if (!read(cloneTargetWsAtom) && next.workspaces.length > 1) {
     set(cloneTargetWsAtom, next.workspaces[1].id)
+  }
+  const currentSpaceWs = read(spaceWorkspaceAtom)
+  if (!currentSpaceWs || !next.workspaces.some((w) => w.id === currentSpaceWs)) {
+    set(spaceWorkspaceAtom, next.focusedWorkspaceId ?? next.workspaces[0]?.id ?? '')
   }
 }
 
@@ -198,7 +203,7 @@ async function handleSaveSpace(): Promise<void> {
   set(errorAtom, null)
   set(noticeAtom, null)
   try {
-    const sourceWs = read(cloneSourceAtom)
+    const sourceWs = read(spaceWorkspaceAtom)
     const res = await plugin.request(
       'revive.space.save',
       sourceWs ? { name, worktreeId: sourceWs } : { name }
@@ -220,7 +225,8 @@ async function handleOpenSpace(name: string): Promise<void> {
   set(noticeAtom, null)
   try {
     const status = read(statusAtom)
-    const targetWorktreeId = status?.workspaces[0]?.id
+    const targetWorktreeId =
+      read(spaceWorkspaceAtom) || status?.focusedWorkspaceId || status?.workspaces[0]?.id
     const res = await plugin.request(
       'revive.space.open',
       targetWorktreeId ? { name, targetWorktreeId } : { name }
@@ -650,6 +656,15 @@ export default function Panel() {
 
         <Tab value="spaces" label="Spaces" icon="layers">
           <Stack gap="sm">
+            {workspaceOptions.length > 1 ? (
+              <Select
+                label="Workspace"
+                value={read(spaceWorkspaceAtom)}
+                options={workspaceOptions}
+                disabled={isBusy}
+                onChange={(value) => set(spaceWorkspaceAtom, value)}
+              />
+            ) : null}
             <Row gap="xs" align="end">
               <Box grow>
                 <Input

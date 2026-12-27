@@ -11,6 +11,7 @@ import {
 } from './agents'
 import { analyzeProcessTree, buildSnapshotFromInputs, parsePsEwwBatchOutput } from './capture'
 import {
+  handleHookEvent,
   handleHookRehydrate,
   performAcknowledgeRecovery,
   performApplyClone,
@@ -29,7 +30,13 @@ import {
   listSnapshots,
   loadJournal,
   loadNamedSpace,
+  loadPaneHookRecords,
+  markBootPaneClaimed,
+  MAX_JOURNAL_CLAIM_GENERATIONS,
+  pruneJournal,
+  prunePaneHookRecords,
   RecoveryPendingError,
+  savePaneHookRecord,
   withOperationLock
 } from './storage'
 import { DEFAULT_CONFIG } from './toml'
@@ -802,4 +809,162 @@ test('parsePsEwwBatchOutput extracts only whitelisted env keys across multiple P
     ORCA_PANE_KEY: 'tab_1:leaf_2',
     CLAUDE_CONFIG_DIR: '/opt/claude-work'
   })
+})
+
+test('performSave reads daemonGenerationId claims, GCs stale panes and journal history, parses quoted hook argv, and blocks agent control chars', async () => {
+  const { root, paths } = tempPaths()
+  try {
+    const cfg: ReviveConfig = {
+      ...DEFAULT_CONFIG,
+      auto_save: true,
+      auto_restore: true,
+      allowed_programs: ['claude', 'ssh']
+    }
+    const before = makeRuntime({
+      runtimeId: 'orca-worker',
+      daemonGenerationId: 'daemon-v1:gen-save-1',
+      observedAgents: []
+    })
+    // Save snapshot with an active ssh command on term_1.
+    const snap1 = await performSave({
+      paths,
+      runtime: {
+        ...before,
+        liveProcesses: [
+          {
+            handle: 'term_1',
+            tty: 'ttys001',
+            shellPid: 100,
+            shellPgid: 100,
+            tpgid: 101,
+            isIdle: false,
+            isStartup: false,
+            executable: 'ssh',
+            argv: ['ssh', 'prod'],
+            command: 'ssh prod',
+            cwd: '/ws/main'
+          }
+        ]
+      },
+      config: cfg,
+      trigger: 'manual',
+      nowMs: 1000
+    })
+    assert.equal(snap1.ok, true)
+
+    // Claim term_1 under daemonGenerationId (NOT runtimeId 'orca-worker').
+    markBootPaneClaimed(paths, 'daemon-v1:gen-save-1', 'term_1', 'relaunched')
+    const afterClaim = await performSave({
+      paths,
+      runtime: {
+        ...before,
+        liveProcesses: [
+          {
+            handle: 'term_1',
+            tty: 'ttys001',
+            shellPid: 100,
+            shellPgid: 100,
+            tpgid: 100,
+            isIdle: true,
+            isStartup: false,
+            cwd: '/ws/main'
+          }
+        ]
+      },
+      config: cfg,
+      trigger: 'autosave',
+      force: true,
+      nowMs: 2000
+    })
+    assert.equal(afterClaim.ok, true)
+    if (afterClaim.ok) {
+      const pane1 = afterClaim.snapshot.workspaces[0].panes.find((p) => p.handle === 'term_1')
+      // Because bootClaimed is true under daemonGenerationId, idle shell does NOT retain pre-boot ssh.
+      assert.equal(pane1?.isIdleShell, true)
+      assert.equal(pane1?.command, undefined)
+    }
+
+    // Stale inactive pane hook record is pruned while active handle is preserved.
+    savePaneHookRecord(paths, {
+      handle: 'term_1',
+      cwd: '/ws/main',
+      state: 'idle',
+      updatedAt: new Date(0).toISOString()
+    })
+    savePaneHookRecord(paths, {
+      handle: 'term_stale',
+      cwd: '/ws/old',
+      state: 'idle',
+      updatedAt: new Date(0).toISOString()
+    })
+    const removed = prunePaneHookRecords(paths, {
+      activeHandles: new Set(['term_1']),
+      nowMs: 30 * 24 * 60 * 60 * 1000
+    })
+    assert.equal(removed, 1)
+    assert.equal(loadPaneHookRecords(paths).has('term_1'), true)
+    assert.equal(loadPaneHookRecords(paths).has('term_stale'), false)
+
+    // pruneJournal caps claims generations while keeping active generation.
+    const bigJournal = loadJournal(paths)
+    for (let i = 0; i < MAX_JOURNAL_CLAIM_GENERATIONS + 10; i += 1) {
+      bigJournal.claims[`daemon-v1:old-${i}`] = {
+        claimedAt: new Date(1000 + i).toISOString(),
+        panes: { [`t_${i}`]: 'relaunched' }
+      }
+    }
+    bigJournal.claims['daemon-v1:keep-me'] = {
+      claimedAt: new Date(1).toISOString(),
+      panes: { keep: 'relaunched' }
+    }
+    pruneJournal(bigJournal, 'daemon-v1:keep-me')
+    assert.equal(Object.keys(bigJournal.claims).length, MAX_JOURNAL_CLAIM_GENERATIONS)
+    assert.ok(bigJournal.claims['daemon-v1:keep-me'])
+
+    // handleHookEvent uses splitCommandLine to preserve quoted arguments.
+    handleHookEvent({
+      paths,
+      handle: 'term_q',
+      cwd: '/ws/main',
+      phase: 'start',
+      command: 'ssh -o "ProxyCommand=nc %h %p" prod'
+    })
+    assert.deepEqual(loadPaneHookRecords(paths).get('term_q')?.argv, [
+      'ssh',
+      '-o',
+      'ProxyCommand=nc %h %p',
+      'prod'
+    ])
+
+    // Agent resume rejects control characters / newlines in cwd.
+    const badSnap = {
+      ...snap1.ok ? snap1.snapshot : { schemaVersion: 1 as const, id: 's', createdAt: '', createdAtMs: 0, runtimeId: 'r', trigger: 'manual' as const, workspaces: [], summary: { workspaceCount: 0, paneCount: 0, commandPaneCount: 0, agentPaneCount: 0 } },
+      workspaces: [
+        {
+          worktreeId: 'repo::/ws/main',
+          worktreePath: '/ws/main',
+          name: 'main',
+          branch: 'refs/heads/main',
+          layout: null,
+          panes: [
+            {
+              handle: 'term_1',
+              worktreeId: 'repo::/ws/main',
+              worktreePath: '/ws/main',
+              paneIndex: 0,
+              cwd: '/ws/main\nrm -rf /',
+              isIdleShell: false,
+              agent: { agent: 'claude', sessionId: 'sess-ctrl-1234', source: 'orca-live' as const },
+              capturedAt: ''
+            }
+          ]
+        }
+      ]
+    }
+    const ctrlPreview = previewRestore({ snapshot: badSnap, runtime: before, config: cfg, mode: 'rehydrate' })
+    assert.equal(ctrlPreview.rows[0].decision, 'not_allowed')
+    assert.match(ctrlPreview.rows[0].reason, /control characters/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

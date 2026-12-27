@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -103,6 +103,51 @@ test('CLI runs end-to-end save, status, preview, space, and restore JSON contrac
       execFileSync(process.execPath, [CLI_BIN, ...common, 'space', 'list'], { encoding: 'utf8' })
     )
     assert.equal(spaceList.result.spaces.length, 1)
+
+    // hook-event preserves quoted arguments in argv
+    execFileSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        '--config-dir', configDir,
+        '--state-dir', stateDir,
+        'hook-event',
+        '--phase', 'start',
+        '--handle', 'term_quote',
+        '--cwd', '/ws/demo',
+        '--command', 'ssh -o "ProxyCommand=nc %h %p" prod'
+      ],
+      { encoding: 'utf8' }
+    )
+    const hookJson = JSON.parse(readFileSync(join(stateDir, 'panes', 'term_quote.json'), 'utf8'))
+    assert.deepEqual(hookJson.argv, ['ssh', '-o', 'ProxyCommand=nc %h %p', 'prod'])
+
+    // restore prompts unless --yes (or --json) is passed: non-TTY without --yes aborts safely
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(join(configDir, 'config.toml'), 'allowed_programs = ["claude"]\nresume_agents = true\n', 'utf8')
+    const saveForRestore = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'save'], { encoding: 'utf8' }))
+    let abortedStatus = 0
+    let abortedStdout = ''
+    try {
+      execFileSync(
+        process.execPath,
+        [CLI_BIN, '--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, 'restore', '--snapshot', saveForRestore.result.snapshot.id],
+        { encoding: 'utf8' }
+      )
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string }
+      abortedStatus = e.status ?? 0
+      abortedStdout = String(e.stdout ?? '')
+    }
+    assert.equal(abortedStatus, 1)
+    assert.match(abortedStdout, /Aborted\./)
+
+    const confirmedOut = execFileSync(
+      process.execPath,
+      [CLI_BIN, '--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, 'restore', '--snapshot', saveForRestore.result.snapshot.id, '--yes'],
+      { encoding: 'utf8' }
+    )
+    assert.match(confirmedOut, /Restore \(restore\) complete/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

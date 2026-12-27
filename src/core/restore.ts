@@ -83,6 +83,13 @@ function buildCommandForPane(
     const resumeCmd = buildAgentResumeCommand(pane.agent, config)
     const needsCd = pane.cwd && targetWorktreePath !== pane.cwd
     const fullCmd = needsCd ? `cd ${shellQuote(pane.cwd)} && ${resumeCmd}` : resumeCmd
+    if (hasControlCharacters(fullCmd)) {
+      return {
+        allowed: false,
+        isAgent: true,
+        reason: 'command contains control characters or newlines'
+      }
+    }
     return {
       allowed: true,
       isAgent: true,
@@ -754,10 +761,11 @@ export async function openNamedSpace(params: {
     throw new Error('Specify a target workspace (--worktree) or --new-worktree name.')
   }
 
+  const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
   const pending = beginMutation(
     params.paths,
     'space-open',
-    params.runtime.runtimeId,
+    bootId,
     [{ targetKey: `space:${params.space.slug}`, worktreeId: targetId, command: `open space ${params.space.name}` }]
   )
 
@@ -784,7 +792,7 @@ export async function openNamedSpace(params: {
       'created',
       `created ${createdTerminals.length} terminal(s)`
     )
-    completeMutation(params.paths, pending.generation, params.runtime.runtimeId)
+    completeMutation(params.paths, pending.generation, bootId)
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     recordTargetProgress(params.paths, pending.generation, `space:${params.space.slug}`, 'failed', detail)
@@ -954,10 +962,11 @@ export async function applyClone(params: {
     targetPath = found?.path ?? ''
   }
 
+  const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
   const pending = beginMutation(
     params.paths,
     'clone',
-    params.runtime.runtimeId,
+    bootId,
     [{ targetKey: `clone:${ws.worktreeId}`, worktreeId: targetId, command: `clone to ${targetName}` }]
   )
 
@@ -986,7 +995,7 @@ export async function applyClone(params: {
       'created',
       `copied ${createdTerminals.length} terminal(s) into ${targetName}`
     )
-    completeMutation(params.paths, pending.generation, params.runtime.runtimeId)
+    completeMutation(params.paths, pending.generation, bootId)
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     recordTargetProgress(params.paths, pending.generation, `clone:${ws.worktreeId}`, 'failed', detail)

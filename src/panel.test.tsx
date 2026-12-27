@@ -102,8 +102,31 @@ function sampleStatus(overrides: Partial<ReviveStatusResult> = {}): ReviveStatus
 }
 
 test('renders restore tab, confirms relaunch in two steps, and handles spaces/clone tabs', async () => {
-  let state = sampleStatus()
+  let state = sampleStatus({
+    focusedWorkspaceId: 'ws-2',
+    workspaces: [
+      {
+        id: 'ws',
+        name: 'app',
+        path: '/app',
+        branch: 'refs/heads/main',
+        projectId: 'repo',
+        kind: 'worktree',
+        terminalCount: 2
+      },
+      {
+        id: 'ws-2',
+        name: 'api',
+        path: '/api',
+        branch: 'refs/heads/feat',
+        projectId: 'repo',
+        kind: 'worktree',
+        terminalCount: 1
+      }
+    ]
+  })
   let restoreCalls = 0
+  let savedSpaceWorktreeId: string | undefined
   const host = mockHost({
     requests: {
       'revive.status': () => state,
@@ -138,7 +161,8 @@ test('renders restore tab, confirms relaunch in two steps, and handles spaces/cl
           }
         }
       },
-      'revive.space.save': ({ name }) => {
+      'revive.space.save': ({ name, worktreeId }) => {
+        savedSpaceWorktreeId = worktreeId
         state = {
           ...state,
           spaces: [
@@ -217,11 +241,12 @@ test('renders restore tab, confirms relaunch in two steps, and handles spaces/cl
   await view.press({ text: 'Confirm Relaunch' })
   assert.equal(restoreCalls, 1)
 
-  // Spaces tab
+  // Spaces tab defaults to focusedWorkspaceId (ws-2)
   await view.select({ type: 'Tabs' }, 'spaces')
   await view.type({ label: 'Save current workspace as space' }, 'backend', { replace: true })
   await view.press({ text: 'Save space' })
   assert.ok(view.find({ text: 'backend' }))
+  assert.equal(savedSpaceWorktreeId, 'ws-2')
 
   // Clone tab
   await view.select({ type: 'Tabs' }, 'clone')

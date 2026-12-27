@@ -471,3 +471,93 @@ test('worker preserves explicit config.toml values over Orca Settings defaults a
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('worker honors configured debounce_ms for auto_save and defaults space.save to focused workspace', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-debounce-'))
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = createFastMockOrcaBin(root)
+
+  try {
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(
+      join(configDir, 'config.toml'),
+      ['auto_save = true', 'debounce_ms = 30', ''].join('\n'),
+      'utf8'
+    )
+
+    const host = mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'repo::/ws/main',
+              name: 'main',
+              path: '/ws/main',
+              branch: 'refs/heads/main',
+              projectId: 'repo',
+              project: 'demo',
+              kind: 'worktree',
+              hostId: null,
+              status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
+            },
+            {
+              id: 'repo::/ws/second',
+              name: 'second',
+              path: '/ws/second',
+              branch: 'refs/heads/feat',
+              projectId: 'repo',
+              project: 'demo',
+              kind: 'worktree',
+              hostId: null,
+              status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
+            }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': {
+          workspaceId: 'repo::/ws/second',
+          branch: 'refs/heads/feat',
+          displayName: 'second',
+          terminals: []
+        },
+        'terminal.list': { terminals: [], truncated: false },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+
+    // Default space.save uses workspace.readContext (repo::/ws/second).
+    const savedSpace = await worker.request('revive.space.save', { name: 'focused-space' })
+    assert.equal(savedSpace.space.sourceWorktreeId, 'repo::/ws/second')
+
+    // Emitting workspace.created schedules autosave using debounce_ms = 30 (not hardcoded 5000ms).
+    await worker.emit('workspace.created', {
+      workspaceId: 'repo::/ws/second',
+      kind: 'worktree',
+      path: '/ws/second',
+      branch: 'refs/heads/feat'
+    })
+    await waitFor(
+      () => worker.posts.some((p) => p.event === 'revive.changed' && Boolean((p.payload as { latest?: unknown })?.latest)),
+      () => JSON.stringify({ posts: worker.posts, logs: worker.logs, refusals: worker.refusals }),
+      3000
+    )
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
+})

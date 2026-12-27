@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
+import { splitCommandLine } from './agents'
 import { buildSnapshotFromInputs, inspectLiveOrcaProcesses } from './capture'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
@@ -28,8 +29,10 @@ import {
   loadPaneHookRecords,
   loadSnapshotBySelector,
   markBootPaneClaimed,
+  prunePaneHookRecords,
   RecoveryPendingError,
   saveNamedSpace,
+  saveObservedSessions,
   savePaneHookRecord,
   saveSnapshot,
   withOperationLock
@@ -451,7 +454,8 @@ export async function performSave(params: {
     const hookRecords = loadPaneHookRecords(params.paths)
     const persistedObserved = loadObservedSessions(params.paths)
     const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
-    const claimed = journal.claims[mergedRuntime.runtimeId]?.panes ?? {}
+    const bootId = mergedRuntime.daemonGenerationId ?? mergedRuntime.runtimeId
+    const claimed = journal.claims[bootId]?.panes ?? {}
 
     const snapshot = buildSnapshotFromInputs({
       runtime: mergedRuntime,
@@ -464,6 +468,11 @@ export async function performSave(params: {
       allowSessionFileLookup: true
     })
     const filePath = saveSnapshot(params.paths, snapshot, params.config.retention)
+    const activeHandles = new Set(mergedRuntime.terminals.map((t) => t.handle))
+    prunePaneHookRecords(params.paths, { activeHandles, nowMs })
+    if (persistedObserved.size > 0) {
+      saveObservedSessions(params.paths, persistedObserved, { activeHandles })
+    }
     return { snapshot, filePath }
   })
 
@@ -752,7 +761,7 @@ export function handleHookEvent(params: {
   if (params.phase === 'end' && (params.exitCode === 129 || params.exitCode === 137 || params.exitCode === 143)) {
     return
   }
-  const tokens = params.command ? params.command.trim().split(/\s+/).filter(Boolean) : []
+  const tokens = params.command ? splitCommandLine(params.command.trim()) : []
   savePaneHookRecord(params.paths, {
     handle: params.handle,
     paneKey: params.paneKey,
