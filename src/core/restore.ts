@@ -1,28 +1,40 @@
 import { createHash } from 'node:crypto'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import {
+  agentBootClaim,
+  agentCommand,
+  agentProfileHints,
+  agentSessionKey,
   buildAgentResumeCommand,
   canUseOrcaAgentResume,
+  extractAgentSessionFromArgv,
   hasControlCharacters,
   isAgentAllowed,
   isProgramAllowed,
   isRecognizedAgentExecutable,
+  isValidSessionId,
+  normalizeAgentName,
   orcaResumeAgentId,
   shellQuote
 } from './agents'
-import { findLiveProcessForTerminal } from './capture'
+import { currentPaneHook, findLiveProcessForTerminal } from './capture'
+import { blockedSessions, matchTerminals, selectWorkspace } from './matching'
 import { type RevivePaths } from './paths'
 import {
+  acknowledgedPaneKeys,
   beginMutation,
   completeMutation,
   loadJournal,
   loadMigrationLedger,
-  RecoveryPendingError,
   recordTargetProgress,
   saveMigrationLedger
 } from './storage'
 import type {
+  CapturedAgentInfo,
+  ConfirmedPane,
   JournalTargetOutcome,
   LiveTerminalRecord,
+  MigrationLedger,
   MigrationPlanRow,
   MigrationReport,
   NamedSpace,
@@ -57,7 +69,7 @@ export interface RestoreExecutor {
     name?: string
     baseBranch?: string
     open?: boolean
-  }): Promise<{ workspaceId: string }>
+  }): Promise<{ workspaceId: string; workspacePath?: string }>
 }
 
 function buildCommandForPane(
@@ -66,6 +78,13 @@ function buildCommandForPane(
   targetWorktreePath?: string
 ): { allowed: boolean; isAgent: boolean; command?: string; reason: string } {
   if (pane.agent) {
+    if (!isValidSessionId(pane.agent.sessionId)) {
+      return { allowed: false, isAgent: true, reason: 'agent session ID unavailable or invalid' }
+    }
+    if (pane.agent.profileExplicit && !pane.agent.launcherExecutable &&
+        (!pane.agent.profileDir || !isAbsolute(pane.agent.profileDir))) {
+      return { allowed: false, isAgent: true, reason: 'agent profile directory is missing or not absolute' }
+    }
     if (!config.resume_agents) {
       return {
         allowed: false,
@@ -107,7 +126,8 @@ function buildCommandForPane(
     }
   }
 
-  if (isRecognizedAgentExecutable(pane.executable, config.agent_launchers)) {
+  if (isRecognizedAgentExecutable(pane.executable, config.agent_launchers) ||
+      agentCommand(pane.command, pane.argv, config.agent_launchers)) {
     return {
       allowed: false,
       isAgent: true,
@@ -140,73 +160,53 @@ function buildCommandForPane(
   }
 }
 
-function findMatchingLiveTerminal(
-  pane: SavedPaneRecord,
-  liveTerminals: LiveTerminalRecord[]
-): LiveTerminalRecord | null {
-  // Priority 1: ptyId persists across pty-host daemon crashes and OS reboots.
-  if (pane.ptyId) {
-    const byPty = liveTerminals.find((t) => t.ptyId === pane.ptyId)
-    if (byPty) return byPty
+// Resolve active sessions once per plan. Comparing a substring of a process
+// command can mistake unrelated text or a longer ID for the saved session.
+function runningAgentSessions(runtime: RuntimeStateSnapshot, config: ReviveConfig) {
+  const running = new Map<string, Set<string>>()
+  function add(sessionId: string, provider?: string | null) {
+    if (!running.has(sessionId)) running.set(sessionId, new Set())
+    const agent = normalizeAgentName(provider)
+    // Some hosts only report a session ID. Keep those matches conservative.
+    running.get(sessionId)!.add(agent ? orcaResumeAgentId(agent) : '*')
   }
-  // Priority 2: runtime handle.
-  const byHandle = liveTerminals.find((t) => t.handle === pane.handle)
-  if (byHandle) return byHandle
-  // Priority 3: same worktree + tabId + leafId.
-  const sameWs = liveTerminals.filter((t) => t.worktreeId === pane.worktreeId)
-  if (pane.leafId) {
-    const byTabAndLeaf = pane.tabId
-      ? sameWs.find((t) => t.leafId === pane.leafId && t.tabId === pane.tabId)
-      : undefined
-    if (byTabAndLeaf) return byTabAndLeaf
-    const byLeaf = sameWs.find((t) => t.leafId === pane.leafId)
-    if (byLeaf) return byLeaf
+  for (const s of runtime.historySessions) if (s.running) add(s.sessionId, s.agent)
+  for (const a of runtime.observedAgents) {
+    if (!a.cached && a.sessionId && a.state && a.state !== 'done') add(a.sessionId, a.agent)
   }
-  return null
+  for (const proc of runtime.liveProcesses ?? []) {
+    if (proc.isIdle) continue
+    const invocation = agentCommand(proc.command, proc.argv, config.agent_launchers)
+    if (!invocation) continue
+    const hints = agentProfileHints(invocation.argv, config.agent_launchers, proc.envHints)
+    const hit = extractAgentSessionFromArgv(invocation.argv, config.agent_launchers, hints)
+    if (hit) add(hit.sessionId, hit.agent)
+  }
+  return (agent: CapturedAgentInfo) => {
+    const providers = running.get(agent.sessionId)
+    return providers?.has('*') || providers?.has(orcaResumeAgentId(agent.agent))
+  }
 }
 
-function isAgentSessionAlreadyRunning(
-  sessionId: string,
-  runtime: RuntimeStateSnapshot
-): boolean {
-  if (runtime.historySessions.some((s) => s.sessionId === sessionId && s.running)) {
-    return true
-  }
-  if (
-    runtime.observedAgents.some(
-      (a) => a.sessionId === sessionId && Boolean(a.state && a.state !== 'done')
-    )
-  ) {
-    return true
-  }
-  if (
-    runtime.liveProcesses?.some(
-      (p) => !p.isIdle && Boolean(p.argv?.includes(sessionId) || p.command?.includes(sessionId))
-    )
-  ) {
-    return true
-  }
-  return false
-}
-
-function isLiveTerminalIdle(
+function inspectTarget(
   term: LiveTerminalRecord,
   runtime: RuntimeStateSnapshot,
   hookRecords?: Map<string, PaneHookRecord>
-): boolean {
-  const liveProc = findLiveProcessForTerminal(term, runtime.liveProcesses)
-  if (liveProc) {
-    return liveProc.isIdle
+): { cwd: string; blocked?: string } {
+  const process = findLiveProcessForTerminal(term, runtime.liveProcesses)
+  const hook = currentPaneHook(term, runtime, hookRecords)
+  const cwd = process?.cwd || hook?.cwd || term.worktreePath
+  if (term.orphaned) return { cwd, blocked: 'pane is orphaned' }
+  if (term.connected === false) return { cwd, blocked: 'pane is disconnected' }
+  if (term.writable === false) return { cwd, blocked: 'pane is read-only' }
+  if (runtime.observedAgents.some((a) => !a.cached && a.terminalId === term.handle &&
+      (!a.workspaceId || a.workspaceId === term.worktreeId) && a.state && a.state !== 'done')) {
+    return { cwd, blocked: 'another agent is active in this pane' }
   }
-  const hook = hookRecords?.get(term.handle)
-  if (hook) {
-    return hook.state === 'idle'
+  if (process ? !process.isIdle : hook ? hook.state === 'running' : Boolean(term.agentIdentity)) {
+    return { cwd, blocked: 'pane is not idle' }
   }
-  if (term.agentIdentity) return false
-  const hasObservedAgent = runtime.observedAgents.some(
-    (a) => a.terminalId === term.handle && a.state && a.state !== 'done'
-  )
-  return !hasObservedAgent
+  return { cwd }
 }
 
 function isPaneClaimedForBoot(
@@ -215,6 +215,7 @@ function isPaneClaimedForBoot(
   claimedPanes?: Record<string, string>
 ): boolean {
   if (!claimedPanes) return false
+  if (pane.agent && claimedPanes[agentBootClaim(pane.agent)]) return true
   if (pane.ptyId && claimedPanes[pane.ptyId]) return true
   if (live?.ptyId && claimedPanes[live.ptyId]) return true
   if (live?.handle && claimedPanes[live.handle]) return true
@@ -228,9 +229,11 @@ export function previewRestore(params: {
   config: ReviveConfig
   mode?: RestoreMode
   worktreeFilter?: string
+  paneKeys?: string[]
   hookRecords?: Map<string, PaneHookRecord>
   onlyUnclaimedForBoot?: boolean
   claimedPanesForBoot?: Record<string, string>
+  acknowledgedKeys?: Set<string>
 }): RestorePreviewResult {
   const mode = params.mode ?? 'rehydrate'
   const counts = {
@@ -254,79 +257,72 @@ export function previewRestore(params: {
   }
 
   const rows: PanePreviewRow[] = []
-  for (const ws of params.snapshot.workspaces) {
-    if (params.worktreeFilter && ws.worktreeId !== params.worktreeFilter && ws.worktreePath !== params.worktreeFilter && ws.name !== params.worktreeFilter) {
-      continue
-    }
+  const selected = params.paneKeys && new Set(params.paneKeys)
+  const { workspaces } = params.snapshot
+  const filter = params.worktreeFilter === undefined ? null : selectWorkspace(
+    workspaces.map((w) => ({ id: w.worktreeId, path: w.worktreePath, name: w.name, branch: w.branch })),
+    params.worktreeFilter
+  )
+  if (params.worktreeFilter !== undefined && !filter) throw new Error(`Workspace not found: ${params.worktreeFilter}`)
+  const destinations = new Set(params.runtime.workspaces.map((w) => w.id))
+  const panes = workspaces.flatMap((ws) => ws.panes)
+  const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals)
+  const interruptedSessions = blockedSessions(panes, params.acknowledgedKeys)
+  const sessions = new Map<string, PanePreviewRow>()
+  const running = runningAgentSessions(params.runtime, params.config)
+  for (const ws of workspaces) {
+    if (filter && filter.id !== ws.worktreeId) continue
     for (const pane of ws.panes) {
-      counts.total += 1
-      const evalResult = buildCommandForPane(pane, params.config, ws.worktreePath)
-      const live = findMatchingLiveTerminal(pane, params.runtime.terminals)
       const key = `${ws.worktreeId}::${pane.handle}`
+      if (selected && !selected.has(key)) continue
+      const match = matches?.get(pane)
+      const live = match?.terminal ?? null
+      const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
+      const evalResult = buildCommandForPane(pane, params.config, target?.cwd || ws.worktreePath)
       const program = pane.agent
         ? pane.agent.launcherExecutable ?? pane.agent.agent
         : pane.executable ?? 'shell'
 
+      const autoRestoreBlocked = pane.autoRestoreBlocked || params.acknowledgedKeys?.has(key) ||
+        (pane.agent && interruptedSessions.has(agentSessionKey(pane.agent)))
       let decision: PanePreviewRow['decision']
       let reason = evalResult.reason
 
       if (!pane.agent && (pane.isIdleShell || !pane.command)) {
         decision = 'nothing_to_relaunch'
         reason = 'nothing to relaunch'
-        counts.nothingToRelaunch += 1
       } else if (!evalResult.allowed) {
         decision = 'not_allowed'
-        counts.notAllowed += 1
+      } else if (params.onlyUnclaimedForBoot && autoRestoreBlocked) {
+        decision = 'pane_busy'
+        reason = 'interrupted recovery acknowledged for this snapshot'
       } else if (
         params.onlyUnclaimedForBoot &&
         isPaneClaimedForBoot(pane, live, params.claimedPanesForBoot)
       ) {
         decision = 'pane_busy'
         reason = 'already claimed for this boot'
-        counts.paneBusy += 1
-      } else if (
-        mode !== 'recreate' &&
-        pane.agent &&
-        isAgentSessionAlreadyRunning(pane.agent.sessionId, params.runtime)
-      ) {
+      } else if (pane.agent && running(pane.agent)) {
         decision = 'pane_busy'
         reason = 'agent session already running in Orca'
-        counts.paneBusy += 1
-      } else if (mode === 'rehydrate') {
-        if (!live) {
-          decision = 'pane_missing'
-          reason = 'pane is gone'
-          counts.paneMissing += 1
-        } else if (!isLiveTerminalIdle(live, params.runtime, params.hookRecords)) {
-          decision = 'pane_busy'
-          reason = 'pane is not idle'
-          counts.paneBusy += 1
-        } else {
-          decision = evalResult.isAgent ? 'will_resume_agent' : 'will_relaunch'
-          if (evalResult.isAgent) counts.willResumeAgent += 1
-          else counts.willRelaunch += 1
-        }
-      } else if (mode === 'restore') {
-        if (live && !isLiveTerminalIdle(live, params.runtime, params.hookRecords)) {
-          decision = 'pane_busy'
-          reason = 'pane already running'
-          counts.paneBusy += 1
-        } else {
-          decision = evalResult.isAgent ? 'will_resume_agent' : 'will_relaunch'
-          if (!live) {
-            reason = `${reason} (new tab)`
-          }
-          if (evalResult.isAgent) counts.willResumeAgent += 1
-          else counts.willRelaunch += 1
-        }
+      } else if (match?.blocked || target?.blocked) {
+        decision = 'pane_busy'
+        reason = match?.blocked ?? target!.blocked!
+      } else if (!live && !destinations.has(ws.worktreeId)) {
+        decision = 'not_allowed'
+        reason = params.runtime.runtimeId === 'offline' ? 'Orca unavailable. Cannot verify workspace.' :
+          'workspace not found. Choose an existing destination before restoring.'
+      } else if (mode === 'rehydrate' && !live) {
+        decision = 'pane_missing'
+        reason = 'pane is gone'
       } else {
         decision = evalResult.isAgent ? 'will_resume_agent' : 'will_relaunch'
-        if (evalResult.isAgent) counts.willResumeAgent += 1
-        else counts.willRelaunch += 1
+        if (mode === 'restore' && !live) reason = `${reason} (new tab)`
       }
 
-      rows.push({
+      const row: PanePreviewRow = {
         key,
+        ...(autoRestoreBlocked ? { autoRestoreBlocked: true } : {}),
         handle: pane.handle,
         ...(pane.ptyId ? { ptyId: pane.ptyId } : {}),
         worktreeId: ws.worktreeId,
@@ -340,7 +336,32 @@ export function previewRestore(params: {
         reason,
         ...(live ? { targetHandle: live.handle } : {}),
         ...(live?.ptyId ? { targetPtyId: live.ptyId } : {})
-      })
+      }
+      if (pane.agent && (decision === 'will_resume_agent' || decision === 'pane_missing')) {
+        const session = agentSessionKey(pane.agent)
+        const prior = sessions.get(session)
+        if (prior) {
+          // Prefer an existing idle terminal to creating an extra tab.
+          const duplicate = !prior.targetHandle && row.targetHandle ? prior : row
+          duplicate.decision = 'pane_busy'
+          duplicate.reason = 'agent session already scheduled in another pane'
+        }
+        if (row.decision !== 'pane_busy') sessions.set(session, row)
+      }
+      rows.push(row)
+    }
+  }
+
+  // Sum the final decisions after deduplication, including missing panes shown in history.
+  counts.total = rows.length
+  for (const row of rows) {
+    switch (row.decision) {
+      case 'will_relaunch': counts.willRelaunch += 1; break
+      case 'will_resume_agent': counts.willResumeAgent += 1; break
+      case 'pane_busy': counts.paneBusy += 1; break
+      case 'pane_missing': counts.paneMissing += 1; break
+      case 'not_allowed': counts.notAllowed += 1; break
+      case 'nothing_to_relaunch': counts.nothingToRelaunch += 1; break
     }
   }
 
@@ -365,6 +386,21 @@ export function buildSinglePaneHookRelaunch(
   return { shouldRelaunch: true, command: result.command, reason: result.reason }
 }
 
+export function checkedActions(rows: PanePreviewRow[], expectedTargets?: ConfirmedPane[]): PanePreviewRow[] {
+  const actions = rows.filter((row) => row.decision === 'will_relaunch' || row.decision === 'will_resume_agent')
+  if (expectedTargets) {
+    const expected = new Map(expectedTargets.map((target) => [target.key, target]))
+    if (actions.length !== expected.size || actions.some((row) => {
+      const target = expected.get(row.key)
+      return !target || target.command !== row.command ||
+        target.targetHandle !== row.targetHandle || target.targetPtyId !== row.targetPtyId
+    })) {
+      throw new Error('Restore targets or commands changed. Refresh the preview and confirm again.')
+    }
+  }
+  return actions
+}
+
 export async function runRestore(params: {
   paths: RevivePaths
   snapshot: ReviveSnapshot
@@ -372,15 +408,16 @@ export async function runRestore(params: {
   config: ReviveConfig
   mode: RestoreMode
   executor: RestoreExecutor
+  expectedTargets?: ConfirmedPane[]
   worktreeFilter?: string
+  paneKeys?: string[]
   hookRecords?: Map<string, PaneHookRecord>
   onlyUnclaimedForBoot?: boolean
   claimedPanesForBoot?: Record<string, string>
 }): Promise<RestoreResult> {
   const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
-  const claimedPanesForBoot =
-    params.claimedPanesForBoot ??
-    (params.onlyUnclaimedForBoot ? (loadJournal(params.paths).claims[bootId]?.panes ?? {}) : undefined)
+  const journal = params.onlyUnclaimedForBoot ? loadJournal(params.paths) : null
+  const claimedPanesForBoot = params.claimedPanesForBoot ?? journal?.claims[bootId]?.panes
 
   const preview = previewRestore({
     snapshot: params.snapshot,
@@ -388,14 +425,14 @@ export async function runRestore(params: {
     config: params.config,
     mode: params.mode,
     worktreeFilter: params.worktreeFilter,
+    paneKeys: params.paneKeys,
     hookRecords: params.hookRecords,
     onlyUnclaimedForBoot: params.onlyUnclaimedForBoot,
-    claimedPanesForBoot
+    claimedPanesForBoot,
+    acknowledgedKeys: journal ? acknowledgedPaneKeys(journal, params.snapshot.id) : undefined
   })
 
-  const actionable = preview.rows.filter(
-    (r) => r.decision === 'will_relaunch' || r.decision === 'will_resume_agent'
-  )
+  const actionable = checkedActions(preview.rows, params.expectedTargets)
 
   const pending = beginMutation(
     params.paths,
@@ -404,6 +441,7 @@ export async function runRestore(params: {
     actionable.map((row) => ({
       targetKey: row.key,
       handle: row.targetHandle ?? row.handle,
+      ptyId: row.targetPtyId ?? row.ptyId,
       worktreeId: row.worktreeId,
       command: row.command
     })),
@@ -413,10 +451,13 @@ export async function runRestore(params: {
   const outcomes: JournalTargetOutcome[] = []
   const claimedPanes: Record<string, string> = {}
   let executed = 0
-  let skipped = 0
+  let skipped = preview.rows.length - actionable.length
   let failed = 0
 
-  for (const row of actionable) {
+  const saved = new Map<string, SavedPaneRecord>(params.snapshot.workspaces.flatMap((ws) =>
+    ws.panes.map((pane) => [`${ws.worktreeId}::${pane.handle}`, pane] as const)))
+  for (const [index, row] of actionable.entries()) {
+    const paneInfo = saved.get(row.key)
     const command = row.command
     if (!command) {
       recordTargetProgress(params.paths, pending.generation, row.key, 'skipped', 'empty command')
@@ -440,12 +481,9 @@ export async function runRestore(params: {
         }
         // Leading space avoids polluting shell history when HIST_IGNORE_SPACE / ignorespace is enabled.
         await params.executor.sendText(target, ` ${command}`, true)
-        recordTargetProgress(params.paths, pending.generation, row.key, 'sent', `sent to ${target}`)
-        claimedPanes[target] = row.decision
-        const claimedPtyId = row.targetPtyId ?? row.ptyId
-        if (claimedPtyId) {
-          claimedPanes[claimedPtyId] = row.decision
-        }
+        recordTargetProgress(params.paths, pending.generation, row.key, 'sent', `sent to ${target}`, {
+          claim: row.decision, agentClaim: paneInfo?.agent && agentBootClaim(paneInfo.agent)
+        })
         outcomes.push({
           targetKey: row.key,
           handle: target,
@@ -457,11 +495,10 @@ export async function runRestore(params: {
         })
         executed += 1
       } else {
-        const paneInfo = params.snapshot.workspaces
-          .find((ws) => ws.worktreeId === row.worktreeId)
-          ?.panes.find((p) => p.handle === row.handle)
         const useResumeApi =
           paneInfo?.agent &&
+          (!paneInfo.cwd || paneInfo.cwd === paneInfo.worktreePath) &&
+          !paneInfo.agent.profileExplicit &&
           !paneInfo.agent.launcherExecutable &&
           !params.config.agent_extra_args[paneInfo.agent.agent]?.length &&
           canUseOrcaAgentResume(paneInfo.agent.agent) &&
@@ -529,11 +566,25 @@ export async function runRestore(params: {
         updatedAt: new Date().toISOString()
       })
       failed += 1
-      // Stop immediately after first uncertain/failed mutation so journal preserves evidence.
+      // Leave unattempted journal entries planned, but account for them in the returned summary.
+      for (const next of actionable.slice(index + 1)) {
+        skipped += 1
+        outcomes.push({
+          targetKey: next.key, handle: next.targetHandle ?? next.handle,
+          worktreeId: next.worktreeId, status: 'skipped', detail: 'not attempted after previous failure',
+          updatedAt: new Date().toISOString()
+        })
+      }
       break
     }
   }
 
+  if (params.onlyUnclaimedForBoot && !params.worktreeFilter && !params.paneKeys && failed === 0) {
+    for (const term of params.runtime.terminals) {
+      claimedPanes[term.handle] = 'boot_seen'
+      if (term.ptyId) claimedPanes[term.ptyId] = 'boot_seen'
+    }
+  }
   completeMutation(params.paths, pending.generation, bootId, claimedPanes)
 
   return {
@@ -547,41 +598,47 @@ export async function runRestore(params: {
   }
 }
 
+// Use the saved layout where it still identifies a pane. Reconcile missing, duplicate
+// and stale leaves against the captured terminals before making any host calls.
 export function extractLayoutTabs(workspace: SavedWorkspaceRecord): VisualLayoutTab[] {
+  const remaining = new Map(workspace.panes.map((pane) => [pane.handle, pane]))
   const tabs: VisualLayoutTab[] = []
-  const visit = (node: VisualLayoutNode | null | undefined): void => {
-    if (!node) return
-    if (node.type === 'group') {
+  const reconcile = (node: VisualLayoutNode, tabId?: string): VisualLayoutNode | null => {
+    if (node.type === 'split') {
+      const first = reconcile(node.first, tabId)
+      const second = reconcile(node.second, tabId)
+      return first && second ? { ...node, first, second } : first ?? second
+    }
+    if (node.type !== 'terminal') return null
+    const pane = node.handle ? remaining.get(node.handle) : [...remaining.values()].find((item) =>
+      item.tabId === (node.tabId ?? tabId) && (!node.leafId || node.leafId === item.leafId)
+    )
+    if (!pane) return null
+    remaining.delete(pane.handle)
+    return { ...node, handle: pane.handle }
+  }
+  const visit = (node?: VisualLayoutNode | null): void => {
+    if (node?.type === 'group') {
       for (const tab of node.tabs) {
-        tabs.push(tab)
+        const panes = reconcile(tab.panes, tab.tabId)
+        if (panes) tabs.push({ ...tab, panes })
       }
-    } else if (node.type === 'split') {
+    } else if (node?.type === 'split') {
       visit(node.first)
       visit(node.second)
     }
   }
   visit(workspace.layout)
-  if (tabs.length === 0 && workspace.panes.length > 0) {
-    // Synthesize one tab per distinct tabId (or one tab per pane).
-    const grouped = new Map<string, SavedPaneRecord[]>()
-    for (const pane of workspace.panes) {
-      const key = pane.tabId ?? pane.handle
-      const list = grouped.get(key) ?? []
-      list.push(pane)
-      grouped.set(key, list)
-    }
-    for (const [tabId, panes] of grouped.entries()) {
-      const first = panes[0]
-      tabs.push({
-        tabId,
-        title: first.tabTitle ?? first.title,
-        panes: {
-          type: 'terminal',
-          handle: first.handle,
-          tabId,
-          title: first.title
-        }
-      })
+  const byTab = new Map(tabs.map((tab) => [tab.tabId, tab]))
+  for (const pane of remaining.values()) {
+    const leaf: VisualLayoutNode = { type: 'terminal', handle: pane.handle, tabId: pane.tabId, title: pane.title }
+    const tab = pane.tabId ? byTab.get(pane.tabId) : undefined
+    if (tab) {
+      tab.panes = { type: 'split', direction: 'horizontal', first: tab.panes, second: leaf }
+    } else {
+      const created = { tabId: pane.tabId, title: pane.tabTitle ?? pane.title, panes: leaf }
+      tabs.push(created)
+      if (pane.tabId) byTab.set(pane.tabId, created)
     }
   }
   return tabs
@@ -601,443 +658,346 @@ function fingerprintWorkspace(ws: SavedWorkspaceRecord): string {
   return createHash('sha256').update(payload).digest('hex').slice(0, 16)
 }
 
-async function materializePaneTree(params: {
-  node: VisualLayoutNode
-  paneByHandle: Map<string, SavedPaneRecord>
-  targetWorkspaceId: string
-  targetWorkspacePath: string
-  config: ReviveConfig
-  executor: RestoreExecutor
-  tabTitle?: string
-  existingRootTerminalId?: string
-  createdTerminals: string[]
-  notes: string[]
-}): Promise<string | null> {
-  const { node, paneByHandle, targetWorkspaceId, targetWorkspacePath, config, executor } = params
-
-  if (node.type === 'terminal') {
-    const pane = node.handle ? paneByHandle.get(node.handle) : undefined
-    const evalCmd = pane ? buildCommandForPane(pane, config, targetWorkspacePath) : null
-    const command = evalCmd?.allowed ? evalCmd.command : undefined
-
-    if (evalCmd && !evalCmd.allowed && evalCmd.reason !== 'idle shell') {
-      params.notes.push(`Skipped command in "${pane?.tabTitle ?? pane?.handle ?? 'pane'}": ${evalCmd.reason}`)
-    }
-
-    if (params.existingRootTerminalId) {
-      if (command) {
-        await executor.sendText(params.existingRootTerminalId, ` ${command}`, true)
-      }
-      return params.existingRootTerminalId
-    }
-
-    if (
-      pane?.agent &&
-      evalCmd?.allowed &&
-      !pane.agent.launcherExecutable &&
-      !config.agent_extra_args[pane.agent.agent]?.length &&
-      canUseOrcaAgentResume(pane.agent.agent) &&
-      typeof executor.resumeAgent === 'function'
-    ) {
-      const resumed = await executor.resumeAgent({
-        workspaceId: targetWorkspaceId,
-        agent: orcaResumeAgentId(pane.agent.agent),
-        sessionId: pane.agent.sessionId
-      })
-      if (resumed.started) {
-        params.createdTerminals.push(resumed.terminalId)
-      } else {
-        params.notes.push(`Agent session ${pane.agent.sessionId.slice(0, 12)} is already running.`)
-      }
-      return resumed.terminalId
-    }
-
-    const created = await executor.createTerminal({
-      workspaceId: targetWorkspaceId,
-      title: params.tabTitle ?? pane?.tabTitle ?? pane?.title,
-      command
-    })
-    params.createdTerminals.push(created.terminalId)
-    return created.terminalId
+// Persist the split structure separately to keep existing v1 ledger fingerprints usable.
+// Runtime handles, focus and connectivity can all change without altering the copy.
+function fingerprintLayout(tabs: VisualLayoutTab[]): string {
+  function shape(node: VisualLayoutNode): string {
+    if (node.type === 'split') return `${node.direction}(${shape(node.first)},${shape(node.second)})`
+    return 'pane'
   }
-
-  if (node.type === 'split') {
-    const firstId = await materializePaneTree({
-      ...params,
-      node: node.first
-    })
-    if (!firstId) return null
-
-    if (typeof executor.splitTerminal === 'function' && node.second.type === 'terminal') {
-      const secondPane = node.second.handle ? paneByHandle.get(node.second.handle) : undefined
-      const evalSecond = secondPane ? buildCommandForPane(secondPane, config, targetWorkspacePath) : null
-      const secondCmd = evalSecond?.allowed ? evalSecond.command : undefined
-      if (evalSecond && !evalSecond.allowed && evalSecond.reason !== 'idle shell') {
-        params.notes.push(`Skipped command in "${secondPane?.tabTitle ?? secondPane?.handle ?? 'pane'}": ${evalSecond.reason}`)
-      }
-      const splitRes = await executor.splitTerminal({
-        terminalId: firstId,
-        direction: node.direction,
-        command: secondCmd
-      })
-      params.createdTerminals.push(splitRes.terminalId)
-      return firstId
-    }
-
-    await materializePaneTree({
-      ...params,
-      node: node.second,
-      existingRootTerminalId: undefined
-    })
-    return firstId
-  }
-
-  return null
+  return createHash('sha256').update(tabs.map((tab) => shape(tab.panes)).join('|')).digest('hex').slice(0, 16)
 }
 
-export async function openNamedSpace(params: {
+type CopyOptions = {
+  expectedPlanId?: string
   paths: RevivePaths
-  space: NamedSpace
   runtime: RuntimeStateSnapshot
   config: ReviveConfig
-  executor: RestoreExecutor
   targetWorktreeId?: string
   newWorktreeName?: string
-  dryRun?: boolean
-}): Promise<MigrationReport> {
-  const ws = params.space.workspace
-  const tabs = extractLayoutTabs(ws)
-  const agentCount = ws.panes.filter((p) => Boolean(p.agent)).length
-  const notes: string[] = []
+  paneHandles?: string[]
+}
+type CloneOptions = CopyOptions & { sourceWorkspace: SavedWorkspaceRecord; only?: string[] }
+type CopySource = { workspace: SavedWorkspaceRecord; space?: NamedSpace; only?: string[] }
+
+function destination(params: CopyOptions, source: CopySource) {
+  const { targetWorktreeId, newWorktreeName, runtime } = params
+  if (targetWorktreeId && newWorktreeName) throw new Error('Choose either an existing worktree or a new one.')
+  const target = runtime.workspaces.find((w) => w.id === targetWorktreeId)
+  if (targetWorktreeId && !target) throw new Error(`Target workspace not found: ${targetWorktreeId}`)
+  if (!source.space && target?.id === source.workspace.worktreeId) {
+    throw new Error('Choose a clone destination different from the source.')
+  }
+  if (!target) {
+    if (!newWorktreeName?.trim()) throw new Error('Specify a target workspace or --new-worktree name.')
+    const projectId = source.workspace.projectId ?? runtime.workspaces.find((w) => w.id === source.workspace.worktreeId)?.projectId
+    if (!projectId) throw new Error('Source has no projectId. Choose an existing worktree.')
+  }
+  return target
+}
+
+function commandForCopy(
+  pane: SavedPaneRecord, ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string
+) {
+  let cwd = pane.cwd
+  if (params.targetWorktreeId !== ws.worktreeId && cwd) {
+    const suffix = relative(ws.worktreePath, cwd)
+    if (!isAbsolute(ws.worktreePath) || !isAbsolute(cwd) || isAbsolute(suffix) || suffix === '..' || suffix.startsWith('..' + sep)) {
+      return { reason: 'working directory is outside the source worktree', command: undefined, atRoot: false }
+    }
+    // A newly allocated worktree may initially have only an ID. Its terminal starts at the new root.
+    cwd = !suffix ? targetPath : targetPath ? join(targetPath, suffix) : `./${suffix}`
+  }
+  const result = buildCommandForPane({ ...pane, cwd }, params.config, targetPath)
+  return { reason: result.reason, command: result.command, atRoot: !cwd || cwd === targetPath }
+}
+
+function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string) {
+  const sessions = new Set<string>()
+  const running = runningAgentSessions(params.runtime, params.config)
+  return new Map(ws.panes.map((pane) => {
+    const launch = commandForCopy(pane, ws, params, targetPath)
+    if (pane.agent && launch.command) {
+      const key = agentSessionKey(pane.agent)
+      if (running(pane.agent) || sessions.has(key)) {
+        launch.command = undefined
+        launch.reason = sessions.has(key) ? 'agent session already scheduled in another pane' : 'agent session is already running'
+      }
+      sessions.add(key)
+    }
+    return [pane.handle, launch] as const
+  }))
+}
+
+function launchFingerprints(ws: SavedWorkspaceRecord, launches: ReturnType<typeof copyLaunches>, config: ReviveConfig) {
+  // The workspace fingerprint already covers the source folder. A newly created
+  // worktree can initially report only an ID, so omit the generated cd prefix.
+  return ws.panes.map((pane) => {
+    if (!launches.get(pane.handle)?.command) return null
+    const command = buildCommandForPane(pane, config, pane.cwd).command
+    return command ? createHash('sha256').update(command).digest('hex') : null
+  })
+}
+
+function copyKey(params: CopyOptions, ws: SavedWorkspaceRecord, ledger: MigrationLedger) {
+  const direct = `${ws.worktreeId}::${params.targetWorktreeId ?? params.newWorktreeName}`
+  if (params.targetWorktreeId && !ledger.entries[direct]) {
+    // A prior --new-worktree record is keyed by the requested name, not the host's assigned ID.
+    const prior = Object.values(ledger.entries).find((item) =>
+      item.sourceWorktreeId === ws.worktreeId && item.targetWorktreeId === params.targetWorktreeId)
+    if (prior) return prior.sourceKey
+  }
+  return direct
+}
+
+function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
+  const { workspace: ws, space, only } = source
+  let target = destination(params, source)
   const warnings: string[] = []
-
-  for (const pane of ws.panes) {
-    const evalCmd = buildCommandForPane(pane, params.config, ws.worktreePath)
-    if (!evalCmd.allowed && evalCmd.reason !== 'idle shell') {
-      notes.push(`${pane.executable ?? pane.agent?.agent ?? 'pane'}: ${evalCmd.reason} (opens shell)`)
-    }
-  }
-
-  const row: MigrationPlanRow = {
-    id: params.space.slug,
-    sourceWorktreeId: params.space.sourceWorktreeId,
-    sourceName: params.space.name,
-    tabCount: tabs.length,
-    paneCount: ws.panes.length,
-    agentCount,
-    action: ws.panes.length > 0 ? 'create' : 'skip',
-    ...(ws.panes.length === 0 ? { reason: 'space has no panes' } : {}),
-    notes
-  }
-
-  if (params.dryRun || row.action === 'skip') {
-    return {
-      sourceWorktreeId: ws.worktreeId,
-      targetWorktreeId: params.targetWorktreeId,
-      targetName: params.newWorktreeName,
-      newWorktree: Boolean(params.newWorktreeName),
-      dryRun: Boolean(params.dryRun),
-      rows: [row],
-      warnings,
-      applied: params.dryRun ? null : 0,
-      totalToCreate: row.action === 'create' ? 1 : 0
-    }
-  }
-
-  let targetId = params.targetWorktreeId
-  let targetPath = params.runtime.workspaces.find((w) => w.id === targetId)?.path ?? ws.worktreePath
-  let createdWorktreeId: string | undefined
-
-  if (!targetId && params.newWorktreeName) {
-    if (!params.executor.createWorkspace) {
-      throw new Error('Creating a new worktree is not supported by this executor.')
-    }
-    if (!ws.projectId) {
-      throw new Error('Named space does not record a projectId; specify --worktree instead.')
-    }
-    const createdWs = await params.executor.createWorkspace({
-      projectId: ws.projectId,
-      name: params.newWorktreeName,
-      baseBranch: ws.branch ?? undefined,
-      open: false
-    })
-    targetId = createdWs.workspaceId
-    createdWorktreeId = createdWs.workspaceId
-    targetPath = ''
-  }
-
-  if (!targetId) {
-    throw new Error('Specify a target workspace (--worktree) or --new-worktree name.')
-  }
-
-  const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
-  const pending = beginMutation(
-    params.paths,
-    'space-open',
-    bootId,
-    [{ targetKey: `space:${params.space.slug}`, worktreeId: targetId, command: `open space ${params.space.name}` }]
-  )
-
-  const createdTerminals: string[] = []
-  const paneByHandle = new Map(ws.panes.map((p) => [p.handle, p]))
-  try {
-    for (const tab of tabs) {
-      await materializePaneTree({
-        node: tab.panes,
-        paneByHandle,
-        targetWorkspaceId: targetId,
-        targetWorkspacePath: targetPath,
-        config: params.config,
-        executor: params.executor,
-        tabTitle: tab.title,
-        createdTerminals,
-        notes: warnings
-      })
-    }
-    recordTargetProgress(
-      params.paths,
-      pending.generation,
-      `space:${params.space.slug}`,
-      'created',
-      `created ${createdTerminals.length} terminal(s)`
-    )
-    completeMutation(params.paths, pending.generation, bootId)
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err)
-    recordTargetProgress(params.paths, pending.generation, `space:${params.space.slug}`, 'failed', detail)
-    throw err
-  }
-
-  return {
-    sourceWorktreeId: ws.worktreeId,
-    targetWorktreeId: targetId,
-    targetName: params.newWorktreeName,
-    newWorktree: Boolean(createdWorktreeId),
-    dryRun: false,
-    rows: [row],
-    warnings,
-    applied: 1,
-    totalToCreate: 1,
-    createdWorktreeId,
-    createdTerminals
-  }
-}
-
-export function planClone(params: {
-  paths: RevivePaths
-  sourceWorkspace: SavedWorkspaceRecord
-  runtime: RuntimeStateSnapshot
-  config: ReviveConfig
-  targetWorktreeId?: string
-  newWorktreeName?: string
-  only?: string[]
-}): MigrationReport {
-  const ws = params.sourceWorkspace
+  const selected = new Set(params.paneHandles)
   const tabs = extractLayoutTabs(ws)
-  const ledger = loadMigrationLedger(params.paths)
-  const targetKeySuffix = params.targetWorktreeId ?? params.newWorktreeName ?? 'new'
-  const sourceKey = `${ws.worktreeId}::${targetKeySuffix}`
   const fingerprint = fingerprintWorkspace(ws)
-  const existingEntry = ledger.entries[sourceKey]
-  const notes: string[] = []
-  const agentCount = ws.panes.filter((p) => Boolean(p.agent)).length
-
-  if (params.only && params.only.length > 0 && !params.only.includes(ws.worktreeId) && !params.only.includes(ws.name)) {
-    return {
-      sourceWorktreeId: ws.worktreeId,
-      targetWorktreeId: params.targetWorktreeId,
-      targetName: params.newWorktreeName,
-      newWorktree: Boolean(params.newWorktreeName),
-      dryRun: true,
-      rows: [
-        {
-          id: ws.worktreeId,
-          sourceWorktreeId: ws.worktreeId,
-          sourceName: ws.name,
-          tabCount: tabs.length,
-          paneCount: ws.panes.length,
-          agentCount,
-          action: 'skip',
-          reason: 'excluded by --only',
-          notes: []
-        }
-      ],
-      warnings: [],
-      applied: null,
-      totalToCreate: 0
-    }
-  }
-
-  for (const pane of ws.panes) {
-    const evalCmd = buildCommandForPane(pane, params.config, ws.worktreePath)
-    if (!evalCmd.allowed && evalCmd.reason !== 'idle shell') {
-      notes.push(`${pane.executable ?? pane.agent?.agent ?? 'pane'}: ${evalCmd.reason} (opens shell)`)
-    }
-  }
-
-  if (agentCount > 0) {
-    notes.push('Source agents stay live in the original workspace; copied agents resume by exact session ID.')
-  }
-
-  const targetStillExists = existingEntry
-    ? params.runtime.workspaces.some((w) => w.id === existingEntry.targetWorktreeId)
-    : false
-
-  let action: MigrationPlanRow['action'] = 'create'
-  let reason: string | undefined
-  let existingTargetId: string | undefined
-
-  if (ws.panes.length === 0) {
-    action = 'skip'
-    reason = 'source workspace has no terminals'
-  } else if (existingEntry && existingEntry.fingerprint === fingerprint && targetStillExists) {
-    action = 'unchanged'
-    existingTargetId = existingEntry.targetWorktreeId
-    reason = `already copied to ${existingEntry.targetName}`
-  }
-
+  const layoutFingerprint = fingerprintLayout(tabs)
   const row: MigrationPlanRow = {
-    id: ws.worktreeId,
+    id: space?.slug ?? ws.worktreeId,
     sourceWorktreeId: ws.worktreeId,
-    sourceName: ws.name,
+    sourceName: space?.name ?? ws.name,
     tabCount: tabs.length,
     paneCount: ws.panes.length,
-    agentCount,
-    action,
-    ...(reason ? { reason } : {}),
-    ...(existingTargetId ? { existingTargetId } : {}),
-    notes
+    agentCount: ws.panes.filter((p) => p.agent).length,
+    action: 'create',
+    notes: []
   }
-
+  const ledger = space ? undefined : loadMigrationLedger(params.paths)
+  const entry = ledger?.entries[copyKey(params, ws, ledger)]
+  if (entry && (entry.sourceWorktreeId !== ws.worktreeId ||
+      (params.targetWorktreeId && params.targetWorktreeId !== entry.targetWorktreeId))) {
+    throw new Error('Stored clone destination does not match the selection. Check the migration ledger.')
+  }
+  if (only?.length && !only.includes(ws.worktreeId) && !only.includes(ws.name)) {
+    row.action = 'skip'
+    row.reason = 'excluded by --only'
+  } else if (!ws.panes.length) {
+    row.action = 'skip'
+    row.reason = space ? 'space has no panes' : 'source workspace has no terminals'
+  } else if (!space) {
+    if (entry && entry.fingerprint === fingerprint &&
+        (!entry.layoutFingerprint || entry.layoutFingerprint === layoutFingerprint) &&
+        params.runtime.workspaces.some((w) => w.id === entry.targetWorktreeId)) {
+      target = params.runtime.workspaces.find((w) => w.id === entry.targetWorktreeId)
+      row.action = 'unchanged'
+      row.existingTargetId = entry.targetWorktreeId
+      row.reason = `already copied to ${entry.targetName}`
+    }
+  }
+  const launches = copyLaunches(ws, params, target?.path ?? '')
+  const fingerprints = launchFingerprints(ws, launches, params.config)
+  if (row.action === 'unchanged') {
+    const prior = entry?.launchFingerprints
+    if (prior && prior.length === fingerprints.length) {
+      const changed = ws.panes.filter((_, i) => prior[i] !== fingerprints[i])
+      if (changed.length) {
+        row.changedPanes = changed.filter((p) => launches.get(p.handle)?.command).map((p) => p.handle)
+        if (!selected.size) {
+          warnings.push('Launch decisions changed since the last copy. Existing tabs will stay untouched.')
+          if (row.changedPanes.length) warnings.push('Select a changed pane with --pane <handle> to open its command in a new tab.')
+          for (const pane of changed) {
+            const launch = launches.get(pane.handle)!
+            row.notes.push(`${pane.handle}: ${launch.command ?? launch.reason}`)
+          }
+        }
+      }
+    } else {
+      warnings.push('This older copy has no launch history. Review its destination before copying again.')
+    }
+  }
+  if (selected.size) {
+    if (!row.changedPanes || [...selected].some((handle) => !row.changedPanes!.includes(handle))) {
+      throw new Error('Select a changed, allowed pane from the previous clone plan.')
+    }
+    row.action = 'create'
+    row.reason = 'open selected commands as new tabs in the existing destination'
+    row.selectedPanes = [...selected]
+    row.paneCount = row.tabCount = selected.size
+    row.agentCount = ws.panes.filter((p) => selected.has(p.handle) && p.agent).length
+  }
+  if (row.action === 'create') {
+    for (const pane of ws.panes) {
+      if (selected.size && !selected.has(pane.handle)) continue
+      const { command, reason } = launches.get(pane.handle)!
+      if (command) row.notes.push(`${pane.handle}: ${command}`)
+      else if (reason !== 'idle shell') row.notes.push(`${pane.handle}: ${reason} (opens shell)`)
+    }
+  }
+  const planId = createHash('sha256').update(JSON.stringify({
+    source: fingerprint, layoutFingerprint, sourcePath: ws.worktreePath, branch: ws.branch,
+    project: ws.projectId, row, target: target?.id, path: target?.path, name: params.newWorktreeName
+  })).digest('hex')
   return {
+    planId,
     sourceWorktreeId: ws.worktreeId,
-    targetWorktreeId: params.targetWorktreeId,
-    targetName: params.newWorktreeName,
-    newWorktree: Boolean(params.newWorktreeName),
+    targetWorktreeId: target?.id,
+    targetName: target?.name ?? params.newWorktreeName,
+    newWorktree: !target,
     dryRun: true,
     rows: [row],
-    warnings: [],
+    warnings,
     applied: null,
-    totalToCreate: action === 'create' ? 1 : 0
+    totalToCreate: row.action === 'create' ? 1 : 0
   }
 }
 
-export async function applyClone(params: {
-  paths: RevivePaths
-  sourceWorkspace: SavedWorkspaceRecord
-  runtime: RuntimeStateSnapshot
-  config: ReviveConfig
-  executor: RestoreExecutor
-  targetWorktreeId?: string
-  newWorktreeName?: string
-  only?: string[]
-}): Promise<MigrationReport> {
-  const plan = planClone(params)
+export function planClone(params: CloneOptions): MigrationReport {
+  return planCopy(params, { workspace: params.sourceWorkspace, only: params.only })
+}
+
+type CopyExecution = CopyOptions & { executor: RestoreExecutor }
+
+async function copyTerminals(
+  params: CopyExecution,
+  ws: SavedWorkspaceRecord,
+  workspaceId: string,
+  launches: ReturnType<typeof copyLaunches>,
+  warnings: string[],
+  selected?: string[]
+): Promise<string[]> {
+  const { executor, config } = params
+  const panes = new Map(ws.panes.map((pane) => [pane.handle, pane]))
+  const created: string[] = []
+  const sourceHandles = new Set(ws.panes.map((p) => p.handle))
+
+  async function createLeaf(
+    node: VisualLayoutNode, title?: string, split?: { terminalId: string; direction: 'horizontal' | 'vertical' }
+  ): Promise<string> {
+    while (node.type === 'split') node = node.first
+    const pane = node.type === 'terminal' && node.handle ? panes.get(node.handle) : undefined
+    if (!pane) throw new Error('Unknown terminal in saved layout')
+    const plan = launches.get(pane.handle)!
+    let command = plan.command
+    let terminalId: string | undefined
+    if (!command && plan.reason !== 'idle shell') warnings.push(`${pane.handle}: ${plan.reason} (opened shell)`)
+
+    if (!split && command && plan.atRoot && pane.agent && executor.resumeAgent &&
+        !pane.agent.launcherExecutable && !pane.agent.profileExplicit &&
+        !config.agent_extra_args[pane.agent.agent]?.length && canUseOrcaAgentResume(pane.agent.agent)) {
+      const resumed = await executor.resumeAgent({
+        workspaceId, agent: orcaResumeAgentId(pane.agent.agent), sessionId: pane.agent.sessionId
+      })
+      if (resumed.started) {
+        terminalId = resumed.terminalId
+      } else {
+        // The returned terminal may belong to the source. Never send to it or use it for a split.
+        warnings.push(`${pane.handle}: session already running (opened shell)`)
+        command = undefined
+        plan.command = undefined
+      }
+    }
+    if (terminalId === undefined) {
+      const result = split && executor.splitTerminal
+        ? await executor.splitTerminal({ ...split, command })
+        : await executor.createTerminal({ workspaceId, title: title ?? pane.tabTitle ?? pane.title, command })
+      terminalId = result.terminalId
+    }
+    if (!terminalId || sourceHandles.has(terminalId)) throw new Error('Expected a new destination terminal')
+    created.push(terminalId)
+    return terminalId
+  }
+
+  async function expand(node: VisualLayoutNode, terminalId: string): Promise<void> {
+    if (node.type !== 'split') return
+    // Split the enclosing rectangle before subdividing either of its children.
+    const right = await createLeaf(node.second, undefined, { terminalId, direction: node.direction })
+    await expand(node.first, terminalId)
+    await expand(node.second, right)
+  }
+
+  if (selected?.length) {
+    for (const handle of selected) await createLeaf({ type: 'terminal', handle })
+    return created
+  }
+  for (const tab of extractLayoutTabs(ws)) {
+    const rootId = await createLeaf(tab.panes, tab.title)
+    await expand(tab.panes, rootId)
+  }
+  return created
+}
+
+async function applyCopy(params: CopyExecution, source: CopySource, dryRun = false): Promise<MigrationReport> {
+  const plan = planCopy(params, source)
+  if (plan.newWorktree && plan.totalToCreate && !params.executor.createWorkspace) {
+    throw new Error('Creating a new worktree is not supported by this executor.')
+  }
+  if (dryRun) return plan
+  if (params.expectedPlanId && params.expectedPlanId !== plan.planId) {
+    throw new Error('The source, destination or commands changed. Review the copy plan again.')
+  }
   const row = plan.rows[0]
-  if (row.action !== 'create') {
-    return { ...plan, dryRun: false, applied: 0 }
-  }
+  if (row.action !== 'create') return { ...plan, dryRun: false, applied: 0 }
 
-  const ws = params.sourceWorkspace
-  const tabs = extractLayoutTabs(ws)
-  let targetId = params.targetWorktreeId
-  let targetName = params.newWorktreeName ?? ''
-  let targetPath = ''
-  let createdWorktreeId: string | undefined
+  const { workspace: ws, space } = source
+  const { paths, runtime, executor, newWorktreeName } = params
+  const target = runtime.workspaces.find((w) => w.id === plan.targetWorktreeId)
+  const projectId = ws.projectId ?? runtime.workspaces.find((w) => w.id === ws.worktreeId)?.projectId
 
-  if (!targetId) {
-    if (!params.newWorktreeName) {
-      throw new Error('Specify --to <worktree> or --new-worktree <name>.')
-    }
-    if (!params.executor.createWorkspace) {
-      throw new Error('Creating a new worktree is not supported by this executor.')
-    }
-    const projectId = ws.projectId ?? params.runtime.workspaces.find((w) => w.id === ws.worktreeId)?.projectId
-    if (!projectId) {
-      throw new Error('Source workspace has no projectId; specify --to <existing-worktree>.')
-    }
-    const createdWs = await params.executor.createWorkspace({
-      projectId,
-      name: params.newWorktreeName,
-      baseBranch: ws.branch ?? undefined,
-      open: false
-    })
-    targetId = createdWs.workspaceId
-    createdWorktreeId = createdWs.workspaceId
-    targetName = params.newWorktreeName
-  } else {
-    const found = params.runtime.workspaces.find((w) => w.id === targetId)
-    targetName = found?.name ?? targetId
-    targetPath = found?.path ?? ''
-  }
-
-  const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
-  const pending = beginMutation(
-    params.paths,
-    'clone',
-    bootId,
-    [{ targetKey: `clone:${ws.worktreeId}`, worktreeId: targetId, command: `clone to ${targetName}` }]
-  )
-
-  const createdTerminals: string[] = []
-  const warnings: string[] = []
-  const paneByHandle = new Map(ws.panes.map((p) => [p.handle, p]))
+  const bootId = runtime.daemonGenerationId ?? runtime.runtimeId
+  const targetKey = space ? `space:${space.slug}` : `clone:${ws.worktreeId}`
+  const targetName = target?.name ?? newWorktreeName!
+  const { generation } = beginMutation(paths, space ? 'space-open' : 'clone', bootId, [{
+    targetKey, worktreeId: target?.id ?? `new:${targetName}`,
+    command: space ? `open space ${space.name}` : `clone to ${targetName}`
+  }])
 
   try {
-    for (const tab of tabs) {
-      await materializePaneTree({
-        node: tab.panes,
-        paneByHandle,
-        targetWorkspaceId: targetId,
-        targetWorkspacePath: targetPath,
-        config: params.config,
-        executor: params.executor,
-        tabTitle: tab.title,
-        createdTerminals,
-        notes: warnings
+    let targetId = target?.id
+    let targetPath = target?.path ?? ''
+    if (!targetId) {
+      const created = await executor.createWorkspace!({
+        projectId: projectId!, name: targetName, baseBranch: ws.branch ?? undefined, open: false
       })
+      targetId = created.workspaceId
+      if (!targetId) throw new Error('Host did not return a workspace ID')
+      recordTargetProgress(paths, generation, targetKey, 'planned', 'workspace created', { worktreeId: targetId })
+      if (targetId === ws.worktreeId) throw new Error('Host returned the source workspace')
+      targetPath = created.workspacePath ?? ''
     }
-    recordTargetProgress(
-      params.paths,
-      pending.generation,
-      `clone:${ws.worktreeId}`,
-      'created',
-      `copied ${createdTerminals.length} terminal(s) into ${targetName}`
-    )
-    completeMutation(params.paths, pending.generation, bootId)
+
+    const launches = copyLaunches(ws, params, targetPath)
+    const createdTerminals = await copyTerminals(params, ws, targetId, launches, plan.warnings, row.selectedPanes)
+    if (!space) {
+      const ledger = loadMigrationLedger(paths)
+      const sourceKey = copyKey(params, ws, ledger)
+      const fingerprints = launchFingerprints(ws, launches, params.config)
+      const previous = ledger.entries[sourceKey]
+      if (row.selectedPanes && previous?.launchFingerprints) {
+        for (const [i, pane] of ws.panes.entries()) {
+          if (row.selectedPanes.includes(pane.handle)) previous.launchFingerprints[i] = fingerprints[i]
+        }
+        previous.copiedAt = new Date().toISOString()
+      } else ledger.entries[sourceKey] = {
+        launchFingerprints: fingerprints,
+        sourceKey, sourceWorktreeId: ws.worktreeId, targetWorktreeId: targetId, targetName,
+        fingerprint: fingerprintWorkspace(ws), layoutFingerprint: fingerprintLayout(extractLayoutTabs(ws)),
+        copiedAt: new Date().toISOString(),
+        tabCount: row.tabCount, paneCount: createdTerminals.length, agentCount: row.agentCount
+      }
+      saveMigrationLedger(paths, ledger)
+    }
+    recordTargetProgress(paths, generation, targetKey, 'created', `created ${createdTerminals.length} terminal(s)`)
+    completeMutation(paths, generation, bootId)
+    return {
+      ...plan, targetWorktreeId: targetId, dryRun: false, applied: 1,
+      ...(!target ? { createdWorktreeId: targetId } : {}), createdTerminals
+    }
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err)
-    recordTargetProgress(params.paths, pending.generation, `clone:${ws.worktreeId}`, 'failed', detail)
-    if (err instanceof RecoveryPendingError) throw err
+    recordTargetProgress(paths, generation, targetKey, 'failed', err instanceof Error ? err.message : String(err))
     throw err
   }
+}
 
-  const ledger = loadMigrationLedger(params.paths)
-  const targetKeySuffix = params.targetWorktreeId ?? params.newWorktreeName ?? 'new'
-  ledger.entries[`${ws.worktreeId}::${targetKeySuffix}`] = {
-    sourceKey: `${ws.worktreeId}::${targetKeySuffix}`,
-    sourceWorktreeId: ws.worktreeId,
-    targetWorktreeId: targetId,
-    targetName,
-    fingerprint: fingerprintWorkspace(ws),
-    copiedAt: new Date().toISOString(),
-    tabCount: tabs.length,
-    paneCount: ws.panes.length,
-    agentCount: ws.panes.filter((p) => Boolean(p.agent)).length
-  }
-  saveMigrationLedger(params.paths, ledger)
+export function openNamedSpace(params: CopyExecution & { space: NamedSpace; dryRun?: boolean }): Promise<MigrationReport> {
+  return applyCopy(params, { workspace: params.space.workspace, space: params.space }, params.dryRun)
+}
 
-  return {
-    sourceWorktreeId: ws.worktreeId,
-    targetWorktreeId: targetId,
-    targetName,
-    newWorktree: Boolean(createdWorktreeId),
-    dryRun: false,
-    rows: [row],
-    warnings,
-    applied: 1,
-    totalToCreate: 1,
-    createdWorktreeId,
-    createdTerminals
-  }
+export function applyClone(params: CloneOptions & { executor: RestoreExecutor }): Promise<MigrationReport> {
+  return applyCopy(params, { workspace: params.sourceWorkspace, only: params.only })
 }

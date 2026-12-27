@@ -1,20 +1,26 @@
 // Shared panel <-> worker contract read by both src/panel.tsx and src/worker.ts.
 import type {
+  ConfirmedPane,
+  DiagnosticReport,
   MigrationReport,
   NamedSpace,
   RestoreMode,
   RestorePreviewResult,
   RestoreResult,
+  SnapshotComparison,
   ReviveStatusResult,
   SupportedShell
 } from './core/types'
 
 export type {
+  ConfirmedPane,
+  DiagnosticReport,
   MigrationReport,
   NamedSpace,
   RestoreMode,
   RestorePreviewResult,
   RestoreResult,
+  SnapshotComparison,
   ReviveStatusResult,
   SupportedShell
 }
@@ -29,6 +35,9 @@ export type InstallSetupOutput = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'revive.doctor': {
+      output: DiagnosticReport
+    }
     'revive.status': {
       input: { snapshotId?: string } | undefined
       output: ReviveStatusResult
@@ -36,16 +45,30 @@ declare module 'orca' {
     'revive.save': {
       output: { status: ReviveStatusResult; snapshotId: string; message: string }
     }
+    'revive.snapshot.diff': {
+      input: { fromId: string; toId: string }
+      output: SnapshotComparison
+    }
+    'revive.snapshot.pin': {
+      input: { snapshotId: string; pinned: boolean }
+      output: { snapshotId: string; pinned: boolean; status: ReviveStatusResult }
+    }
     'revive.snapshot.delete': {
       input: { snapshotId: string }
       output: { deleted: boolean; deletedId: string | null; status: ReviveStatusResult }
     }
     'revive.preview': {
-      input: { snapshotId?: string; mode?: RestoreMode; worktreeFilter?: string } | undefined
+      input: { snapshotId?: string; mode?: RestoreMode; worktreeFilter?: string; paneKeys?: string[] } | undefined
       output: RestorePreviewResult
     }
     'revive.restore': {
-      input: { mode: RestoreMode; snapshotId?: string; worktreeFilter?: string }
+      input: {
+        mode: RestoreMode
+        snapshotId?: string
+        worktreeFilter?: string
+        paneKeys?: string[]
+        expectedTargets?: ConfirmedPane[]
+      }
       output: { result: RestoreResult; status: ReviveStatusResult }
     }
     'revive.recovery.ack': {
@@ -61,7 +84,7 @@ declare module 'orca' {
       output: RestorePreviewResult
     }
     'revive.space.open': {
-      input: { name: string; targetWorktreeId?: string; newWorktreeName?: string; dryRun?: boolean }
+      input: { name: string; targetWorktreeId?: string; newWorktreeName?: string; dryRun?: boolean; expectedPlanId?: string }
       output: { report: MigrationReport; status: ReviveStatusResult }
     }
     'revive.space.delete': {
@@ -69,11 +92,11 @@ declare module 'orca' {
       output: { deleted: boolean; status: ReviveStatusResult }
     }
     'revive.clone.plan': {
-      input: { sourceWorktreeId?: string; targetWorktreeId?: string; newWorktreeName?: string }
+      input: { paneHandles?: string[]; sourceWorktreeId?: string; targetWorktreeId?: string; newWorktreeName?: string }
       output: MigrationReport
     }
     'revive.clone.apply': {
-      input: { sourceWorktreeId?: string; targetWorktreeId?: string; newWorktreeName?: string }
+      input: { paneHandles?: string[]; sourceWorktreeId?: string; targetWorktreeId?: string; newWorktreeName?: string; expectedPlanId?: string }
       output: { report: MigrationReport; status: ReviveStatusResult }
     }
     'revive.terminal.focus': {

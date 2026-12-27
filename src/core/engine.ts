@@ -2,14 +2,18 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
 import {
+  agentBootClaim,
+  agentSessionKey,
+  agentForExecutable,
+  agentProfileHints,
+  agentCommand,
   extractAgentSessionFromArgv,
-  isRecognizedAgentExecutable,
-  normalizeAgentName,
   splitCommandLine
 } from './agents'
 import { buildSnapshotFromInputs, inspectLiveOrcaProcesses } from './capture'
+import { blockedSessions, selectWorkspace } from './matching'
 import { inspectHookStatus } from './hooks'
-import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
+import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
   applyClone,
   buildSinglePaneHookRelaunch,
@@ -21,9 +25,10 @@ import {
 } from './restore'
 import {
   acknowledgeRecovery,
+  acknowledgedPaneKeys,
   deleteNamedSpace,
   deleteSnapshot,
-  isBootPaneClaimed,
+  inspectLatestSnapshot,
   isLockHeld,
   listNamedSpaces,
   listSnapshots,
@@ -40,12 +45,15 @@ import {
   saveObservedSessions,
   savePaneHookRecord,
   saveSnapshot,
-  withOperationLock
+  setSnapshotPinned,
+  withOperationLock,
+  withOperationLockSync
 } from './storage'
-import { loadConfigFile } from './toml'
+import { inspectConfigFile } from './toml'
 import type {
   LiveTerminalRecord,
   LiveWorkspaceSummary,
+  ConfirmedPane,
   LockBusyResponse,
   MigrationReport,
   NamedSpace,
@@ -101,7 +109,8 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
     visualLayouts: RuntimeStateSnapshot['visualLayouts']
   }> => {
     const termRaw = await runOrcaJson(orcaBin, ['terminal', 'list', '--include-visual-layouts'])
-    const terminalsRaw = Array.isArray(termRaw.terminals) ? termRaw.terminals : []
+    if (termRaw.truncated || !Array.isArray(termRaw.terminals)) throw new Error('Orca returned an incomplete terminal list.')
+    const terminalsRaw = termRaw.terminals
     const terminals: LiveTerminalRecord[] = terminalsRaw.map((t: Record<string, unknown>) => ({
       handle: String(t.handle ?? ''),
       ptyId: typeof t.ptyId === 'string' ? t.ptyId : undefined,
@@ -142,6 +151,7 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
         runOrcaJson(orcaBin, ['worktree', 'list']).catch(() => ({ worktrees: [] }))
       ])
 
+      if ('truncated' in worktreeRaw && worktreeRaw.truncated) throw new Error('Orca returned an incomplete workspace list.')
       const metaObj = (statusRaw as { runtime?: { id?: string }; runtimeId?: string })
       const runtimeId =
         metaObj?.runtime?.id ??
@@ -239,7 +249,8 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
     async sendText(terminalId: string, text: string, enter: boolean): Promise<void> {
       const args = ['terminal', 'send', '--terminal', terminalId, '--text', text]
       if (enter) args.push('--enter')
-      await runOrcaJson(orcaBin, args)
+      const result = await runOrcaJson(orcaBin, args)
+      if (result.accepted === false) throw new Error(`Terminal ${terminalId} rejected the command`)
     },
 
     async createTerminal(params: { workspaceId: string; title?: string; command?: string }): Promise<{ terminalId: string }> {
@@ -284,18 +295,18 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
       name?: string
       baseBranch?: string
       open?: boolean
-    }): Promise<{ workspaceId: string }> {
+    }): Promise<{ workspaceId: string; workspacePath?: string }> {
       const args = ['worktree', 'create', '--repo', `id:${params.projectId}`, '--no-parent']
       if (params.name) args.push('--name', params.name)
       if (params.baseBranch) args.push('--base-branch', params.baseBranch)
       if (params.open) args.push('--activate')
       const res = await runOrcaJson(orcaBin, args)
-      const worktree = res.worktree as { id?: string } | undefined
+      const worktree = res.worktree as { id?: string; path?: string } | undefined
       const id = worktree?.id ?? (typeof res.worktreeId === 'string' ? res.worktreeId : '')
       if (!id) {
         throw new Error('orca worktree create did not return a worktree id')
       }
-      return { workspaceId: id }
+      return { workspaceId: id, workspacePath: typeof worktree?.path === 'string' ? worktree.path : undefined }
     }
   }
 }
@@ -311,6 +322,7 @@ export function configSummary(
     exists,
     source,
     auto_save: config.auto_save,
+    interval_seconds: config.interval_seconds,
     auto_restore: config.auto_restore,
     resume_agents: config.resume_agents,
     match_program_basename: config.match_program_basename,
@@ -324,20 +336,7 @@ export function resolveWorkspaceSelector(
   runtime: RuntimeStateSnapshot,
   selector: string | undefined
 ): LiveWorkspaceSummary | null {
-  if (!selector) return runtime.workspaces[0] ?? null
-  const clean = selector.startsWith('id:') ? selector.slice(3)
-    : selector.startsWith('path:') ? selector.slice(5)
-      : selector.startsWith('name:') ? selector.slice(5)
-        : selector.startsWith('branch:') ? selector.slice(7)
-          : selector
-  return runtime.workspaces.find(
-    (w) =>
-      w.id === clean ||
-      w.path === clean ||
-      w.name === clean ||
-      w.branch === clean ||
-      w.branch === `refs/heads/${clean}`
-  ) ?? null
+  return selector === undefined ? runtime.workspaces[0] ?? null : selectWorkspace(runtime.workspaces, selector)
 }
 
 function mergeObservedAgents(
@@ -345,16 +344,12 @@ function mergeObservedAgents(
   persisted: Map<string, ObservedAgentSession>
 ): RuntimeStateSnapshot {
   const merged = new Map<string, ObservedAgentSession>()
-  for (const [k, v] of persisted.entries()) merged.set(k, v)
+  for (const [k, v] of persisted) {
+    if (v.state !== 'done') merged.set(k, { ...v, cached: true })
+  }
   for (const item of runtime.observedAgents) {
     const existing = merged.get(item.terminalId)
-    if (!existing || item.updatedAt >= existing.updatedAt || (item.sessionId && !existing.sessionId)) {
-      merged.set(item.terminalId, {
-        ...existing,
-        ...item,
-        sessionId: item.sessionId ?? existing?.sessionId ?? null
-      })
-    }
+    if (!existing || existing.cached || item.updatedAt >= existing.updatedAt) merged.set(item.terminalId, item)
   }
   return {
     ...runtime,
@@ -363,6 +358,7 @@ function mergeObservedAgents(
 }
 
 export async function getReviveStatus(params: {
+  snapshotSelector?: string
   paths: RevivePaths
   runtime: RuntimeStateSnapshot | null
   config?: ReviveConfig
@@ -373,11 +369,22 @@ export async function getReviveStatus(params: {
   homeDir?: string
 }): Promise<ReviveStatusResult> {
   const loaded = params.config
-    ? { config: params.config, exists: Boolean(params.configExists) }
-    : loadConfigFile(params.paths.configFile)
-  const latest = loadLatestSnapshot(params.paths)
+    ? { config: params.config, exists: Boolean(params.configExists), fileKeys: [], error: undefined }
+    : inspectConfigFile(params.paths.configFile)
   const snapshots = listSnapshots(params.paths)
-  const journal = loadJournal(params.paths)
+  const inspected = inspectLatestSnapshot(params.paths, snapshots)
+  const latest = params.snapshotSelector
+    ? snapshots.find((item) => item.snapshot.id === params.snapshotSelector)?.snapshot ?? null
+    : inspected.snapshot
+  let acknowledgedKeys: Set<string> | undefined
+  let recovery: ReviveStatusResult['recovery']
+  try {
+    const journal = loadJournal(params.paths)
+    if (latest) acknowledgedKeys = acknowledgedPaneKeys(journal, latest.id)
+    recovery = { pending: journal.pending, acknowledgedCount: journal.acknowledgedHistory.length }
+  } catch (err) {
+    recovery = { pending: null, acknowledgedCount: 0, error: (err as Error).message }
+  }
   const spaces = listNamedSpaces(params.paths)
   const hookRecords = loadPaneHookRecords(params.paths)
   const emptyRuntime: RuntimeStateSnapshot = params.runtime ?? {
@@ -394,13 +401,16 @@ export async function getReviveStatus(params: {
     runtime: emptyRuntime,
     config: loaded.config,
     mode: 'rehydrate',
+    acknowledgedKeys,
     hookRecords
   })
 
   return {
+    ...(inspected.warning ? { snapshotWarning: inspected.warning } : {}),
     latest: latest
       ? {
           id: latest.id,
+          pinned: Boolean(latest.pinned),
           createdAt: latest.createdAt,
           createdAtMs: latest.createdAtMs,
           runtimeId: latest.runtimeId,
@@ -410,6 +420,7 @@ export async function getReviveStatus(params: {
       : null,
     snapshots: snapshots.map(({ snapshot }) => ({
       id: snapshot.id,
+      pinned: Boolean(snapshot.pinned),
       createdAt: snapshot.createdAt,
       createdAtMs: snapshot.createdAtMs,
       trigger: snapshot.trigger,
@@ -418,11 +429,11 @@ export async function getReviveStatus(params: {
       agentPaneCount: snapshot.summary.agentPaneCount
     })),
     panes: preview.rows,
-    recovery: {
-      pending: journal.pending,
-      acknowledgedCount: journal.acknowledgedHistory.length
+    recovery,
+    config: {
+      ...configSummary(params.paths, loaded.config, loaded.exists, loaded.error ? 'defaults' : params.configSource),
+      fileKeys: loaded.fileKeys, ...(loaded.error ? { error: loaded.error } : {})
     },
-    config: configSummary(params.paths, loaded.config, loaded.exists, params.configSource),
     install: inspectHookStatus(
       params.binPath !== undefined ? params.binPath : resolveReviveBinary(params.env, params.homeDir),
       params.env,
@@ -444,12 +455,29 @@ export async function getReviveStatus(params: {
   }
 }
 
+// Compare what can be restored. Capture timestamps and focus changes are not new recovery points.
+function restorableState(snapshot: ReviveSnapshot): string {
+  return JSON.stringify(snapshot.workspaces, (key, value) => {
+    switch (key) {
+      case 'capturedAt':
+      case 'retainedFromPrevious':
+      case 'active':
+      case 'activeTabId':
+      case 'activeLeafId':
+        return undefined
+      default:
+        return value
+    }
+  })
+}
+
 export async function performSave(params: {
   paths: RevivePaths
   runtime: RuntimeStateSnapshot
   config: ReviveConfig
   trigger: SnapshotTrigger
   force?: boolean
+  alreadyDebounced?: boolean
   nowMs?: number
 }): Promise<{ ok: true; snapshot: ReviveSnapshot; filePath: string } | { ok: false; busy: LockBusyResponse }> {
   const locked = await withOperationLock(params.paths, `save:${params.trigger}`, async () => {
@@ -457,10 +485,11 @@ export async function performSave(params: {
     if (journal.pending) {
       throw new RecoveryPendingError(journal.pending)
     }
-    const previous = loadLatestSnapshot(params.paths)
+    const previous = params.trigger === 'manual' ? null : loadLatestSnapshot(params.paths)
     const nowMs = params.nowMs ?? Date.now()
     if (
       params.trigger === 'autosave' &&
+      !params.alreadyDebounced &&
       !params.force &&
       previous &&
       nowMs - previous.createdAtMs < params.config.debounce_ms
@@ -478,11 +507,16 @@ export async function performSave(params: {
       config: params.config,
       trigger: params.trigger,
       previousSnapshot: previous,
+      acknowledgedPreviousKeys: previous ? acknowledgedPaneKeys(journal, previous.id) : undefined,
       hookRecords,
       claimedPanesForRuntime: claimed,
       nowMs,
       allowSessionFileLookup: true
     })
+    if (params.trigger !== 'manual' && !params.force && previous &&
+        previous.runtimeId === snapshot.runtimeId && restorableState(previous) === restorableState(snapshot)) {
+      return { snapshot: previous, filePath: '' }
+    }
     const filePath = saveSnapshot(params.paths, snapshot, params.config.retention)
     const activeHandles = new Set(mergedRuntime.terminals.map((t) => t.handle))
     prunePaneHookRecords(params.paths, { activeHandles, nowMs })
@@ -504,6 +538,8 @@ export async function performRestore(params: {
   executor: RestoreExecutor
   snapshotSelector?: string
   worktreeFilter?: string
+  paneKeys?: string[]
+  expectedTargets?: ConfirmedPane[]
   onlyUnclaimedForBoot?: boolean
 }): Promise<{ ok: true; result: RestoreResult } | { ok: false; busy: LockBusyResponse }> {
   const locked = await withOperationLock(params.paths, `restore:${params.mode}`, async () => {
@@ -524,6 +560,8 @@ export async function performRestore(params: {
       mode: params.mode,
       executor: params.executor,
       worktreeFilter: params.worktreeFilter,
+      paneKeys: params.paneKeys,
+      expectedTargets: params.expectedTargets,
       hookRecords,
       onlyUnclaimedForBoot: params.onlyUnclaimedForBoot
     })
@@ -566,14 +604,15 @@ export async function performSaveSpace(params: {
   const space: NamedSpace = {
     schemaVersion: 1,
     name: params.name.trim(),
-    slug: params.name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, ''),
+    slug: spaceSlug(params.name),
     savedAt: new Date(nowMs).toISOString(),
     savedAtMs: nowMs,
     sourceWorktreeId: ws.worktreeId,
     workspace: ws
   }
-  saveNamedSpace(params.paths, space)
-  return space
+  const lock = withOperationLockSync(params.paths, 'space-save', () => saveNamedSpace(params.paths, space))
+  if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
+  return { ...space, slug: basename(lock.value, '.json') }
 }
 
 export function performPreviewSpace(params: {
@@ -607,62 +646,43 @@ export function performPreviewSpace(params: {
   })
 }
 
-export async function performOpenSpace(params: {
+type CopyOptions = {
   paths: RevivePaths
   runtime: RuntimeStateSnapshot
   config: ReviveConfig
-  executor: RestoreExecutor
-  name: string
   targetWorktreeId?: string
   newWorktreeName?: string
+  paneHandles?: string[]
+  expectedPlanId?: string
+}
+
+type CopyResult = { ok: true; report: MigrationReport } | { ok: false; busy: LockBusyResponse }
+
+export async function performOpenSpace(params: CopyOptions & {
+  executor: RestoreExecutor
+  name: string
   dryRun?: boolean
-}): Promise<{ ok: true; report: MigrationReport } | { ok: false; busy: LockBusyResponse }> {
-  const space = loadNamedSpace(params.paths, params.name)
-  if (!space) throw new Error(`Named space not found: ${params.name}`)
-
-  if (params.dryRun) {
-    const report = await openNamedSpace({
-      paths: params.paths,
-      space,
-      runtime: params.runtime,
-      config: params.config,
-      executor: params.executor,
-      targetWorktreeId: params.targetWorktreeId,
-      newWorktreeName: params.newWorktreeName,
-      dryRun: true
-    })
-    return { ok: true, report }
+}): Promise<CopyResult> {
+  const open = () => {
+    const space = loadNamedSpace(params.paths, params.name)
+    if (!space) throw new Error(`Named space not found: ${params.name}`)
+    return openNamedSpace({ ...params, space })
   }
-
-  const locked = await withOperationLock(params.paths, `space-open:${space.slug}`, () =>
-    openNamedSpace({
-      paths: params.paths,
-      space,
-      runtime: params.runtime,
-      config: params.config,
-      executor: params.executor,
-      targetWorktreeId: params.targetWorktreeId,
-      newWorktreeName: params.newWorktreeName,
-      dryRun: false
-    })
-  )
+  if (params.dryRun) return { ok: true, report: await open() }
+  const locked = await withOperationLock(params.paths, `space-open:${params.name}`, open)
   if (!locked.locked) return { ok: false, busy: locked.busy }
   return { ok: true, report: locked.value }
 }
 
 export function performDeleteSpace(paths: RevivePaths, name: string): boolean {
-  return deleteNamedSpace(paths, name)
+  const lock = withOperationLockSync(paths, 'space-delete', () => deleteNamedSpace(paths, name))
+  if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
+  return lock.value
 }
 
-export function performPlanClone(params: {
-  paths: RevivePaths
-  runtime: RuntimeStateSnapshot
-  config: ReviveConfig
-  sourceSelector?: string
-  targetWorktreeId?: string
-  newWorktreeName?: string
-  only?: string[]
-}): MigrationReport {
+type CloneOptions = CopyOptions & { sourceSelector?: string; only?: string[] }
+
+function captureCloneSource(params: CloneOptions) {
   const hookRecords = loadPaneHookRecords(params.paths)
   const persistedObserved = loadObservedSessions(params.paths)
   const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
@@ -685,67 +705,31 @@ export function performPlanClone(params: {
   if (!sourceWs) {
     throw new Error(`No capturable panes found for workspace "${target.name}".`)
   }
-  return planClone({
-    paths: params.paths,
-    sourceWorkspace: sourceWs,
-    runtime: mergedRuntime,
-    config: params.config,
-    targetWorktreeId: params.targetWorktreeId,
-    newWorktreeName: params.newWorktreeName,
-    only: params.only
-  })
+  return { runtime: mergedRuntime, sourceWorkspace: sourceWs }
 }
 
-export async function performApplyClone(params: {
-  paths: RevivePaths
-  runtime: RuntimeStateSnapshot
-  config: ReviveConfig
-  executor: RestoreExecutor
-  sourceSelector?: string
-  targetWorktreeId?: string
-  newWorktreeName?: string
-  only?: string[]
-}): Promise<{ ok: true; report: MigrationReport } | { ok: false; busy: LockBusyResponse }> {
-  const locked = await withOperationLock(params.paths, 'clone', async () => {
-    const hookRecords = loadPaneHookRecords(params.paths)
-    const persistedObserved = loadObservedSessions(params.paths)
-    const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
-    const target = resolveWorkspaceSelector(mergedRuntime, params.sourceSelector)
-    if (!target) {
-      throw new Error(
-        params.sourceSelector
-          ? `Source workspace not found: ${params.sourceSelector}`
-          : 'No source workspace found.'
-      )
-    }
-    const snapshot = buildSnapshotFromInputs({
-      runtime: mergedRuntime,
-      config: params.config,
-      trigger: 'manual',
-      hookRecords,
-      allowSessionFileLookup: true
-    })
-    const sourceWs = snapshot.workspaces.find((w) => w.worktreeId === target.id)
-    if (!sourceWs) {
-      throw new Error(`No capturable panes found for workspace "${target.name}".`)
-    }
-    return applyClone({
-      paths: params.paths,
-      sourceWorkspace: sourceWs,
-      runtime: mergedRuntime,
-      config: params.config,
-      executor: params.executor,
-      targetWorktreeId: params.targetWorktreeId,
-      newWorktreeName: params.newWorktreeName,
-      only: params.only
-    })
-  })
+export function performPlanClone(params: CloneOptions): MigrationReport {
+  return planClone({ ...params, ...captureCloneSource(params) })
+}
+
+export async function performApplyClone(params: CloneOptions & { executor: RestoreExecutor }): Promise<CopyResult> {
+  const locked = await withOperationLock(params.paths, 'clone', () =>
+    applyClone({ ...params, ...captureCloneSource(params) })
+  )
   if (!locked.locked) return { ok: false, busy: locked.busy }
   return { ok: true, report: locked.value }
 }
 
 export function performAcknowledgeRecovery(paths: RevivePaths, generation: string) {
-  return acknowledgeRecovery(paths, generation)
+  const lock = withOperationLockSync(paths, 'recovery-acknowledge', () => acknowledgeRecovery(paths, generation))
+  if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
+  return lock.value
+}
+
+export function performPinSnapshot(paths: RevivePaths, selector: string, pinned: boolean) {
+  const lock = withOperationLockSync(paths, 'snapshot-pin', () => setSnapshotPinned(paths, selector, pinned))
+  if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
+  return lock.value
 }
 
 export async function performDeleteSnapshot(
@@ -772,21 +756,19 @@ export function handleHookEvent(params: {
   exitCode?: number | null
   runtimeId?: string
   envHints?: Record<string, string>
+  launchers?: ReviveConfig['agent_launchers']
 }): void {
   const nowIso = new Date().toISOString()
   if (params.phase === 'end' && (params.exitCode === 129 || params.exitCode === 137 || params.exitCode === 143)) {
     return
   }
-  const tokens = params.command ? splitCommandLine(params.command.trim()) : []
-  const argvAgent = params.phase === 'start' && tokens.length > 0 ? extractAgentSessionFromArgv(tokens) : null
-  const recognizedAgent =
-    params.phase === 'start' && tokens.length > 0
-      ? (argvAgent?.agent ?? normalizeAgentName(tokens[0]))
-      : null
-  const isAgentExe =
-    params.phase === 'start' &&
-    tokens.length > 0 &&
-    (Boolean(recognizedAgent) || isRecognizedAgentExecutable(tokens[0]))
+  const tokens = params.phase === 'start' && params.command ? splitCommandLine(params.command.trim()) : []
+  const invocation = tokens.length ? agentCommand(params.command, tokens, params.launchers) : null
+  const envHints = agentProfileHints(invocation?.argv, params.launchers, params.envHints)
+  const recognizedAgent = agentForExecutable(invocation?.executable, params.launchers, envHints)
+  const argvAgent = recognizedAgent && invocation
+    ? extractAgentSessionFromArgv(invocation.argv, params.launchers, envHints)
+    : null
 
   savePaneHookRecord(params.paths, {
     handle: params.handle,
@@ -795,105 +777,82 @@ export function handleHookEvent(params: {
     worktreeId: params.worktreeId,
     cwd: params.cwd,
     state: params.phase === 'start' ? 'running' : 'idle',
-    ...(params.phase === 'start' && tokens.length > 0
-      ? isAgentExe
+    ...(tokens.length > 0
+      ? invocation
         ? {
-            executable: tokens[0],
-            argv: [tokens[0]],
-            command: tokens[0],
+            executable: invocation.executable,
+            argv: [invocation.executable],
+            command: invocation.executable,
             ...(recognizedAgent ? { agent: recognizedAgent } : {}),
             ...(argvAgent ? { sessionId: argvAgent.sessionId } : {})
           }
         : { executable: tokens[0], argv: tokens, command: params.command }
       : {}),
-    ...(params.envHints ? { envHints: params.envHints } : {}),
+    ...(envHints ? { envHints } : {}),
     exitCode: params.exitCode ?? null,
     updatedAt: nowIso,
     ...(params.runtimeId ? { runtimeId: params.runtimeId } : {})
   })
 }
 
-function markHookBootClaimed(
-  paths: RevivePaths,
-  runtimeId: string,
-  handle: string,
-  ptyId: string | undefined,
-  decision: string
-): void {
-  if (ptyId) {
-    markBootPaneClaimed(paths, runtimeId, ptyId, decision)
-  }
-  if (!ptyId || handle !== ptyId) {
-    markBootPaneClaimed(paths, runtimeId, handle, decision)
-  }
-}
-
-export function handleHookRehydrate(params: {
+type HookRehydrateParams = {
   paths: RevivePaths
+  worktreeId?: string
   config: ReviveConfig
   handle: string
   ptyId?: string
   paneKey?: string
   runtimeId: string
   cwd: string
-}): string | null {
+}
+
+export function handleHookRehydrate(params: HookRehydrateParams): string | null {
   if (!params.config.auto_restore) return null
+  const lock = withOperationLockSync(params.paths, 'hook-rehydrate', () => claimHookRelaunch(params))
+  return lock.locked ? lock.value : null
+}
+
+function claimHookRelaunch(params: HookRehydrateParams): string | null {
   const journal = loadJournal(params.paths)
   if (journal.pending) return null
-  if (
-    (params.ptyId && isBootPaneClaimed(params.paths, params.runtimeId, params.ptyId)) ||
-    isBootPaneClaimed(params.paths, params.runtimeId, params.handle)
-  ) {
-    return null
-  }
+  const claims = journal.claims[params.runtimeId]?.panes
+  if (claims?.[params.handle] || (params.ptyId && claims?.[params.ptyId])) return null
+  const claim = (decision: string, agentClaim?: string) =>
+    markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, agentClaim)
   const latest = loadLatestSnapshot(params.paths)
   if (!latest) {
-    markHookBootClaimed(params.paths, params.runtimeId, params.handle, params.ptyId, 'no-snapshot')
+    claim('no-snapshot')
     return null
   }
-  let matched = null
-  // Priority 1: ptyId persists across daemon loss.
-  if (params.ptyId) {
-    for (const ws of latest.workspaces) {
-      const found = ws.panes.find((p) => p.ptyId === params.ptyId)
-      if (found) {
-        matched = found
-        break
-      }
-    }
+  const panes = latest.workspaces
+    .filter((ws) => !params.worktreeId || ws.worktreeId === params.worktreeId)
+    .flatMap((ws) => ws.panes)
+    .filter((pane) => !params.ptyId || !pane.ptyId || params.ptyId === pane.ptyId)
+  const byPty = params.ptyId ? panes.filter((pane) => pane.ptyId === params.ptyId) : []
+  const byHandle = panes.filter((pane) => pane.handle === params.handle)
+  const candidates = byPty.length ? byPty : byHandle.length ? byHandle :
+    panes.filter((pane) => pane.tabId && pane.leafId && `${pane.tabId}:${pane.leafId}` === params.paneKey)
+  if (candidates.length > 1) {
+    claim('ambiguous')
+    return null
   }
-  // Priority 2: handle.
+  const matched = candidates[0]
   if (!matched) {
-    for (const ws of latest.workspaces) {
-      const found = ws.panes.find((p) => p.handle === params.handle)
-      if (found) {
-        matched = found
-        break
-      }
-    }
+    claim('no-saved-pane')
+    return null
   }
-  // Priority 3: tabId:leafId paneKey.
-  if (!matched && params.paneKey && params.paneKey.includes(':')) {
-    const [tabId, leafId] = params.paneKey.split(':')
-    for (const ws of latest.workspaces) {
-      const found = ws.panes.find((p) => p.tabId === tabId && p.leafId === leafId)
-      if (found) {
-        matched = found
-        break
-      }
-    }
+  const acknowledged = acknowledgedPaneKeys(journal, latest.id)
+  if (matched.autoRestoreBlocked || acknowledged.has(`${matched.worktreeId}::${matched.handle}`) ||
+      (matched.agent && blockedSessions(latest.workspaces.flatMap((ws) => ws.panes), acknowledged).has(agentSessionKey(matched.agent)))) {
+    claim('acknowledged')
+    return null
   }
-  if (!matched) {
-    markHookBootClaimed(params.paths, params.runtimeId, params.handle, params.ptyId, 'no-saved-pane')
+  const agentClaim = matched.agent ? agentBootClaim(matched.agent) : undefined
+  if (agentClaim && claims?.[agentClaim]) {
+    claim('session-claimed')
     return null
   }
   const decision = buildSinglePaneHookRelaunch(matched, params.config, params.cwd)
-  markHookBootClaimed(
-    params.paths,
-    params.runtimeId,
-    params.handle,
-    params.ptyId,
-    decision.shouldRelaunch ? 'relaunched' : 'skipped'
-  )
+  claim(decision.shouldRelaunch ? 'relaunched' : 'skipped', decision.shouldRelaunch ? agentClaim : undefined)
   return decision.shouldRelaunch ? (decision.command ?? null) : null
 }

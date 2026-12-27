@@ -1,13 +1,16 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { performSave } from './core/engine'
 import { resolvePaths } from './core/paths'
-import { loadJournal, loadObservedSessions } from './core/storage'
+import { listSnapshots, loadJournal, loadObservedSessions, saveNamedSpace, savePaneHookRecord } from './core/storage'
 import { DEFAULT_CONFIG } from './core/toml'
 import * as main from './worker'
+import { isolateTestHome } from '../tests/isolated-home'
+
+isolateTestHome()
 
 function makeFixture() {
   return {
@@ -632,5 +635,460 @@ test('worker mirrors agents.list sessionIds into observed-sessions.json without 
     if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
     else process.env.ORCA_BIN = prevOrcaBin
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('rejected terminal input leaves a partial recovery and no successful boot claim', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-rejected-send-'))
+  const configDir = join(root, 'config')
+  const overrides = {
+    HOME: root,
+    ZDOTDIR: root,
+    XDG_CONFIG_HOME: join(root, '.config'),
+    ORCA_USER_DATA_PATH: join(root, 'orca'),
+    ORCA_REVIVE_CONFIG_DIR: configDir,
+    ORCA_REVIVE_STATE_DIR: join(root, 'state'),
+    ORCA_BIN: createFastMockOrcaBin(root),
+    PATH: root
+  }
+  const previous = { ...process.env }
+  try {
+    Object.assign(process.env, overrides)
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(join(configDir, 'config.toml'), 'allowed_programs = ["claude"]\n', 'utf8')
+    const paths = resolvePaths()
+    const id = 'repo::/ws/main'
+    const terminalId = 'term_rotated_1'
+    const workspace = {
+      id, name: 'main', path: '/ws/main', branch: 'refs/heads/main',
+      projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: null
+    }
+    await performSave({
+      paths,
+      config: { ...DEFAULT_CONFIG, allowed_programs: ['claude'] },
+      trigger: 'manual',
+      runtime: {
+        runtimeId: 'rt-1',
+        workspaces: [{ ...workspace, terminalCount: 1 }],
+        terminals: [{ handle: terminalId, worktreeId: id, worktreePath: workspace.path }],
+        visualLayouts: [],
+        historySessions: [],
+        observedAgents: [
+          { terminalId, workspaceId: id, agent: 'claude', state: 'done', sessionId: 'sess-test-1234', updatedAt: 1 }
+        ]
+      }
+    })
+    savePaneHookRecord(paths, {
+      handle: terminalId, state: 'idle', cwd: workspace.path, updatedAt: new Date().toISOString()
+    })
+    const host = mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [{
+            ...workspace,
+            status: { state: 'inactive', unread: false, terminalCount: 1, lastActivityAt: null }
+          }],
+          truncated: false
+        },
+        'terminal.list': { terminals: [{ id: terminalId, title: 'Test' }], truncated: false },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'terminal.sendText': { accepted: false }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const { result } = await worker.request('revive.restore', { mode: 'rehydrate' })
+      const journal = loadJournal(paths)
+      assert.equal(host.callsOf('terminal.sendText').length, 1)
+      assert.equal(result.executed, 0)
+      assert.equal(result.failed, 1)
+      assert.equal(journal.pending?.state, 'partial')
+      assert.equal(Object.values(journal.claims).some((c) => Boolean(c.panes[terminalId])), false)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    for (const key of Object.keys(overrides)) {
+      if (previous[key] === undefined) delete process.env[key]
+      else process.env[key] = previous[key]
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('worker preview and restore restrict execution to the supplied pane keys', async () => {
+  const host = mockHost({ storage: makeFixture() as unknown as Record<string, JsonValue> })
+  const worker = await mountWorker(main, { host })
+  try {
+    const paneKeys = ['repo::/ws::term_2']
+    const preview = await worker.request('revive.preview', { mode: 'rehydrate', paneKeys })
+    assert.equal(preview.counts.total, 1)
+    assert.equal(preview.counts.willResumeAgent, 0)
+    const { result } = await worker.request('revive.restore', { mode: 'rehydrate', paneKeys })
+    assert.deepEqual(result.outcomes.map((o) => o.targetKey), paneKeys)
+    const empty = await worker.request('revive.restore', { mode: 'rehydrate', paneKeys: [] })
+    assert.equal(empty.result.executed, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+function ordinaryTerminalFixture(config: string, results: Record<string, unknown> = {}) {
+  const paths = resolvePaths()
+  mkdirSync(paths.configDir, { recursive: true })
+  writeFileSync(paths.configFile, config, 'utf8')
+  process.env.ORCA_BIN = createFastMockOrcaBin(process.env.HOME!)
+  const workspaceId = 'repo::/ws/main'
+  const context = {
+    workspaceId, branch: 'main', displayName: 'main', terminals: [{ id: 'term_rotated_1', title: 'Shell' }]
+  }
+  const data = { truncated: false, unavailable: false }
+  const host = mockHost({
+    results: {
+      'workspace.list': () => ({
+        truncated: false,
+        workspaces: [{
+          id: workspaceId, name: 'main', path: '/ws/main', branch: 'main', projectId: 'repo',
+          project: 'demo', kind: 'worktree', hostId: null,
+          status: { state: 'inactive', unread: false, terminalCount: context.terminals.length, lastActivityAt: null }
+        }]
+      }),
+      'terminal.list': () => {
+        if (data.unavailable) throw new Error('terminal list temporarily unavailable')
+        return { terminals: context.terminals, truncated: data.truncated }
+      },
+      'agents.list': { agents: [] },
+      'agent.listSessions': { sessions: [], truncated: false },
+      ...results
+    }
+  })
+  return { host, data, context, paths }
+}
+
+test('workspace changes save ordinary terminal additions and removals but ignore focus and title events', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('auto_save = true\ndebounce_ms = 10\n')
+  const worker = await mountWorker(main, { host })
+  const snapshots = () => listSnapshots(paths)
+  try {
+    await worker.emit('workspace.changed', { context })
+    context.terminals[0].title = 'renamed'
+    await worker.emit('workspace.changed', { context })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(snapshots().length, 0)
+    context.terminals.push({ id: 'term_added', title: 'Local' })
+    await worker.emit('workspace.changed', { context })
+    await waitFor(() => snapshots().length === 1, () => JSON.stringify(worker.logs), 2000)
+    assert.equal(snapshots()[0].snapshot.summary.paneCount, 2)
+    context.terminals.pop()
+    await worker.emit('workspace.changed', { context })
+    await waitFor(() => snapshots().length === 2, () => JSON.stringify(worker.logs), 2000)
+    assert.equal(snapshots()[0].snapshot.summary.paneCount, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('interval captures a hook change without agent events, deduplicates and stops after deactivation', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('auto_save = true\ninterval_seconds = 1\n')
+  const worker = await mountWorker(main, { host })
+  try {
+    const snapshots = () => listSnapshots(paths)
+    await waitFor(() => snapshots().length > 0, () => JSON.stringify(worker.logs), 4000)
+    assert.equal(snapshots()[0].snapshot.trigger, 'timer')
+    const count = host.callsOf('terminal.list').length
+    await waitFor(() => host.callsOf('terminal.list').length > count, () => JSON.stringify(worker.logs), 3500)
+    assert.equal(snapshots().length, 1)
+    savePaneHookRecord(paths, {
+      handle: context.terminals[0].id, state: 'running', cwd: '/ws/main',
+      executable: 'npm', argv: ['npm', 'test'], command: 'npm test', updatedAt: new Date().toISOString()
+    })
+    await waitFor(() => snapshots().length === 2, () => JSON.stringify(worker.logs), 3500)
+    assert.equal(snapshots()[0].snapshot.workspaces[0].panes[0].command, 'npm test')
+  } finally {
+    await worker.deactivate()
+  }
+  const calls = host.callsOf('terminal.list').length
+  await new Promise((resolve) => setTimeout(resolve, 1150))
+  assert.equal(host.callsOf('terminal.list').length, calls)
+})
+
+test('auto-save skips incomplete terminal listings and recovers on a later event', async () => {
+  const { host, context, paths, data } = ordinaryTerminalFixture('auto_save = true\ndebounce_ms = 0\n')
+  const worker = await mountWorker(main, { host })
+  try {
+    for (const state of ['truncated', 'unavailable'] as const) {
+      data[state] = true
+      const before = host.callsOf('terminal.list').length
+      await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: '/ws/main', branch: 'main' })
+      await waitFor(() => host.callsOf('terminal.list').length > before, () => JSON.stringify(worker.logs), 1800)
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      assert.equal(listSnapshots(paths).length, 0)
+      data[state] = false
+    }
+    await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: '/ws/main', branch: 'main' })
+    await waitFor(() => listSnapshots(paths).length === 1, () => JSON.stringify(worker.logs), 2000)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker uses live CLI connection flags and the same hooks for history, preview and execution', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\n')
+  const id = context.terminals[0].id
+  const hook = { handle: id, cwd: '/ws/main', updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    const selected = await worker.request('revive.status', { snapshotId })
+    assert.equal(selected.panes[0].decision, 'pane_busy')
+    assert.equal((await worker.request('revive.preview', { snapshotId })).counts.paneBusy, 1)
+    savePaneHookRecord(paths, { ...hook, state: 'idle' })
+    const ready = await worker.request('revive.preview', { snapshotId })
+    assert.equal(ready.counts.willRelaunch, 1)
+    const mock = process.env.ORCA_BIN!
+    const script = readFileSync(mock, 'utf8')
+    for (const [field, reason] of [
+      ['"connected":false', /disconnected/], ['"writable":false', /read-only/], ['"orphaned":true', /orphaned/]
+    ] as const) {
+      writeFileSync(mock, script.replace('"handle":"term_rotated_1"', '"handle":"term_rotated_1",' + field))
+      const preview = await worker.request('revive.preview', { snapshotId, mode: 'restore' })
+      assert.match(preview.rows[0].reason, reason)
+      await assert.rejects(() => worker.request('revive.restore', {
+        mode: 'rehydrate', snapshotId, paneKeys: [ready.rows[0].key], expectedTargets: ready.rows
+      }), /changed/)
+    }
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(loadJournal(paths).pending, null)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('auto-save stays disabled by default and responds to interval changes on refresh', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('interval_seconds = 1\ndebounce_ms = 0\n')
+  const worker = await mountWorker(main, { host })
+  try {
+    context.terminals.push({ id: 'term_added', title: 'New' })
+    await worker.emit('workspace.changed', { context })
+    await new Promise((resolve) => setTimeout(resolve, 1150))
+    assert.equal(listSnapshots(paths).length, 0)
+    writeFileSync(paths.configFile, 'auto_save = true\ninterval_seconds = 1\n')
+    const status = await worker.request('revive.status')
+    assert.equal(status.config.interval_seconds, 1)
+    await waitFor(() => listSnapshots(paths).length === 1, () => JSON.stringify(worker.logs), 3500)
+    writeFileSync(paths.configFile, 'auto_save = false\ninterval_seconds = 1\n')
+    await worker.request('revive.status')
+    const count = host.callsOf('terminal.list').length
+    await new Promise((resolve) => setTimeout(resolve, 1150))
+    assert.equal(host.callsOf('terminal.list').length, count)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an uncertain split result never silently retries as terminal.create', async () => {
+  const { host, paths, context } = ordinaryTerminalFixture('', {
+    'terminal.create': () => {
+      context.terminals.push({ id: 'new-root', title: 'Copy' })
+      return { terminalId: 'new-root' }
+    }
+  })
+  const mock = process.env.ORCA_BIN!
+  writeFileSync(mock, readFileSync(mock, 'utf8').replace(
+    '{"ok":true,"result":{"terminal":{"handle":"term_split_2"}}}',
+    '{"ok":false,"error":{"message":"uncertain split"}}'
+  ))
+  saveNamedSpace(paths, {
+    schemaVersion: 1, slug: 'split', name: 'split', sourceWorktreeId: 'ws-original', savedAt: '2026-12-27', savedAtMs: 1000,
+    workspace: {
+      worktreeId: 'ws-original', worktreePath: '/original', branch: 'main', name: 'original',
+      panes: ['original-1', 'original-2'].map((handle, paneIndex) => ({
+        handle, paneIndex, worktreeId: 'ws-original', worktreePath: '/original', cwd: '/original',
+        isIdleShell: true, tabId: 'original-tab', capturedAt: '2026-12-27'
+      }))
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await assert.rejects(() => worker.request('revive.space.open', { name: 'split', targetWorktreeId: context.workspaceId }), /uncertain split/)
+    assert.equal(host.callsOf('terminal.create').length, 1)
+    assert.equal(loadJournal(paths).pending?.state, 'partial')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('historical fixture decisions follow the selected snapshot through missing-tab restore', async () => {
+  const fixture = makeFixture().__check_fixture__
+  const summary = { workspaceCount: 1, paneCount: 1, commandPaneCount: 1, agentPaneCount: 0 }
+  const old = {
+    ...fixture.status.latest, schemaVersion: 1, id: 'snap-old', summary,
+    workspaces: [{
+      worktreeId: 'repo::/ws', worktreePath: '/ws', name: 'ws', branch: 'main',
+      panes: [{
+        handle: 'term_old', worktreeId: 'repo::/ws', worktreePath: '/ws', paneIndex: 0,
+        cwd: '/ws', isIdleShell: false, executable: 'ssh', command: 'ssh earlier', capturedAt: '2026-12-27'
+      }]
+    }]
+  }
+  fixture.status.snapshots.push({ ...fixture.status.snapshots[0], id: 'snap-old', paneCount: 1 })
+  const storage = { __check_fixture__: { ...fixture, snapshots: [old] } }
+  const host = mockHost({ storage: storage as unknown as Record<string, JsonValue> })
+  const worker = await mountWorker(main, { host })
+  try {
+    const status = await worker.request('revive.status', { snapshotId: 'snap-old' })
+    assert.equal(status.latest?.id, 'snap-old')
+    assert.deepEqual(status.panes.map((row) => row.command), ['ssh earlier'])
+    assert.equal(status.panes[0].decision, 'pane_missing')
+    const input = { snapshotId: 'snap-old', mode: 'restore' as const, paneKeys: ['repo::/ws::term_old'] }
+    const preview = await worker.request('revive.preview', input)
+    assert.equal(preview.counts.willRelaunch, 1)
+    const restored = await worker.request('revive.restore', { ...input, expectedTargets: status.panes })
+    assert.equal(restored.result.outcomes[0].command, 'ssh earlier')
+    assert.equal(restored.result.outcomes[0].status, 'created')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('explicit auto_restore=false and allowed_programs=[] survive conflicting Orca settings', async () => {
+  const paths = resolvePaths()
+  mkdirSync(paths.configDir, { recursive: true })
+  writeFileSync(paths.configFile, 'auto_restore = false\nallowed_programs = []\nsettle_ms = 0\n')
+  const ws = { id: 'w', name: 'example', path: '/projects/example', branch: 'main',
+    projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: null, terminalCount: 1 }
+  const hook = { handle: 'term_demo', worktreeId: ws.id, cwd: ws.path, updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'top', command: 'top' })
+  const saved = await performSave({
+    paths, config: DEFAULT_CONFIG, trigger: 'manual',
+    runtime: {
+      runtimeId: 'earlier', workspaces: [ws], visualLayouts: [], observedAgents: [], historySessions: [],
+      terminals: [{ handle: hook.handle, worktreeId: ws.id, worktreePath: ws.path }]
+    }
+  })
+  assert.ok(saved.ok && saved.snapshot.summary.commandPaneCount === 1)
+  savePaneHookRecord(paths, { ...hook, state: 'idle' })
+  const host = mockHost({
+    settings: { autoRestore: true, allowedPrograms: 'top' },
+    results: {
+      'workspace.list': { workspaces: [ws], truncated: false },
+      'terminal.list': { terminals: [{ id: hook.handle, title: 'Example' }], truncated: false },
+      'agents.list': { agents: [] },
+      'agent.listSessions': { sessions: [], truncated: false },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const status = await worker.request('revive.status')
+    if (status.config.auto_restore) {
+      await waitFor(() => worker.posts.some((p) => p.event === 'revive.changed'),
+        () => JSON.stringify(worker.logs), 3000)
+    }
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual({
+      autoRestore: status.config.auto_restore,
+      allowed: status.config.allowed_programs,
+      sends: host.callsOf('terminal.sendText').length
+    }, { autoRestore: false, allowed: [], sends: 0 })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('only absent configuration keys inherit settings and an invalid file disables automation', async () => {
+  const paths = resolvePaths()
+  mkdirSync(paths.configDir, { recursive: true })
+  writeFileSync(paths.configFile, [
+    'auto_save = false', 'retention = 10', 'resume_agents = true', 'match_program_basename = false'
+  ].join('\n'))
+  const host = mockHost({
+    settings: { autoSave: true, retention: 7, allowedPrograms: 'top', autoRestore: true,
+      resumeAgents: false, matchProgramBasename: true },
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'agents.list': { agents: [] }, 'agent.listSessions': { sessions: [], truncated: false }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { config } = await worker.request('revive.status')
+    assert.equal(config.auto_save, false)
+    assert.equal(config.resume_agents, true)
+    assert.equal(config.retention, 10)
+    assert.equal(config.match_program_basename, false)
+    assert.equal(config.auto_restore, true)
+    assert.deepEqual(config.allowed_programs, ['top'])
+    writeFileSync(paths.configFile, 'auto_save = typo\n')
+    const invalid = await worker.request('revive.status')
+    assert.equal(invalid.config.auto_save, false)
+    assert.equal(invalid.config.auto_restore, false)
+    assert.deepEqual(invalid.config.allowed_programs, [])
+    await assert.rejects(() => worker.request('revive.save'), /config|boolean/i)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('fixture pinning protects the selected history item independently from latest', async () => {
+  const host = mockHost({ storage: makeFixture() as unknown as Record<string, JsonValue> })
+  const worker = await mountWorker(main, { host })
+  try {
+    const fresh = await worker.request('revive.save')
+    const saved = await worker.request('revive.snapshot.pin', { snapshotId: 'snap-1', pinned: true })
+    assert.equal(saved.status.snapshots.find((s) => s.id === 'snap-1')?.pinned, true)
+    assert.equal((await worker.request('revive.status')).latest?.id, fresh.snapshotId)
+    await assert.rejects(() => worker.request('revive.snapshot.delete', { snapshotId: 'snap-1' }), /unpin/i)
+    await worker.request('revive.snapshot.pin', { snapshotId: 'snap-1', pinned: false })
+    assert.equal((await worker.request('revive.snapshot.delete', { snapshotId: 'snap-1' })).deleted, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker reads real saved history to pin, compare and recover a damaged latest pointer without automatic sends', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('auto_restore = true\nsettle_ms = 5\n')
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = await worker.request('revive.save')
+    const snapshotId = first.snapshotId
+    await worker.request('revive.snapshot.pin', { snapshotId, pinned: true })
+    context.terminals.push({ id: 'term_add', title: 'New' })
+    const second = await worker.request('revive.save')
+    const comparison = await worker.request('revive.snapshot.diff', { fromId: snapshotId, toId: second.snapshotId })
+    assert.equal(comparison.counts.added, 1)
+    assert.equal(comparison.panes[0].handle, 'term_add')
+    const old = await worker.request('revive.status', { snapshotId })
+    assert.equal(old.latest?.pinned, true)
+    assert.equal(old.snapshots[0].id, second.snapshotId)
+    writeFileSync(paths.latestFile, '{')
+    const status = await worker.request('revive.status')
+    assert.ok(status.snapshotWarning)
+    assert.equal(status.latest?.id, second.snapshotId)
+    await assert.rejects(() => worker.request('revive.snapshot.delete', { snapshotId }), /unpin/i)
+    assert.equal(readFileSync(paths.latestFile, 'utf8'), '{')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a malformed journal is visible in Setup and blocks mutations rather than losing recovery evidence', async () => {
+  const { host, paths } = ordinaryTerminalFixture('auto_save = true\nauto_restore = true\n')
+  mkdirSync(paths.stateDir, { recursive: true })
+  const malformed = JSON.stringify({ schemaVersion: 2, pending: { command: 'private-test-fragment' } })
+  writeFileSync(paths.journalFile, malformed)
+  const worker = await mountWorker(main, { host })
+  try {
+    const status = await worker.request('revive.status')
+    assert.match(status.recovery.error ?? '', /journal/i)
+    const diagnostics = await worker.request('revive.doctor')
+    assert.ok(diagnostics.checks.some((c) => c.level === 'error' && c.id === 'journal'))
+    assert.equal(JSON.stringify(diagnostics).includes('private-test-fragment'), false)
+    await assert.rejects(() => worker.request('revive.save'), /journal/i)
+    assert.equal(readFileSync(paths.journalFile, 'utf8'), malformed)
+  } finally {
+    await worker.deactivate()
   }
 })

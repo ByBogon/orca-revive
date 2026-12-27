@@ -127,6 +127,8 @@ test('refuses symlinked config.toml while returning defaults when missing', () =
     writeFileSync(target, 'auto_save = true\n', 'utf8')
     symlinkSync(target, link)
     assert.throws(() => loadConfigFile(link), isConfigErr)
+    rmSync(target)
+    assert.throws(() => loadConfigFile(link), isConfigErr)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -19,6 +19,7 @@ declare namespace NodeJS {
   }
   interface Process {
     readonly pid: number
+    readonly version: string
     readonly platform: string
     readonly argv: string[]
     readonly execPath: string
@@ -66,12 +67,13 @@ declare module 'node:fs' {
   export function readdirSync(path: string): string[]
   export function readFileSync(path: string, encoding: 'utf8'): string
   export function readlinkSync(path: string): string
+  export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number
   export function renameSync(oldPath: string, newPath: string): void
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
   export function statSync(path: string): Stats
   export function symlinkSync(target: string, path: string, type?: string): void
   export function unlinkSync(path: string): void
-  export function writeFileSync(path: string, data: string, encoding?: 'utf8'): void
+  export function writeFileSync(path: string, data: string, encoding?: 'utf8' | { encoding: 'utf8'; flag: string; mode: number }): void
   export function writeSync(
     fd: number,
     buffer: string,

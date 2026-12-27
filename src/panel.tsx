@@ -6,6 +6,7 @@ import {
   Callout,
   Card,
   Code,
+  Collapsible,
   EmptyState,
   Heading,
   Input,
@@ -28,21 +29,30 @@ import {
   type TableRow,
   type Tone
 } from 'orca'
-import type { MigrationReport, ReviveStatusResult } from './protocol'
+import type { DiagnosticReport, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
 
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
+const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
 const statusAtom = atom<ReviveStatusResult | null>('status', null)
-const selectedSnapshotId = atom<string>('selectedSnapshotId', '')
+// An empty selection follows the newest snapshot. Only status.latest identifies the displayed plan.
+const selectedSnapshotId = atom('selectedSnapshotId', '')
+const compareFrom = atom('compareFrom', '')
+const comparison = atom<SnapshotComparison | null>('comparison', null)
+const selectedPanes = atom<string[] | null>('selectedPanes', null)
+const statusRevision = atom('statusRevision', 0)
+type RestoreAction = 'rehydrate' | 'restore'
+type Pane = ReviveStatusResult['panes'][number]
 const loadingAtom = atom<boolean>('loading', false)
 const busyActionAtom = atom<string | null>('busyAction', null)
 const noticeAtom = atom<{ tone: Tone; text: string } | null>('notice', null)
 const errorAtom = atom<string | null>('error', null)
-const confirmRelaunchAtom = atom<boolean>('confirmRelaunch', false)
+const confirmAction = atom<RestoreAction | null>('confirmAction', null)
 const snapshotDeleteConfirmAtom = atom<string | null>('snapshotDeleteConfirm', null)
 
 // Spaces tab state
 const newSpaceNameAtom = atom<string>('newSpaceName', '')
 const spaceWorkspaceAtom = atom<string>('spaceWorkspace', '')
+const spacePlan = atom<MigrationReport | null>('spacePlan', null)
 const spaceDeleteConfirmAtom = atom<string | null>('spaceDeleteConfirm', null)
 
 // Clone tab state
@@ -76,20 +86,56 @@ function errorMessage(err: unknown): string {
   return String(err)
 }
 
-function decisionLabel(decision: string): string {
-  if (decision === 'will_relaunch') return 'will relaunch'
-  if (decision === 'will_resume_agent') return 'will resume agent'
-  if (decision === 'not_allowed') return 'not in allowed_programs'
-  if (decision === 'pane_busy') return 'pane is busy'
-  if (decision === 'pane_missing') return 'pane is gone'
-  return 'nothing to relaunch'
+function decisionLabel(row: Pane): string {
+  if (row.autoRestoreBlocked && canSelect(row)) return 'Manual retry'
+  if (row.decision === 'will_relaunch') return 'Relaunch'
+  if (row.decision === 'will_resume_agent') return 'Resume agent'
+  if (row.decision === 'pane_missing') return 'New tab'
+  return row.reason
+}
+
+function canSelect(row: Pane): boolean {
+  return Boolean(row.command) && (
+    row.decision === 'will_relaunch' || row.decision === 'will_resume_agent' || row.decision === 'pane_missing'
+  )
+}
+
+function selectedRows(status: ReviveStatusResult): Pane[] {
+  const keys = read(selectedPanes)
+  return status.panes.filter((row) => canSelect(row) && (keys === null ? !row.autoRestoreBlocked : keys.includes(row.key)))
+}
+
+function selectPanes(keys: string[] | null): void {
+  set(confirmAction, null)
+  set(selectedPanes, keys)
 }
 
 function applyStatus(next: ReviveStatusResult): void {
-  set(statusAtom, next)
-  if (!read(selectedSnapshotId) && next.latest?.id) {
-    set(selectedSnapshotId, next.latest.id)
+  const selection = read(selectedSnapshotId)
+  const current = read(statusAtom)
+  if (selection && next.latest?.id !== selection) {
+    if (next.snapshots.some((snapshot) => snapshot.id === selection)) {
+      // A push always describes the newest snapshot. Ask for fresh decisions on the selected one.
+      if (current?.latest?.id === selection) set(statusAtom, { ...next, latest: current.latest, panes: current.panes })
+      void refreshStatus(selection)
+      return
+    }
+    set(selectedSnapshotId, '')
   }
+  set(statusRevision, read(statusRevision) + 1)
+  set(loadingAtom, false)
+  const changed = current?.latest?.id !== next.latest?.id
+  if (changed || next.latest?.pinned) set(snapshotDeleteConfirmAtom, null)
+  if (changed || !next.snapshots.some((s) => s.id === read(compareFrom))) {
+    set(compareFrom, '')
+    set(comparison, null)
+  }
+  if (changed || next.recovery.pending || next.recovery.error || next.config.error || next.lockBusy ||
+      JSON.stringify(current?.panes) !== JSON.stringify(next.panes)) {
+    set(confirmAction, null)
+  }
+  if (read(selectedPanes) !== null) set(selectedPanes, selectedRows(next).map((row) => row.key))
+  set(statusAtom, next)
   if (!read(cloneSourceAtom) && next.workspaces.length > 0) {
     set(cloneSourceAtom, next.workspaces[0].id)
   }
@@ -98,21 +144,79 @@ function applyStatus(next: ReviveStatusResult): void {
   }
   const currentSpaceWs = read(spaceWorkspaceAtom)
   if (!currentSpaceWs || !next.workspaces.some((w) => w.id === currentSpaceWs)) {
+    set(spacePlan, null)
     set(spaceWorkspaceAtom, next.focusedWorkspaceId ?? next.workspaces[0]?.id ?? '')
   }
 }
 
-async function refreshStatus(snapshotId?: string): Promise<void> {
+async function refreshStatus(snapshotId = read(selectedSnapshotId)): Promise<void> {
+  const revision = read(statusRevision) + 1
+  set(statusRevision, revision)
   set(loadingAtom, true)
   set(errorAtom, null)
   try {
     const res = await plugin.request('revive.status', snapshotId ? { snapshotId } : undefined)
+    if (read(statusRevision) !== revision) return
+    if (snapshotId && res.latest?.id !== snapshotId) {
+      set(selectedSnapshotId, '')
+      await refreshStatus()
+      return
+    }
     applyStatus(res)
+  } catch (err) {
+    if (read(statusRevision) === revision) {
+      set(errorAtom, errorMessage(err))
+      set(confirmAction, null)
+      set(selectedSnapshotId, read(statusAtom)?.latest?.id ?? '')
+    }
+  } finally {
+    if (read(statusRevision) === revision) set(loadingAtom, false)
+  }
+}
+
+async function handleDiagnostics(): Promise<void> {
+  if (read(busyActionAtom)) return
+  set(busyActionAtom, 'doctor')
+  set(diagnostics, null)
+  set(errorAtom, null)
+  try {
+    set(diagnostics, await plugin.request('revive.doctor'))
   } catch (err) {
     set(errorAtom, errorMessage(err))
   } finally {
-    set(loadingAtom, false)
+    set(busyActionAtom, null)
   }
+}
+
+function diagnosticsCard(isBusy: boolean) {
+  const report = read(diagnostics)
+  return (
+    <Card title="Diagnostics" description="Check local settings, shell integration and saved state. No changes are made.">
+      <Stack gap="xs">
+        <Button size="sm" variant="outline" disabled={isBusy} onPress={() => void handleDiagnostics()}>
+          {read(busyActionAtom) === 'doctor' ? 'Checking...' : 'Run diagnostics'}
+        </Button>
+        {report ? (
+          <Stack gap="xs">
+            <Text size="sm">{`${report.counts.ok} OK · ${report.counts.warning} warnings · ${report.counts.error} errors`}</Text>
+            {report.checks.filter((check) => check.level !== 'ok').map((check) => (
+              <Callout key={check.id} title={check.id} tone={check.level === 'error' ? 'danger' : 'warning'}>
+                <Text size="sm">{check.message}</Text>
+                {check.hint ? <Text size="xs">{check.hint}</Text> : null}
+              </Callout>
+            ))}
+            <Collapsible title="Passed checks">
+              <Stack gap="xs">
+                {report.checks.filter((check) => check.level === 'ok').map((check) => (
+                  <Text key={check.id} size="xs">{check.id} · {check.message}</Text>
+                ))}
+              </Stack>
+            </Collapsible>
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
 }
 
 async function handleSaveNow(): Promise<void> {
@@ -122,9 +226,46 @@ async function handleSaveNow(): Promise<void> {
   set(errorAtom, null)
   try {
     const res = await plugin.request('revive.save')
+    set(selectedSnapshotId, '')
     applyStatus(res.status)
-    set(selectedSnapshotId, res.snapshotId)
     set(noticeAtom, { tone: 'success', text: res.message })
+  } catch (err) {
+    set(errorAtom, errorMessage(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function handleCompare(fromId: string, toId: string): Promise<void> {
+  if (read(busyActionAtom) || !fromId || !toId || fromId === toId) return
+  set(busyActionAtom, 'compare')
+  set(compareFrom, fromId)
+  set(comparison, null)
+  set(errorAtom, null)
+  try {
+    const result = await plugin.request('revive.snapshot.diff', { fromId, toId })
+    if (read(statusAtom)?.latest?.id === toId && read(compareFrom) === fromId) set(comparison, result)
+  } catch (err) {
+    set(errorAtom, errorMessage(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function handlePinSnapshot(snapshotId: string, pinned: boolean): Promise<void> {
+  if (read(busyActionAtom)) return
+  set(busyActionAtom, 'snapshot-pin')
+  set(snapshotDeleteConfirmAtom, null)
+  set(errorAtom, null)
+  set(noticeAtom, null)
+  try {
+    const res = await plugin.request('revive.snapshot.pin', { snapshotId, pinned })
+    applyStatus(res.status)
+    set(noticeAtom, {
+      tone: 'success',
+      text: pinned ? 'Pinned. This snapshot is kept outside the retention limit.' :
+        'Unpinned. The retention limit applies on the next save.'
+    })
   } catch (err) {
     set(errorAtom, errorMessage(err))
   } finally {
@@ -140,7 +281,7 @@ async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
   set(noticeAtom, null)
   try {
     const res = await plugin.request('revive.snapshot.delete', { snapshotId })
-    set(selectedSnapshotId, res.status.latest?.id ?? '')
+    set(selectedSnapshotId, '')
     applyStatus(res.status)
     set(noticeAtom, {
       tone: res.deleted ? 'neutral' : 'warning',
@@ -155,18 +296,25 @@ async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
   }
 }
 
-async function handleRestore(mode: 'rehydrate' | 'restore'): Promise<void> {
-  if (read(busyActionAtom)) return
+async function handleRestore(mode: RestoreAction): Promise<void> {
+  const status = read(statusAtom)
+  if (!status?.latest || status.recovery.pending || status.recovery.error || status.config.error ||
+      status.lockBusy || read(loadingAtom) || read(busyActionAtom)) return
+  if (read(confirmAction) !== mode) return
+  const rows = selectedRows(status).filter((row) => (row.decision === 'pane_missing') === (mode === 'restore'))
+  if (!rows.length) return
   set(busyActionAtom, mode)
-  set(confirmRelaunchAtom, false)
+  set(confirmAction, null)
   set(noticeAtom, null)
   set(errorAtom, null)
   try {
-    const snapId = read(selectedSnapshotId)
-    const res = await plugin.request(
-      'revive.restore',
-      snapId ? { mode, snapshotId: snapId } : { mode }
-    )
+    const res = await plugin.request('revive.restore', {
+      mode, snapshotId: status.latest.id,
+      paneKeys: rows.map((row) => row.key),
+      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId }) => ({
+        key, command, ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
+      }))
+    })
     applyStatus(res.status)
     const tone: Tone = res.result.failed > 0 ? 'warning' : 'success'
     set(noticeAtom, {
@@ -174,6 +322,7 @@ async function handleRestore(mode: 'rehydrate' | 'restore'): Promise<void> {
       text: `${mode === 'rehydrate' ? 'Relaunched' : 'Restored'} ${res.result.executed} pane(s), skipped ${res.result.skipped}, failed ${res.result.failed}.`
     })
   } catch (err) {
+    await refreshStatus()
     set(errorAtom, errorMessage(err))
   } finally {
     set(busyActionAtom, null)
@@ -187,6 +336,7 @@ async function handleAcknowledge(generation: string): Promise<void> {
   set(noticeAtom, null)
   try {
     const res = await plugin.request('revive.recovery.ack', { generation })
+    selectPanes(null)
     applyStatus(res.status)
     set(noticeAtom, { tone: 'success', text: `Acknowledged recovery ${res.acknowledged}.` })
   } catch (err) {
@@ -218,22 +368,32 @@ async function handleSaveSpace(): Promise<void> {
   }
 }
 
-async function handleOpenSpace(name: string): Promise<void> {
-  if (read(busyActionAtom)) return
+async function handleOpenSpace(name: string, confirm = false): Promise<void> {
+  const targetWorktreeId = read(spaceWorkspaceAtom)
+  const plan = read(spacePlan)
+  if (read(busyActionAtom) || !targetWorktreeId) return
+  if (confirm && (!plan || plan.targetWorktreeId !== targetWorktreeId || plan.rows[0]?.sourceName !== name)) return
   set(busyActionAtom, 'space-open')
   set(errorAtom, null)
   set(noticeAtom, null)
+  set(spacePlan, null)
   try {
-    const status = read(statusAtom)
-    const targetWorktreeId =
-      read(spaceWorkspaceAtom) || status?.focusedWorkspaceId || status?.workspaces[0]?.id
-    const res = await plugin.request(
-      'revive.space.open',
-      targetWorktreeId ? { name, targetWorktreeId } : { name }
-    )
+    const res = await plugin.request('revive.space.open', {
+      name, targetWorktreeId, dryRun: !confirm,
+      ...(confirm && plan?.planId ? { expectedPlanId: plan.planId } : {})
+    })
+    if (!confirm) {
+      set(spacePlan, res.report)
+      return
+    }
     applyStatus(res.status)
-    set(noticeAtom, { tone: 'success', text: `Opened space "${name}".` })
+    const warnings = res.report.warnings
+    set(noticeAtom, {
+      tone: warnings.length ? 'warning' : 'success',
+      text: [`Opened space "${name}".`, ...warnings].join(' ')
+    })
   } catch (err) {
+    if (confirm) await refreshStatus()
     set(errorAtom, errorMessage(err))
   } finally {
     set(busyActionAtom, null)
@@ -256,26 +416,28 @@ async function handleDeleteSpace(name: string): Promise<void> {
   }
 }
 
-async function handlePlanClone(): Promise<void> {
+function cloneOptions() {
+  const existing = read(cloneTargetModeAtom) === 'existing'
+  const sourceWorktreeId = read(cloneSourceAtom)
+  const targetWorktreeId = existing ? read(cloneTargetWsAtom) : ''
+  const newWorktreeName = existing ? '' : read(cloneNewNameAtom).trim()
+  return {
+    ...(sourceWorktreeId ? { sourceWorktreeId } : {}),
+    ...(targetWorktreeId ? { targetWorktreeId } : {}),
+    ...(newWorktreeName ? { newWorktreeName } : {})
+  }
+}
+
+async function handlePlanClone(paneHandles?: string[]): Promise<void> {
   if (read(busyActionAtom)) return
   set(busyActionAtom, 'clone-plan')
   set(errorAtom, null)
   set(noticeAtom, null)
+  set(clonePlanAtom, null)
   try {
-    const mode = read(cloneTargetModeAtom)
-    const sourceWorktreeId = read(cloneSourceAtom)
-    const targetWorktreeId = mode === 'existing' ? read(cloneTargetWsAtom) : ''
-    const newWorktreeName = mode === 'new' ? read(cloneNewNameAtom).trim() : ''
-    const payload: {
-      sourceWorktreeId?: string
-      targetWorktreeId?: string
-      newWorktreeName?: string
-    } = {}
-    if (sourceWorktreeId) payload.sourceWorktreeId = sourceWorktreeId
-    if (targetWorktreeId) payload.targetWorktreeId = targetWorktreeId
-    if (newWorktreeName) payload.newWorktreeName = newWorktreeName
-    const report = await plugin.request('revive.clone.plan', payload)
-    set(clonePlanAtom, report)
+    const options = cloneOptions()
+    const plan = await plugin.request('revive.clone.plan', { ...options, ...(paneHandles ? { paneHandles } : {}) })
+    if (JSON.stringify(options) === JSON.stringify(cloneOptions())) set(clonePlanAtom, plan)
   } catch (err) {
     set(errorAtom, errorMessage(err))
   } finally {
@@ -284,31 +446,25 @@ async function handlePlanClone(): Promise<void> {
 }
 
 async function handleApplyClone(): Promise<void> {
-  if (read(busyActionAtom)) return
+  const plan = read(clonePlanAtom)
+  if (read(busyActionAtom) || !plan?.dryRun || !plan.totalToCreate) return
   set(busyActionAtom, 'clone-apply')
   set(errorAtom, null)
   set(noticeAtom, null)
+  set(clonePlanAtom, null)
   try {
-    const mode = read(cloneTargetModeAtom)
-    const sourceWorktreeId = read(cloneSourceAtom)
-    const targetWorktreeId = mode === 'existing' ? read(cloneTargetWsAtom) : ''
-    const newWorktreeName = mode === 'new' ? read(cloneNewNameAtom).trim() : ''
-    const payload: {
-      sourceWorktreeId?: string
-      targetWorktreeId?: string
-      newWorktreeName?: string
-    } = {}
-    if (sourceWorktreeId) payload.sourceWorktreeId = sourceWorktreeId
-    if (targetWorktreeId) payload.targetWorktreeId = targetWorktreeId
-    if (newWorktreeName) payload.newWorktreeName = newWorktreeName
-    const res = await plugin.request('revive.clone.apply', payload)
+    const res = await plugin.request('revive.clone.apply', {
+      ...cloneOptions(), ...(plan.planId ? { expectedPlanId: plan.planId } : {}),
+      ...(plan.rows[0]?.selectedPanes ? { paneHandles: plan.rows[0].selectedPanes } : {})
+    })
     applyStatus(res.status)
     set(clonePlanAtom, res.report)
     set(noticeAtom, {
-      tone: 'success',
-      text: `Copied ${res.report.applied ?? 0} of ${res.report.totalToCreate} workspace(s).`
+      tone: res.report.warnings.length ? 'warning' : 'success',
+      text: `Copied ${res.report.applied ?? 0} workspace(s). Created ${res.report.createdTerminals?.length ?? 0} terminal(s).`
     })
   } catch (err) {
+    await refreshStatus()
     set(errorAtom, errorMessage(err))
   } finally {
     set(busyActionAtom, null)
@@ -359,7 +515,7 @@ export default function Panel() {
   const notice = read(noticeAtom)
   const error = read(errorAtom)
   const tab = read(activeTab)
-  const confirmRelaunch = read(confirmRelaunchAtom)
+  const confirming = read(confirmAction)
   const isBusy = loading || busy !== null
 
   if (!status && loading) {
@@ -391,20 +547,24 @@ export default function Panel() {
             Refresh
           </Button>
         </EmptyState>
+        {diagnosticsCard(isBusy)}
       </Stack>
     )
   }
 
-  const actionableCount = status.panes.filter(
-    (p) => p.decision === 'will_relaunch' || p.decision === 'will_resume_agent'
-  ).length
-
+  const blocked = isBusy || Boolean(status.recovery.pending || status.recovery.error || status.config.error) || status.lockBusy
+  const eligible = status.panes.filter(canSelect)
+  const checked = selectedRows(status)
+  const missing = checked.filter((row) => row.decision === 'pane_missing')
+  const idle = checked.filter((row) => row.decision !== 'pane_missing')
+  const confirmingRows = confirming === 'restore' ? missing : idle
   const paneRows: TableRow[] = status.panes.map((row) => ({
     key: row.key,
+    disabled: !canSelect(row) || isBusy,
     cells: {
-      program: row.agent ? `${row.program} (${row.agent})` : row.program,
+      program: row.program,
       cwd: row.cwd,
-      decision: decisionLabel(row.decision)
+      decision: decisionLabel(row)
     }
   }))
 
@@ -418,6 +578,7 @@ export default function Panel() {
     }
   }))
 
+  const copy = read(spacePlan)
   const clonePlan = read(clonePlanAtom)
   const cloneRows: TableRow[] = (clonePlan?.rows ?? []).map((row) => ({
     key: row.id,
@@ -428,16 +589,21 @@ export default function Panel() {
     }
   }))
 
-  const snapshotOptions = status.snapshots.map((s) => ({
+  const snapshotOptions = status.snapshots.map((s, index) => ({
     value: s.id,
-    label: `${s.id.slice(0, 20)} (${s.commandPaneCount}/${s.paneCount} cmd)`
+    label: `${s.pinned ? 'Pinned · ' : ''}${index === 0 ? (status.snapshotWarning ? 'Last valid · ' : 'Latest · ') : ''}${s.createdAt.slice(0, 19).replace('T', ' ')}Z · ${s.id.slice(-6)} (${s.commandPaneCount}/${s.paneCount} cmd)`
   }))
 
-  const currentSnapshotId = read(selectedSnapshotId) || status.latest?.id || ''
+  const currentSnapshotId = status.latest?.id ?? ''
+  const compareOptions = snapshotOptions.filter((option) => option.value !== currentSnapshotId)
+  const baseline = read(compareFrom) || compareOptions[0]?.value || ''
+  const diff = read(comparison)
 
+  const nameCounts = new Map<string, number>()
+  for (const ws of status.workspaces) nameCounts.set(ws.name, (nameCounts.get(ws.name) ?? 0) + 1)
   const workspaceOptions = status.workspaces.map((w) => ({
     value: w.id,
-    label: w.name
+    label: nameCounts.get(w.name) === 1 ? w.name : [w.name, w.path, w.id].filter(Boolean).join(' · ')
   }))
 
   return (
@@ -458,7 +624,7 @@ export default function Panel() {
           variant="ghost"
           icon="refresh"
           disabled={isBusy}
-          onPress={() => void refreshStatus(read(selectedSnapshotId) || undefined)}
+          onPress={() => void refreshStatus()}
         >
           Refresh
         </Button>
@@ -467,6 +633,25 @@ export default function Panel() {
       {status.lockBusy ? (
         <Callout tone="warning" title="Operation in progress" icon="warning">
           <Text size="sm">Another orca-revive operation holds the session lock. Refresh in a moment.</Text>
+        </Callout>
+      ) : null}
+
+      {status.snapshotWarning ? (
+        <Callout tone="warning" title="Snapshot history needs attention" icon="warning">
+          <Text size="sm">{status.snapshotWarning}</Text>
+        </Callout>
+      ) : null}
+
+      {status.recovery.error ? (
+        <Callout tone="danger" title="Recovery journal needs attention" icon="error">
+          <Text size="sm">{status.recovery.error}</Text>
+        </Callout>
+      ) : null}
+
+      {status.config.error ? (
+        <Callout tone="danger" title="Configuration needs attention" icon="error">
+          <Text size="sm">Automatic actions are off. Fix config.toml, then refresh.</Text>
+          <Text size="xs">{status.config.error}</Text>
         </Callout>
       ) : null}
 
@@ -483,18 +668,25 @@ export default function Panel() {
       ) : null}
 
       {status.recovery.pending ? (
-        <Callout tone="danger" title="Interrupted recovery" icon="warning">
+        <Callout tone="danger" title={status.lockBusy ? 'Recovery in progress' : 'Interrupted recovery'} icon="warning">
           <Stack gap="xs">
             <Text size="sm">
-              A relaunch stopped in state "{status.recovery.pending.state}". Saves and restores wait until it is
-              acknowledged.
+              {status.lockBusy
+                ? 'An operation is still in progress. Wait for it to finish before reviewing recovery.'
+                : 'Check the affected workspace and terminals before acknowledging. This will not retry the operation.'}
             </Text>
             <Code>{status.recovery.pending.generation}</Code>
+            <Text size="xs">{`${status.recovery.pending.mode} · ${status.recovery.pending.state}`}</Text>
+            {status.recovery.pending.targets.map((target) => (
+              <Text key={target.targetKey} size="xs">
+                {[target.worktreeId, target.handle, target.status].filter(Boolean).join(' · ')}
+              </Text>
+            ))}
             <Row gap="xs">
               <Button
                 size="sm"
                 tone="danger"
-                disabled={isBusy}
+                disabled={isBusy || status.lockBusy}
                 onPress={() => void handleAcknowledge(status.recovery.pending!.generation)}
               >
                 Acknowledge without retry
@@ -512,7 +704,7 @@ export default function Panel() {
         <Tab value="restore" label="Restore" icon="refresh">
           <Stack gap="sm">
             <Card
-              title="Last snapshot"
+              title={read(selectedSnapshotId) ? 'Selected snapshot' : status.snapshotWarning ? 'Last valid snapshot' : 'Last snapshot'}
               description={
                 status.latest
                   ? `${status.latest.summary.commandPaneCount} of ${status.latest.summary.paneCount} panes with a command (${status.latest.summary.agentPaneCount} agent)`
@@ -532,21 +724,70 @@ export default function Panel() {
                 {snapshotOptions.length > 1 ? (
                   <Select
                     label="Snapshot history"
-                    value={read(selectedSnapshotId)}
+                    value={currentSnapshotId}
                     options={snapshotOptions}
                     disabled={isBusy}
                     onChange={(value) => {
                       set(snapshotDeleteConfirmAtom, null)
-                      set(selectedSnapshotId, value)
-                      void refreshStatus(value)
+                      selectPanes(null)
+                      set(selectedSnapshotId, value === status.snapshots[0]?.id ? '' : value)
+                      void refreshStatus()
                     }}
                   />
                 ) : null}
 
+                {baseline && currentSnapshotId ? (
+                  <Collapsible title="Compare snapshots">
+                    <Stack gap="xs">
+                      <Select
+                        label="Compare from"
+                        options={compareOptions}
+                        value={baseline}
+                        disabled={isBusy}
+                        onChange={(value) => {
+                          set(compareFrom, value)
+                          set(comparison, null)
+                        }}
+                      />
+                      <Text size="xs" muted>{`${baseline} → ${currentSnapshotId}`}</Text>
+                      <Button size="xs" variant="outline" disabled={isBusy} onPress={() => void handleCompare(baseline, currentSnapshotId)}>
+                        {busy === 'compare' ? 'Comparing...' : 'Compare'}
+                      </Button>
+                      {diff && diff.fromId === baseline && diff.toId === currentSnapshotId ? (
+                        <Stack gap="xs">
+                          <Text size="sm">{`${diff.counts.added} added · ${diff.counts.removed} removed · ${diff.counts.changed} changed · ${diff.counts.unchanged} unchanged`}</Text>
+                          {diff.warnings.map((warning, i) => <Text key={i} size="xs">{warning}</Text>)}
+                          {diff.workspaces.map((ws) => (
+                            <Text key={ws.worktreeId} size="xs">
+                              {[`Workspace ${ws.workspaceName}`, ws.change, ws.fields.join(', ')].filter(Boolean).join(' · ')}
+                            </Text>
+                          ))}
+                          {diff.panes.map((pane, i) => (
+                            <Text key={i} size="xs">
+                              {[pane.workspaceName, pane.handle, pane.change, pane.fields.join(', ')].filter(Boolean).join(' · ')}
+                            </Text>
+                          ))}
+                        </Stack>
+                      ) : null}
+                    </Stack>
+                  </Collapsible>
+                ) : null}
+
                 {status.latest && currentSnapshotId ? (
-                  <Row justify="end" gap="xs" align="center">
-                    {read(snapshotDeleteConfirmAtom) === currentSnapshotId ? (
+                  <Row justify="end" gap="xs" align="center" wrap>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={isBusy || status.lockBusy}
+                      onPress={() => void handlePinSnapshot(currentSnapshotId, !status.latest?.pinned)}
+                    >
+                      {status.latest.pinned ? 'Unpin snapshot' : 'Pin snapshot'}
+                    </Button>
+                    {status.latest.pinned ? (
+                      <Badge tone="accent">Pinned</Badge>
+                    ) : read(snapshotDeleteConfirmAtom) === currentSnapshotId ? (
                       <>
+                        <Text size="xs">{`Delete ${currentSnapshotId}?`}</Text>
                         <Button
                           size="xs"
                           variant="outline"
@@ -581,13 +822,49 @@ export default function Panel() {
             </Card>
 
             {paneRows.length > 0 ? (
-              <Table
-                label="Next start decisions"
-                columns={PANE_COLUMNS}
-                rows={paneRows}
-                maxHeight="sm"
-                onRowAction={({ key }) => void handleFocusPane(key)}
-              />
+              <Stack gap="xs">
+                <Row justify="between" align="center" wrap>
+                  <Text size="xs" muted>{`${checked.length} of ${eligible.length} eligible panes selected`}</Text>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={isBusy || !eligible.length}
+                    onPress={() => selectPanes(checked.length === eligible.length ? [] : eligible.map((row) => row.key))}
+                  >
+                    {checked.length === eligible.length ? 'Clear selection' : 'Select all'}
+                  </Button>
+                </Row>
+                {eligible.some((row) => row.autoRestoreBlocked) ? (
+                  <Text size="xs" muted>Manual retry only for acknowledged interruptions. Select a pane to include it.</Text>
+                ) : null}
+                <Table
+                  label="Next start decisions"
+                  columns={PANE_COLUMNS}
+                  rows={paneRows}
+                  maxHeight="sm"
+                  selectionMode="multiple"
+                  selected={checked.map((row) => row.key)}
+                  onSelectionChange={({ keys }) => selectPanes(keys)}
+                  onRowAction={({ key }) => void handleFocusPane(key)}
+                />
+                {!confirming ? (
+                  <Collapsible title="Commands and reasons">
+                    <Stack gap="sm">
+                      {status.panes.map((row) => (
+                        <Stack key={row.key} gap="xs">
+                          <Text size="xs" muted>{row.workspaceName} · {row.tabTitle ?? row.handle} · {row.program}</Text>
+                          {canSelect(row) ? <Code block>{row.command}</Code> : <Text size="sm">{row.reason}</Text>}
+                          {!canSelect(row) && row.targetHandle ? (
+                            <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>
+                              Focus pane
+                            </Button>
+                          ) : null}
+                        </Stack>
+                      ))}
+                    </Stack>
+                  </Collapsible>
+                ) : null}
+              </Stack>
             ) : (
               <EmptyState
                 title="No panes in snapshot"
@@ -596,56 +873,56 @@ export default function Panel() {
               />
             )}
 
-            {confirmRelaunch ? (
-              <Callout tone="warning" title="Confirm relaunch" icon="warning">
+            {confirming ? (
+              <Callout tone="warning" title={confirming === 'restore' ? 'Confirm restore' : 'Confirm relaunch'} icon="warning">
                 <Stack gap="xs">
+                  <Text size="xs" muted>{`Snapshot ${currentSnapshotId}`}</Text>
                   <Text size="sm">
-                    {actionableCount} pane(s) will receive their relaunch command in their shell prompt. Make sure
-                    those prompts have no unsent text.
+                    {confirming === 'restore'
+                      ? `Open ${missing.length} missing pane(s) in new tabs. Existing panes will stay untouched.`
+                      : `Send commands to ${idle.length} idle pane(s). Check for unsent text at each prompt first.`}
                   </Text>
+                  {confirmingRows.map((row) => (
+                    <Stack key={row.key} gap="xs">
+                      <Text size="xs">{row.workspaceName} · {row.targetHandle ?? row.handle}</Text>
+                      {row.autoRestoreBlocked ? <Badge tone="warning">Manual retry</Badge> : null}
+                      <Code block>{row.command}</Code>
+                    </Stack>
+                  ))}
                   <Row gap="xs" justify="end">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onPress={() => set(confirmRelaunchAtom, false)}
-                    >
+                    <Button size="sm" variant="outline" onPress={() => set(confirmAction, null)}>
                       Cancel
                     </Button>
                     <Button
                       size="sm"
                       variant="solid"
                       tone="accent"
-                      disabled={isBusy || actionableCount === 0}
-                      onPress={() => void handleRestore('rehydrate')}
+                      disabled={blocked || !confirmingRows.length}
+                      onPress={() => void handleRestore(confirming)}
                     >
-                      Confirm Relaunch
+                      {confirming === 'restore' ? 'Confirm Restore' : 'Confirm Relaunch'}
                     </Button>
                   </Row>
                 </Stack>
               </Callout>
             ) : (
               <Row gap="xs" justify="end" wrap>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={isBusy || Boolean(status.recovery.pending)}
-                  onPress={() => void handleSaveNow()}
-                >
+                <Button size="sm" variant="outline" disabled={blocked} onPress={() => void handleSaveNow()}>
                   {busy === 'save' ? 'Saving...' : 'Save now'}
                 </Button>
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={isBusy || Boolean(status.recovery.pending) || paneRows.length === 0}
-                  onPress={() => void handleRestore('restore')}
+                  disabled={blocked || missing.length === 0}
+                  onPress={() => set(confirmAction, 'restore')}
                 >
                   {busy === 'restore' ? 'Restoring...' : 'Restore missing'}
                 </Button>
                 <Button
                   size="sm"
                   variant="solid"
-                  disabled={isBusy || Boolean(status.recovery.pending) || actionableCount === 0}
-                  onPress={() => set(confirmRelaunchAtom, true)}
+                  disabled={blocked || idle.length === 0}
+                  onPress={() => set(confirmAction, 'rehydrate')}
                 >
                   Relaunch idle panes
                 </Button>
@@ -662,7 +939,10 @@ export default function Panel() {
                 value={read(spaceWorkspaceAtom)}
                 options={workspaceOptions}
                 disabled={isBusy}
-                onChange={(value) => set(spaceWorkspaceAtom, value)}
+                onChange={(value) => {
+                  set(spaceWorkspaceAtom, value)
+                  set(spacePlan, null)
+                }}
               />
             ) : null}
             <Row gap="xs" align="end">
@@ -704,7 +984,7 @@ export default function Panel() {
                         <Button
                           size="xs"
                           variant="outline"
-                          disabled={isBusy}
+                          disabled={blocked || !read(spaceWorkspaceAtom)}
                           onPress={() => void handleOpenSpace(space.name)}
                         >
                           Open copy
@@ -731,6 +1011,24 @@ export default function Panel() {
                         )}
                       </Row>
                     </Row>
+                    {copy && copy.rows[0]?.sourceName === space.name ? (
+                      <Stack gap="xs">
+                        <Text size="xs" muted>
+                          {copy.rows[0].reason ?? `Open ${copy.rows[0].paneCount} panes in ${copy.targetName ?? copy.targetWorktreeId}`}
+                        </Text>
+                        {copy.rows[0].notes.map((note, index) => <Code key={index} block>{note}</Code>)}
+                        <Row justify="end" gap="xs">
+                          <Button size="xs" variant="outline" onPress={() => set(spacePlan, null)}>Cancel</Button>
+                          <Button
+                            size="xs"
+                            disabled={blocked || !copy.totalToCreate}
+                            onPress={() => void handleOpenSpace(space.name, true)}
+                          >
+                            Confirm open
+                          </Button>
+                        </Row>
+                      </Stack>
+                    ) : null}
                   </Box>
                 ))}
               </Stack>
@@ -783,7 +1081,10 @@ export default function Panel() {
                 placeholder="e.g. experiment-copy"
                 value={read(cloneNewNameAtom)}
                 disabled={isBusy}
-                onChange={(value) => set(cloneNewNameAtom, value)}
+                onChange={(value) => {
+                  set(cloneNewNameAtom, value)
+                  set(clonePlanAtom, null)
+                }}
               />
             ) : workspaceOptions.length > 0 ? (
               <Select
@@ -791,7 +1092,10 @@ export default function Panel() {
                 value={read(cloneTargetWsAtom)}
                 options={workspaceOptions}
                 disabled={isBusy}
-                onChange={(value) => set(cloneTargetWsAtom, value)}
+                onChange={(value) => {
+                  set(cloneTargetWsAtom, value)
+                  set(clonePlanAtom, null)
+                }}
               />
             ) : null}
 
@@ -807,12 +1111,14 @@ export default function Panel() {
               <Button
                 size="sm"
                 variant="solid"
-                disabled={isBusy || !clonePlan || clonePlan.totalToCreate === 0}
+                disabled={blocked || !clonePlan?.dryRun || !clonePlan.totalToCreate}
                 onPress={() => void handleApplyClone()}
               >
                 {busy === 'clone-apply'
                   ? 'Copying...'
-                  : clonePlan
+                  : clonePlan && !clonePlan.dryRun
+                    ? 'Copied'
+                    : clonePlan
                     ? clonePlan.totalToCreate > 0
                       ? `Copy ${clonePlan.totalToCreate}`
                       : 'Nothing to copy'
@@ -828,9 +1134,14 @@ export default function Panel() {
                   rows={cloneRows}
                   maxHeight="sm"
                 />
-                {clonePlan.rows.flatMap((r) => r.notes).map((note, idx) => (
+                {clonePlan.dryRun && !clonePlan.totalToCreate ? (clonePlan.rows[0]?.changedPanes ?? []).map((handle) => (
+                  <Button key={handle} disabled={blocked} onPress={() => void handlePlanClone([handle])}>
+                    {`Review ${handle}`}
+                  </Button>
+                )) : null}
+                {[...clonePlan.rows.flatMap((r) => r.notes), ...clonePlan.warnings].map((note, idx) => (
                   <Text key={idx} size="xs" muted>
-                    Note: {note}
+                    {note}
                   </Text>
                 ))}
               </Stack>
@@ -840,6 +1151,7 @@ export default function Panel() {
 
         <Tab value="setup" label="Setup" icon="settings">
           <Stack gap="sm">
+            {diagnosticsCard(isBusy)}
             <Card title="Shell hooks">
               <Stack gap="xs">
                 <KeyValue
@@ -873,10 +1185,13 @@ export default function Panel() {
               <Stack gap="xs">
                 <KeyValue
                   items={[
-                    { label: 'Source', value: status.config.source },
+                    { label: 'Source', value: status.config.exists && status.config.settingsKeys?.length
+                      ? 'config.toml + Orca Settings' : status.config.source },
                     {
                       label: 'auto_save',
-                      value: status.config.auto_save ? 'on' : 'off',
+                      value: status.config.auto_save
+                        ? status.config.interval_seconds ? `on · every ${status.config.interval_seconds}s` : 'on'
+                        : 'off',
                       tone: status.config.auto_save ? 'success' : 'neutral'
                     },
                     {
@@ -891,6 +1206,12 @@ export default function Panel() {
                     { label: 'retention', value: status.config.retention }
                   ]}
                 />
+                {status.config.fileKeys?.length ? (
+                  <Text size="xs" muted>{`Set in config.toml · ${status.config.fileKeys.join(', ')}`}</Text>
+                ) : null}
+                {status.config.settingsKeys?.length ? (
+                  <Text size="xs" muted>{`From Orca Settings · ${status.config.settingsKeys.join(', ')}`}</Text>
+                ) : null}
                 <Text size="xs" muted>
                   allowed_programs
                 </Text>

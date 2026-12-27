@@ -307,3 +307,385 @@ test('shows pending recovery callout and acknowledges without retry', async () =
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('relaunch uses the snapshot shown in the decision table after autosave', async () => {
+  const initial = sampleStatus()
+  const nextTime = { createdAt: '2026-12-27T00:01:00.000Z', createdAtMs: initial.latest!.createdAtMs + 60_000 }
+  const updated = sampleStatus({
+    latest: {
+      ...initial.latest!,
+      ...nextTime,
+      id: 'snap-002',
+      trigger: 'autosave',
+      summary: { workspaceCount: 1, paneCount: 1, commandPaneCount: 1, agentPaneCount: 0 }
+    },
+    snapshots: [
+      { ...initial.snapshots[0], ...nextTime, id: 'snap-002', trigger: 'autosave',
+        paneCount: 1, commandPaneCount: 1, agentPaneCount: 0 },
+      ...initial.snapshots
+    ],
+    panes: [{ ...initial.panes[1], key: 'ws::term_3', handle: 'term_3', targetHandle: 'term_3' }]
+  })
+  let submitted: string | undefined
+  let current = initial
+  const host = mockHost({
+    requests: {
+      'revive.status': (input) => input?.snapshotId === 'snap-001' ? initial : current,
+      'revive.restore': ({ snapshotId, mode }) => {
+        submitted = snapshotId ?? current.latest!.id
+        return {
+          status: current,
+          result: {
+            mode, generation: 'gen-test', snapshotId: submitted,
+            executed: 1, skipped: 0, failed: 0, outcomes: []
+          }
+        }
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  current = updated
+  await view.post('revive.changed', updated)
+  const rows = view.rowsOf({ label: 'Next start decisions' })
+  const shownId = rows.includes('ws::term_3') ? 'snap-002' : 'snap-001'
+  await view.press({ text: 'Relaunch idle panes' })
+  await view.press({ text: 'Confirm Relaunch' })
+  assert.equal(submitted, shownId)
+})
+
+test('panel submits only checked eligible panes, with exact commands and a fresh confirmation after changes', async () => {
+  const status = sampleStatus()
+  status.panes.push({
+    ...status.panes[0], key: 'ws::blocked', handle: 'blocked', command: 'private blocked text',
+    decision: 'not_allowed', reason: 'agent session ID unavailable (refusing raw launch replay)'
+  })
+  const calls: Array<{ paneKeys?: string[]; expectedTargets?: Array<{ key: string; command?: string }> }> = []
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.restore': (input) => {
+      calls.push(input)
+      return {
+        status,
+        result: { mode: input.mode, generation: 'g', snapshotId: status.latest!.id,
+          executed: 1, skipped: 0, failed: 0, outcomes: [] }
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  const table = { label: 'Next start decisions' }
+  await view.toggle({ type: 'Collapsible', label: 'Commands and reasons' })
+  assert.ok(view.find({ text: /agent session ID unavailable/ }))
+  assert.equal(view.find({ text: /private blocked text/ }), null)
+  await view.toggle({ type: 'Collapsible', label: 'Commands and reasons' })
+  await view.selectRows(table, [])
+  assert.equal(view.find({ text: 'Relaunch idle panes' })?.disabled, true)
+  await view.selectRows(table, ['ws::term_1'])
+  await view.press({ text: 'Relaunch idle panes' })
+  assert.ok(view.find({ text: /claude --resume sess-123456/ }))
+  assert.equal(view.find({ text: /ssh dev/ }), null)
+  await view.selectRows(table, ['ws::term_2'])
+  assert.equal(view.find({ text: 'Confirm Relaunch' }), null)
+  await view.press({ text: 'Relaunch idle panes' })
+  await view.press({ text: 'Confirm Relaunch' })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].paneKeys, ['ws::term_2'])
+  assert.equal(calls[0].expectedTargets?.[0].command, 'ssh dev')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('Restore missing confirms only selected missing tabs and cancels on a new snapshot', async () => {
+  const status = sampleStatus()
+  status.panes[1] = { ...status.panes[1], decision: 'pane_missing', reason: 'pane is gone' }
+  delete status.panes[1].targetHandle
+  const requests: Array<{ paneKeys?: string[]; mode: string; snapshotId?: string }> = []
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.restore': (input) => {
+      requests.push(input)
+      return {
+        status,
+        result: { mode: input.mode, generation: 'g', snapshotId: input.snapshotId!,
+          executed: 1, skipped: 0, failed: 0, outcomes: [] }
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: 'Restore missing' })
+  assert.equal(requests.length, 0)
+  assert.ok(view.find({ text: /ssh dev/ }))
+  assert.equal(view.find({ text: /claude --resume/ }), null)
+  const next = { ...status, latest: { ...status.latest!, id: 'snap-003' } }
+  await view.post('revive.changed', next)
+  assert.equal(view.find({ text: 'Confirm Restore' }), null)
+  await view.press({ text: 'Restore missing' })
+  await view.press({ text: 'Confirm Restore' })
+  assert.deepEqual(requests[0].paneKeys, ['ws::term_2'])
+  assert.equal(requests[0].mode, 'restore')
+  assert.equal(requests[0].snapshotId, 'snap-003')
+  assert.deepEqual(view.errors, [])
+})
+
+test('history stays pinned across autosaves until retention deletes it, without stale confirmations', async () => {
+  const old = sampleStatus()
+  const newer = sampleStatus({
+    latest: { ...old.latest!, id: 'snap-002' },
+    snapshots: [{ ...old.snapshots[0], id: 'snap-002' }, ...old.snapshots],
+    panes: [old.panes[1]]
+  })
+  const historical = { ...old, snapshots: newer.snapshots, panes: [old.panes[0]] }
+  const host = mockHost({ requests: {
+    'revive.status': (input) => input?.snapshotId === 'snap-001' ? historical : newer
+  } })
+  view = await mount(panel, { host })
+  await view.select({ label: 'Snapshot history' }, 'snap-001')
+  await view.post('revive.changed', newer)
+  assert.deepEqual(view.rowsOf({ label: 'Next start decisions' }), ['ws::term_1'])
+  await view.press({ text: 'Delete snapshot' })
+  await view.post('revive.changed', { ...newer, snapshots: [newer.snapshots[0]] })
+  assert.deepEqual(view.rowsOf({ label: 'Next start decisions' }), ['ws::term_2'])
+  assert.equal(view.find({ text: 'Confirm delete snapshot' }), null)
+  assert.deepEqual(view.errors, [])
+})
+
+test('opening a named space previews the target commands and warnings before any creation', async () => {
+  const status = sampleStatus({
+    spaces: [{
+      name: 'dev', slug: 'dev', sourceWorktreeId: 'another', paneCount: 2, commandPaneCount: 2, agentPaneCount: 0,
+      savedAt: '2026-12-27T00:00:00Z', savedAtMs: 1798290000000
+    }]
+  })
+  const calls: string[] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.space.open': ({ targetWorktreeId, dryRun, expectedPlanId }) => {
+      calls.push(dryRun ? 'preview' : 'open-' + expectedPlanId)
+      return {
+        status,
+        report: {
+          planId: 'checked-plan', sourceWorktreeId: 'another', targetWorktreeId, dryRun: Boolean(dryRun),
+          rows: [{ id: 'dev', sourceName: 'dev', sourceWorktreeId: 'another', tabCount: 2,
+            paneCount: 2, agentCount: 0, action: 'create',
+            notes: ['cd /app/api && npm run dev', 'outside the source worktree (opens shell)'] }],
+          warnings: [], applied: dryRun ? null : 1, totalToCreate: 1
+        }
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'spaces')
+  await view.press({ text: 'Open copy' })
+  assert.deepEqual(calls, ['preview'])
+  assert.ok(view.find({ text: /cd \/app\/api/ }))
+  assert.ok(view.find({ text: /outside the source/ }))
+  await view.press({ text: 'Confirm open' })
+  assert.deepEqual(calls, ['preview', 'open-checked-plan'])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('history distinguishes snapshots from the same minute and confirms the selected ID', async () => {
+  const latest = sampleStatus()
+  const latestId = 'snap-2026-12-27T00-00-30-000Z-abcdef'
+  const earlierId = 'snap-2026-12-27T00-00-30-000Z-123456'
+  latest.latest!.id = latestId
+  latest.snapshots = [latestId, earlierId].map((id) => ({ ...latest.snapshots[0], id }))
+  const earlier = { ...latest, latest: { ...latest.latest!, id: earlierId } }
+  const host = mockHost({ requests: {
+    'revive.status': (input) => input?.snapshotId === earlierId ? earlier : latest
+  } })
+  view = await mount(panel, { host })
+  const history = { label: 'Snapshot history' }
+  const labels = (view.find(history)?.props.options as Array<{ label: string }>).map((option) => option.label)
+  assert.equal(new Set(labels).size, 2)
+  assert.ok(labels[0].includes('abcdef') && labels[1].includes('123456'))
+  await view.select(history, earlierId)
+  await view.press({ text: 'Relaunch idle panes' })
+  assert.ok(view.find({ text: 'Snapshot ' + earlierId }))
+  await view.press({ text: 'Cancel' })
+  await view.press({ text: 'Delete snapshot' })
+  assert.ok(view.find({ text: 'Delete ' + earlierId + '?' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
+test('a failed copy immediately shows the pending destination without retrying the operation', async () => {
+  const status = sampleStatus()
+  let attempts = 0
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.clone.plan': () => ({
+      sourceWorktreeId: 'ws', newWorktree: true, targetName: 'new', dryRun: true, planId: 'copy-review',
+      rows: [{ id: 'ws', sourceWorktreeId: 'ws', sourceName: 'app', tabCount: 1, paneCount: 1,
+        agentCount: 0, action: 'create', notes: [] }],
+      warnings: [], applied: null, totalToCreate: 1
+    }),
+    'revive.clone.apply': () => {
+      attempts++
+      status.recovery.pending = {
+        generation: 'gen-copy', mode: 'clone', state: 'partial', runtimeId: 'rt-1',
+        startedAt: '2026-12-27T00:00:00Z',
+        targets: [{ targetKey: 'clone:ws', worktreeId: 'ws-new-1234', status: 'failed',
+          updatedAt: '2026-12-27T00:00:01Z' }]
+      }
+      throw new Error('Split result unknown')
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'clone')
+  await view.type({ label: 'New worktree name' }, 'new')
+  await view.press({ text: 'Plan copy' })
+  await view.press({ text: 'Copy 1' })
+  assert.equal(attempts, 1)
+  assert.ok(view.find({ text: /Split result unknown/ }))
+  assert.ok(view.find({ text: 'Acknowledge without retry' }))
+  assert.ok(view.find({ text: /ws-new-1234/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('a busy pane remains focusable without being added to the relaunch selection', async () => {
+  const status = sampleStatus()
+  status.panes[0].decision = 'pane_busy'
+  status.panes[0].reason = 'another agent is active in this pane'
+  const focused: string[] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.terminal.focus': ({ terminalId }) => { focused.push(terminalId); return { focused: true } }
+  } })
+  view = await mount(panel, { host })
+  await view.toggle({ type: 'Collapsible', label: 'Commands and reasons' })
+  await view.press({ text: 'Focus pane' })
+  assert.deepEqual(focused, ['term_1'])
+  assert.deepEqual(view.valueOf({ label: 'Next start decisions' }), ['ws::term_2'])
+  assert.deepEqual(view.errors, [])
+})
+
+test('changed clone commands can be reviewed separately before opening a new tab', async () => {
+  const state = sampleStatus()
+  let applied: string[] | undefined
+  const report = (selected?: string[]) => ({
+    sourceWorktreeId: 'ws', targetWorktreeId: 'other', planId: selected ? 'plan-2' : 'plan-1',
+    dryRun: true, totalToCreate: selected ? 1 : 0, applied: null,
+    warnings: selected ? [] : ['Launch decisions changed.'],
+    rows: [{
+      id: 'ws', sourceName: 'app', sourceWorktreeId: 'ws', tabCount: 1, paneCount: 1, agentCount: 0,
+      notes: ['term_2: ssh dev'], changedPanes: ['term_2'], ...(selected ? { selectedPanes: selected } : {}),
+      action: selected ? 'create' as const : 'unchanged' as const
+    }]
+  })
+  const host = mockHost({ requests: {
+    'revive.status': () => state,
+    'revive.clone.plan': ({ paneHandles }) => report(paneHandles),
+    'revive.clone.apply': ({ paneHandles, expectedPlanId }) => {
+      assert.equal(expectedPlanId, 'plan-2')
+      applied = paneHandles
+      return { status: state, report: { ...report(paneHandles), dryRun: false, applied: 1 } }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'clone')
+  await view.press({ text: 'Plan copy' })
+  await view.press({ text: 'Review term_2' })
+  assert.equal(applied, undefined)
+  await view.press({ text: 'Copy 1' })
+  assert.deepEqual(applied, ['term_2'])
+})
+
+test('pinning updates retention and disables deletion without changing the displayed snapshot', async () => {
+  const state = sampleStatus({ snapshotWarning: 'Latest snapshot is damaged. Reviewing a valid snapshot.' })
+  const pins: boolean[] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => state,
+    'revive.snapshot.pin': ({ snapshotId, pinned }) => {
+      assert.equal(snapshotId, 'snap-001')
+      pins.push(pinned)
+      state.latest!.pinned = pinned
+      state.snapshots[0].pinned = pinned
+      return { status: state, snapshotId, pinned }
+    }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /Latest snapshot is damaged/ }))
+  await view.press({ text: 'Pin snapshot' })
+  await view.press({ text: 'Refresh' })
+  assert.equal(Boolean(view.find({ text: 'Delete snapshot' })), false)
+  await view.press({ text: 'Unpin snapshot' })
+  assert.ok(view.find({ text: 'Delete snapshot' }))
+  assert.deepEqual(pins, [true, false])
+})
+
+test('comparing snapshots is read-only and clears the result on a change of history', async () => {
+  const old = sampleStatus()
+  const state = sampleStatus({
+    latest: { ...old.latest!, id: 'snap-002' },
+    snapshots: [{ ...old.snapshots[0], id: 'snap-002' }, ...old.snapshots]
+  })
+  const pairs: string[][] = []
+  const host = mockHost({ requests: {
+    'revive.status': (input) => input?.snapshotId === old.latest!.id ? { ...old, snapshots: state.snapshots } : state,
+    'revive.snapshot.diff': ({ fromId, toId }) => {
+      pairs.push([fromId, toId])
+      return {
+        fromId, toId, counts: { added: 0, removed: 0, changed: 1, unchanged: 1 },
+        panes: [{ worktreeId: 'ws', workspaceName: 'app', handle: 'term_1', change: 'changed', fields: ['cwd', 'command'] }],
+        workspaces: [], warnings: []
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.toggle({ type: 'Collapsible', label: 'Compare snapshots' })
+  await view.press({ text: 'Compare' })
+  assert.deepEqual(pairs, [['snap-001', 'snap-002']])
+  assert.ok(view.find({ text: /cwd, command/ }))
+  await view.select({ label: 'Snapshot history' }, 'snap-001')
+  assert.equal(view.find({ text: /cwd, command/ }), null)
+  assert.deepEqual(view.errors, [])
+})
+
+test('Setup runs local diagnostics on demand and displays remediation separately from installation', async () => {
+  let count = 0
+  const host = mockHost({ requests: {
+    'revive.status': () => sampleStatus(),
+    'revive.doctor': () => {
+      count += 1
+      return {
+        counts: { ok: 1, warning: 0, error: 1 },
+        checks: [
+          { id: 'node', level: 'ok' as const, message: 'Node ready' },
+          { id: 'journal', level: 'error' as const, message: 'Journal damaged', hint: 'Check the recovery record.' }
+        ]
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'setup')
+  assert.equal(count, 0)
+  await view.press({ text: 'Run diagnostics' })
+  assert.equal(count, 1)
+  assert.ok(view.find({ text: /Check the recovery record/ }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('acknowledged rows are marked for a deliberate manual retry and initially excluded from batch relaunch', async () => {
+  const status = sampleStatus()
+  status.panes[0].autoRestoreBlocked = true
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /1 of 2 eligible panes selected/ }))
+  assert.ok(view.find({ text: /Manual retry/ }))
+  await view.press({ text: 'Select all' })
+  assert.ok(view.find({ text: /2 of 2 eligible panes selected/ }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('workspace selectors distinguish projects with the same display name', async () => {
+  const status = sampleStatus()
+  status.workspaces.push({ ...status.workspaces[0], id: 'second', path: '/other-app' })
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'clone')
+  const tree = JSON.stringify(view.tree())
+  assert.ok(tree.includes('app · /app') && tree.includes('app · /other-app'))
+})

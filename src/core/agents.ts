@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { accessSync, constants, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
+import {
+  accessSync, closeSync, constants, existsSync, lstatSync, openSync,
+  readdirSync, readFileSync, readlinkSync, readSync, statSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type {
@@ -62,7 +66,7 @@ const ORCA_RESUME_AGENTS = new Set([
   'hermes'
 ])
 
-const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{6,128}$/
+const SESSION_ID_PATTERN = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{5,127}$/
 
 export function hasControlCharacters(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -80,7 +84,12 @@ export function shellQuote(value: string): string {
 }
 
 export function splitCommandLine(command: string): string[] {
-  const args: string[] = []
+  return parseCommandWords(command, false)[0]
+}
+
+function parseCommandWords(command: string, splitChains: boolean): string[][] {
+  let args: string[] = []
+  const commands = [args]
   let current = ''
   let quote: "'" | '"' | null = null
   let escaped = false
@@ -112,11 +121,16 @@ export function splitCommandLine(command: string): string[] {
       hasToken = true
       continue
     }
-    if (/\s/.test(ch)) {
+    const separator = splitChains && '|&;\n()'.includes(ch)
+    if (separator || /\s/.test(ch)) {
       if (hasToken) {
         args.push(current)
         current = ''
         hasToken = false
+      }
+      if (separator && args.length) {
+        args = []
+        commands.push(args)
       }
       continue
     }
@@ -124,7 +138,7 @@ export function splitCommandLine(command: string): string[] {
     hasToken = true
   }
   if (hasToken) args.push(current)
-  return args
+  return commands
 }
 
 export function normalizeAgentName(raw: string | null | undefined): string | null {
@@ -152,36 +166,113 @@ export function isRecognizedAgentExecutable(
   )
 }
 
-export function isValidSessionId(id: string | null | undefined): id is string {
-  if (!id) return false
-  const trimmed = id.trim()
-  return SESSION_ID_PATTERN.test(trimmed)
+export function isValidSessionId(id: unknown): id is string {
+  return typeof id === 'string' && SESSION_ID_PATTERN.test(id)
 }
 
-export function extractAgentSessionFromArgv(argv: string[]): { agent: string; sessionId: string } | null {
-  if (argv.length === 0) return null
-  let exeIndex = 0
-  let first = basename(argv[0]).toLowerCase()
-  if ((first === 'node' || first === 'bun' || first === 'npx' || first === 'env') && argv.length > 1) {
-    for (let i = 1; i < argv.length; i += 1) {
-      const token = argv[i]
-      if (token.startsWith('-') || token.includes('=')) continue
-      const candidate = normalizeAgentName(token)
-      if (candidate) {
-        exeIndex = i
-        first = candidate
+export function agentForExecutable(
+  executable?: string, launchers: AgentLauncherRule[] = [], envHints?: Record<string, string>
+): string | null {
+  if (!executable) return null
+  const name = normalizeAgentName(executable)
+  if (name || !envHints) return name
+  const matches = launchers.filter((rule) =>
+    basename(rule.executable) === basename(executable) &&
+    Object.keys(rule.match_env).length > 0 &&
+    Object.entries(rule.match_env).every(([key, value]) => envHints[key] === value)
+  )
+  return matches.length === 1 ? matches[0].agent : null
+}
+
+const LAUNCHER_VALUE_FLAGS = new Map<string, string[]>([
+  ['env', ['-u', '--unset', '-C', '--chdir']],
+  ['node', ['-r', '--require', '--import', '--loader']],
+  ['npx', ['-p', '--package', '--cache', '--registry']],
+  ['npm', ['-p', '--package', '--workspace', '-w']],
+  ['pnpm', ['--package']],
+  ['bun', ['--cwd', '--preload']],
+  ['bunx', ['-p', '--package']],
+  ['command', []],
+  ['exec', ['-a']]
+])
+
+// Follow known launch positions only. An incidental agent name in an ordinary
+// command's arguments (e.g. echo codex) must not change its meaning.
+export function agentInvocation(
+  argv: string[],
+  launchers: AgentLauncherRule[] = []
+): { executable: string; index: number } | null {
+  const assignment = /^[A-Za-z_][A-Za-z0-9_]*=/
+  let index = 0
+  let runner = ''
+  while (index < argv.length && assignment.test(argv[index])) index++
+  while (index < argv.length) {
+    const executable = argv[index]
+    if (isRecognizedAgentExecutable(executable, launchers)) return { executable, index }
+    const base = basename(executable).toLowerCase()
+    if (runner) {
+      const name = runner === 'node' || runner === 'bun'
+        ? base.replace(/\.[cm]?js$/, '')
+        : base.replace(/@[^@]+$/, '')
+      if (name !== base && normalizeAgentName(name)) return { executable: name, index }
+    }
+    const valueFlags = LAUNCHER_VALUE_FLAGS.get(base)
+    if (!valueFlags) break
+    runner = base
+    index++
+    if (runner === 'npm' || runner === 'pnpm') {
+      if (!['exec', 'dlx'].includes(argv[index])) break
+      index++
+    }
+    if (runner === 'bun' && ['x', 'run'].includes(argv[index])) index++
+    while (index < argv.length) {
+      const token = argv[index]
+      if (token === '--') {
+        index++
         break
       }
+      if (!token.startsWith('-') && !assignment.test(token)) break
+      index += valueFlags.includes(token) ? 2 : 1
     }
   }
+  return null
+}
 
-  const agent = normalizeAgentName(first)
+// Shell hooks see the whole line. Keep each command's arguments separate so a
+// later command cannot supply an earlier agent's session selector.
+export function agentCommand(
+  command: string | undefined, argv: string[] | undefined, launchers: AgentLauncherRule[] = []
+): { executable: string; argv: string[] } | null {
+  const commands = command && /[|&;\n()]/.test(command)
+    ? parseCommandWords(command, true)
+    : [argv ?? splitCommandLine(command ?? '')]
+  let found: { executable: string; argv: string[] } | null = null
+  for (const words of commands) {
+    const invocation = agentInvocation(words, launchers)
+    if (!invocation) continue
+    // Multiple launches on one line cannot establish one exact running session.
+    if (found) return { executable: found.executable, argv: [found.executable] }
+    found = { executable: invocation.executable, argv: words }
+  }
+  if (!found && argv && argv !== commands[0]) {
+    const invocation = agentInvocation(argv, launchers)
+    if (invocation) return { executable: invocation.executable, argv }
+  }
+  return found
+}
+
+export function extractAgentSessionFromArgv(
+  argv: string[], launchers: AgentLauncherRule[] = [], envHints?: Record<string, string>
+): { agent: string; sessionId: string } | null {
+  const invocation = agentInvocation(argv, launchers)
+  if (!invocation) return null
+  const agent = agentForExecutable(invocation.executable, launchers, envHints)
   if (!agent) return null
-
-  const rest = argv.slice(exeIndex + 1)
+  const rest = argv.slice(invocation.index + 1)
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]
+    if (token === '--') break
     if (token === 'resume' && isValidSessionId(rest[i + 1])) {
       return { agent, sessionId: rest[i + 1] }
     }
@@ -282,6 +373,44 @@ export function orcaResumeAgentId(agent: string): string {
   return agent === 'cursor-agent' ? 'cursor' : agent
 }
 
+const PROFILE_KEYS = new Map([
+  ['claude', 'CLAUDE_CONFIG_DIR'], ['codex', 'CODEX_HOME'],
+  ['pi', 'PI_CODING_AGENT_DIR'], ['omp', 'PI_CODING_AGENT_DIR'],
+  ['opencode', 'OPENCODE_CONFIG_DIR'], ['opencode2', 'OPENCODE_CONFIG_DIR'],
+  ['mimo-code', 'MIMOCODE_CONFIG_DIR']
+])
+
+const PROFILE_VARIABLES = new Set(PROFILE_KEYS.values())
+
+// A shell hook runs in the parent shell. Only collect known selectors before
+// the agent executable, never arbitrary arguments or the surrounding environment.
+export function agentProfileHints(
+  argv?: string[], launchers?: AgentLauncherRule[], inherited?: Record<string, string>
+): Record<string, string> | undefined {
+  if (!argv?.length) return inherited
+  const invocation = agentInvocation(argv, launchers)
+  if (!invocation?.index) return inherited
+  let hints = inherited
+  for (const word of argv.slice(0, invocation.index)) {
+    const eq = word.indexOf('=')
+    if (eq < 1 || !PROFILE_VARIABLES.has(word.slice(0, eq))) continue
+    hints = { ...hints, [word.slice(0, eq)]: word.slice(eq + 1) }
+  }
+  return hints
+}
+
+export function agentSessionKey(info: CapturedAgentInfo): string {
+  return JSON.stringify([
+    orcaResumeAgentId(info.agent), info.profileExplicit ? info.profileDir ?? info.launcherExecutable : null,
+    info.sessionId
+  ])
+}
+
+// Store an opaque identifier in the boot journal, not a profile path or a session ID.
+export function agentBootClaim(info: CapturedAgentInfo): string {
+  return 'session:' + createHash('sha256').update(agentSessionKey(info)).digest('hex')
+}
+
 function resolveInstalledExecutable(candidates: string[], envPath?: string): string | null {
   const pathEnv = envPath ?? process.env.PATH ?? ''
   const sep = process.platform === 'win32' ? ';' : ':'
@@ -323,8 +452,9 @@ export function buildAgentResumeCommand(
   }
 
   const cmd = args.map(shellQuote).join(' ')
-  if (info.profileDir && info.profileExplicit && info.agent === 'claude' && !info.launcherExecutable) {
-    return `CLAUDE_CONFIG_DIR=${shellQuote(info.profileDir)} ${cmd}`
+  const profileKey = PROFILE_KEYS.get(info.agent)
+  if (profileKey && info.profileDir && info.profileExplicit && !info.launcherExecutable) {
+    return `${profileKey}=${shellQuote(info.profileDir)} ${cmd}`
   }
   return cmd
 }
@@ -405,6 +535,76 @@ function encodeClaudeProjectDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, '-')
 }
 
+const MAX_CODEX_HEADER_BYTES = 256 * 1024
+type CodexSessionsByCwd = Map<string, { sessionId: string; time: number }[]>
+export type CodexSessionIndex = Map<string, CodexSessionsByCwd>
+
+// Parse only a complete first line. The final chunk can contain later records, which
+// must never be decoded, cached, or treated as session metadata.
+function readCodexHeader(path: string, chunk: Uint8Array): string | null {
+  const fd = openSync(path, 'r')
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let line = ''
+    let offset = 0
+    while (offset < MAX_CODEX_HEADER_BYTES) {
+      const size = readSync(fd, chunk, 0, Math.min(chunk.length, MAX_CODEX_HEADER_BYTES - offset), offset)
+      if (!size) return line + decoder.decode()
+      const bytes = chunk.subarray(0, size)
+      const newline = bytes.indexOf(10)
+      if (newline >= 0) return line + decoder.decode(bytes.subarray(0, newline))
+      line += decoder.decode(bytes, { stream: true })
+      offset += size
+    }
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function indexCodexSessions(root: string): CodexSessionsByCwd {
+  const byCwd: CodexSessionsByCwd = new Map()
+  const chunk = new Uint8Array(4096)
+  const walk = (dir: string, depth: number): void => {
+    let entries: string[]
+    try {
+      if (depth > 4 || !lstatSync(dir).isDirectory()) return
+      entries = readdirSync(dir)
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry)
+      try {
+        const st = lstatSync(full)
+        if (st.isDirectory()) {
+          walk(full, depth + 1)
+          continue
+        }
+        if (!st.isFile() || !entry.startsWith('rollout-') || !entry.endsWith('.jsonl')) continue
+        const header = readCodexHeader(full, chunk)
+        if (!header) continue
+        const meta = JSON.parse(header) as {
+          type?: string
+          timestamp?: string
+          payload?: { id?: string; timestamp?: string; cwd?: string }
+        }
+        if (meta.type !== undefined && meta.type !== 'session_meta') continue
+        const { id, cwd, timestamp } = meta.payload ?? {}
+        if (typeof cwd !== 'string' || !isValidSessionId(id)) continue
+        const ms = Date.parse(timestamp ?? meta.timestamp ?? '')
+        const sessions = byCwd.get(cwd) ?? []
+        sessions.push({ sessionId: id, time: Number.isFinite(ms) ? ms : st.birthtimeMs || st.mtimeMs })
+        byCwd.set(cwd, sessions)
+      } catch {
+        // Ignore malformed, disappearing, or unreadable metadata.
+      }
+    }
+  }
+  walk(root, 0)
+  return byCwd
+}
+
 export function findUniqueSessionFromFiles(
   agent: string,
   cwd: string,
@@ -412,6 +612,7 @@ export function findUniqueSessionFromFiles(
     homeDir?: string
     claudeConfigDir?: string
     codexHome?: string
+    codexIndex?: CodexSessionIndex
     piCodingAgentDir?: string
     pid?: number
     startedAtMs?: number
@@ -540,45 +741,14 @@ export function findUniqueSessionFromFiles(
     const startedAtMs = options.startedAtMs
     if (!startedAtMs) return null
     const sessionsRoot = join(codexHome, 'sessions')
-    if (!existsSync(sessionsRoot)) return null
-    const matched: string[] = []
-    const walk = (dir: string, depth: number): void => {
-      if (depth > 4 || matched.length > 1) return
-      let entries: string[]
-      try {
-        entries = readdirSync(dir)
-      } catch {
-        return
-      }
-      for (const entry of entries) {
-        const full = join(dir, entry)
-        try {
-          const st = statSync(full)
-          if (st.isDirectory()) {
-            walk(full, depth + 1)
-          } else if (entry.startsWith('rollout-') && entry.endsWith('.jsonl')) {
-            const firstLine = readFileSync(full, 'utf8').split('\n', 1)[0]
-            if (!firstLine) continue
-            const meta = JSON.parse(firstLine) as {
-              timestamp?: string
-              payload?: { id?: string; timestamp?: string; cwd?: string }
-            }
-            const rawTs = meta.payload?.timestamp ?? meta.timestamp
-            const parsedTs = rawTs ? Date.parse(rawTs) : NaN
-            const refMs = Number.isFinite(parsedTs) ? parsedTs : (st.birthtimeMs || st.mtimeMs)
-            if (Math.abs(refMs - startedAtMs) > windowMs) continue
-            if (meta.payload?.cwd === cwd && isValidSessionId(meta.payload.id)) {
-              matched.push(meta.payload.id)
-            }
-          }
-        } catch {
-          // Skip unreadable file.
-        }
-      }
+    let byCwd = options.codexIndex?.get(sessionsRoot)
+    if (!byCwd) {
+      byCwd = indexCodexSessions(sessionsRoot)
+      options.codexIndex?.set(sessionsRoot, byCwd)
     }
-    walk(sessionsRoot, 0)
-    if (matched.length === 1) {
-      return { sessionId: matched[0], profileDir: codexHome, profileExplicit }
+    const matched = byCwd.get(cwd)?.filter((entry) => Math.abs(entry.time - startedAtMs) <= windowMs)
+    if (matched?.length === 1) {
+      return { sessionId: matched[0].sessionId, profileDir: codexHome, profileExplicit }
     }
     return null
   }
@@ -607,33 +777,44 @@ export function resolveCapturedAgent(params: {
   }>
   launchers: AgentLauncherRule[]
   allowSessionFileLookup?: boolean
+  codexIndex?: CodexSessionIndex
   pid?: number
   startedAtMs?: number
   readOpenFiles?: (pid: number) => string[]
 }): CapturedAgentInfo | undefined {
-  const envHints = params.envHints ?? params.hook?.envHints
-  const argvHit = params.argv ? extractAgentSessionFromArgv(params.argv) : null
+  const envHints = agentProfileHints(params.argv, params.launchers, params.envHints ?? params.hook?.envHints)
+  const argvHit = params.argv ? extractAgentSessionFromArgv(params.argv, params.launchers, envHints) : null
   const identityAgent = normalizeAgentName(params.agentIdentity)
-  const exeAgent = normalizeAgentName(params.executable)
+  const exeAgent = agentForExecutable(params.executable, params.launchers, envHints)
   const hookAgent = normalizeAgentName(params.hook?.agent)
-  const obsAgent = normalizeAgentName(params.observed?.agent)
+  const currentAgent = argvHit?.agent ?? exeAgent ?? hookAgent ?? identityAgent
+  const observed = params.observed
+  const obsAgent = normalizeAgentName(observed?.agent)
+  const stale = observed?.cached || observed?.state === 'done'
+  const observedDuringProcess = observed && params.startedAtMs && observed.updatedAt >= params.startedAtMs
+  const useObservation = observed &&
+    (!observed.workspaceId || observed.workspaceId === params.worktreeId) &&
+    (!obsAgent || !currentAgent || obsAgent === currentAgent) &&
+    (!argvHit || observed.sessionId === argvHit.sessionId) &&
+    !(stale && (params.hook?.sessionId || (params.executable && !observedDuringProcess))) &&
+    (!observed.cached || (currentAgent && observedDuringProcess))
 
-  const agent = obsAgent ?? argvHit?.agent ?? hookAgent ?? identityAgent ?? exeAgent
+  const agent = (useObservation && obsAgent) || currentAgent
   if (!agent) return undefined
 
   let sessionId: string | undefined
   let source: CapturedAgentInfo['source'] | undefined
   let profileDir: string | undefined
   let profileExplicit: boolean | undefined
-  let title: string | undefined = params.observed?.title ?? undefined
+  let title: string | undefined = useObservation ? observed.title ?? undefined : undefined
 
-  if (isValidSessionId(params.observed?.sessionId)) {
-    sessionId = params.observed.sessionId
+  if (useObservation && isValidSessionId(observed.sessionId)) {
+    sessionId = observed.sessionId
     source = 'orca-live'
   } else if (argvHit && isValidSessionId(argvHit.sessionId)) {
     sessionId = argvHit.sessionId
     source = 'argv'
-  } else if (isValidSessionId(params.hook?.sessionId)) {
+  } else if ((!hookAgent || agent === hookAgent) && isValidSessionId(params.hook?.sessionId)) {
     sessionId = params.hook.sessionId
     source = 'hook'
   } else if (params.historySessions && params.historySessions.length > 0) {
@@ -655,6 +836,7 @@ export function resolveCapturedAgent(params: {
     const fileMatch = findUniqueSessionFromFiles(agent, params.cwd, {
       claudeConfigDir: envHints?.CLAUDE_CONFIG_DIR,
       codexHome: envHints?.CODEX_HOME,
+      codexIndex: params.codexIndex,
       piCodingAgentDir: envHints?.PI_CODING_AGENT_DIR,
       pid: params.pid,
       startedAtMs: params.startedAtMs,
@@ -671,9 +853,11 @@ export function resolveCapturedAgent(params: {
   if (!sessionId || !source) return undefined
 
   const launcher = matchAgentLauncher(agent, envHints, params.launchers)
-  if (launcher) {
+  const profileKey = PROFILE_KEYS.get(agent)
+  const explicitDir = profileKey ? envHints?.[profileKey] : undefined
+  if (launcher || explicitDir !== undefined) {
     profileExplicit = true
-    profileDir = envHints?.CLAUDE_CONFIG_DIR ?? envHints?.CODEX_HOME ?? envHints?.PI_CODING_AGENT_DIR ?? profileDir
+    profileDir = explicitDir ?? profileDir
   }
 
   return {

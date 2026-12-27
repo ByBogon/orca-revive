@@ -8,6 +8,7 @@ const BASE_CONFIG = {
   exists: true,
   source: 'file' as const,
   auto_save: true,
+  interval_seconds: 900,
   auto_restore: true,
   resume_agents: true,
   match_program_basename: true,
@@ -120,7 +121,7 @@ export default defineCheck({
       __check_fixture__: {
         status: {
           latest: {
-            id: 'snap-2026-12-27-001',
+            id: 'snap-2026-12-27-001', pinned: true,
             createdAt: new Date(NOW - 300_000).toISOString(),
             createdAtMs: NOW - 300_000,
             runtimeId: 'rt-check',
@@ -134,13 +135,22 @@ export default defineCheck({
           },
           snapshots: [
             {
-              id: 'snap-2026-12-27-001',
+              id: 'snap-2026-12-27-001', pinned: true,
               createdAt: new Date(NOW - 300_000).toISOString(),
               createdAtMs: NOW - 300_000,
               trigger: 'manual',
               paneCount: 3,
               commandPaneCount: 3,
               agentPaneCount: 1
+            },
+            {
+              id: 'snap-2026-12-26-000',
+              createdAt: new Date(NOW - 86_400_000).toISOString(),
+              createdAtMs: NOW - 86_400_000,
+              trigger: 'timer',
+              paneCount: 2,
+              commandPaneCount: 1,
+              agentPaneCount: 0
             }
           ],
           panes: READY_PANES,
@@ -193,11 +203,40 @@ export default defineCheck({
               state: 'partial',
               startedAt: new Date(NOW - 120_000).toISOString(),
               runtimeId: 'rt-check',
-              targets: []
+              targets: [
+                { targetKey: 'repo::/projects/app::term_1', handle: 'term_1', worktreeId: 'repo::/projects/app',
+                  status: 'sent', updatedAt: new Date(NOW - 119_000).toISOString() },
+                { targetKey: 'repo::/projects/app::term_2', handle: 'term_2', worktreeId: 'repo::/projects/app',
+                  status: 'failed', updatedAt: new Date(NOW - 118_000).toISOString() }
+              ]
             },
             acknowledgedCount: 0
           },
           config: BASE_CONFIG,
+          install: BASE_INSTALL,
+          spaces: [],
+          workspaces: BASE_WORKSPACES,
+          runtimeId: 'rt-check',
+          lockBusy: false
+        }
+      } as unknown as JsonValue
+    }
+  },
+  setupDiagnostics: {
+    theme: 'dark',
+    persisted: { plugin: { activeTab: 'setup' } },
+    storage: {
+      __check_fixture__: {
+        status: {
+          latest: null,
+          snapshots: [],
+          panes: [],
+          snapshotWarning: 'Latest snapshot is damaged. Automatic actions are paused.',
+          recovery: { pending: null, acknowledgedCount: 0 },
+          config: {
+            ...BASE_CONFIG, auto_restore: false, allowed_programs: [],
+            fileKeys: ['auto_restore', 'allowed_programs'], settingsKeys: ['auto_save']
+          },
           install: BASE_INSTALL,
           spaces: [],
           workspaces: BASE_WORKSPACES,

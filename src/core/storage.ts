@@ -8,11 +8,12 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync
 } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { parentDir, sanitizeSlug, type RevivePaths } from './paths'
+import { parentDir, sanitizeSlug, spaceNameKey, spaceSlug, type RevivePaths } from './paths'
 import type {
   JournalTargetOutcome,
   LockBusyResponse,
@@ -23,7 +24,9 @@ import type {
   PendingRecovery,
   RecoveryJournal,
   RestoreMode,
-  ReviveSnapshot
+  ReviveSnapshot,
+  SavedWorkspaceRecord,
+  VisualLayoutNode
 } from './types'
 
 export class RecoveryPendingError extends Error {
@@ -79,11 +82,9 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export async function withOperationLock<T>(
-  paths: RevivePaths,
-  operation: string,
-  fn: () => Promise<T> | T
-): Promise<{ locked: true; value: T } | { locked: false; busy: LockBusyResponse }> {
+type LockResult<T> = { locked: true; value: T } | { locked: false; busy: LockBusyResponse }
+
+function acquireOperationLock(paths: RevivePaths, operation: string): LockResult<() => void> {
   ensureDir(paths.stateDir)
   const holder: LockHolder = {
     pid: process.pid,
@@ -110,7 +111,14 @@ export async function withOperationLock<T>(
       try {
         existing = JSON.parse(readFileSync(paths.lockFile, 'utf8')) as LockHolder
       } catch {
-        existing = null
+        // A concurrent writer can be between exclusive creation and its first write.
+        try {
+          if (Date.now() - statSync(paths.lockFile).mtimeMs < 30_000) {
+            return { locked: false, busy: { status: 'operation_in_progress' } }
+          }
+        } catch {
+          continue
+        }
       }
       if (existing && isProcessAlive(existing.pid)) {
         return {
@@ -137,15 +145,37 @@ export async function withOperationLock<T>(
     }
   }
 
-  try {
-    const value = await fn()
-    return { locked: true, value }
-  } finally {
+  const release = () => {
     try {
       unlinkSync(paths.lockFile)
     } catch {
       // Ignore cleanup errors after release.
     }
+  }
+  return { locked: true, value: release }
+}
+
+export function withOperationLockSync<T>(paths: RevivePaths, operation: string, fn: () => T): LockResult<T> {
+  const lock = acquireOperationLock(paths, operation)
+  if (!lock.locked) return lock
+  try {
+    return { locked: true, value: fn() }
+  } finally {
+    lock.value()
+  }
+}
+
+export async function withOperationLock<T>(
+  paths: RevivePaths,
+  operation: string,
+  fn: () => Promise<T> | T
+): Promise<LockResult<T>> {
+  const lock = acquireOperationLock(paths, operation)
+  if (!lock.locked) return lock
+  try {
+    return { locked: true, value: await fn() }
+  } finally {
+    lock.value()
   }
 }
 
@@ -159,132 +189,247 @@ export function isLockHeld(paths: RevivePaths): boolean {
   }
 }
 
-export function saveSnapshot(paths: RevivePaths, snapshot: ReviveSnapshot, retention: number): string {
-  ensureDir(paths.snapshotsDir)
-  const filePath = join(paths.snapshotsDir, `${snapshot.id}.json`)
-  atomicWriteJson(filePath, snapshot)
+type SnapshotFile = { filePath: string; snapshot: ReviveSnapshot }
+
+export function localSnapshotId(selector: string): string {
+  const trimmed = selector.trim()
+  const id = trimmed.endsWith('.json') ? trimmed.slice(0, -5) : trimmed
+  if (!id || id.includes('..') || id === '.' || !/^[A-Za-z0-9._-]+$/.test(id)) {
+    throw new Error('Invalid snapshot ID. Use an ID from orca-revive list.')
+  }
+  return id
+}
+
+function validLayout(node: VisualLayoutNode): boolean {
+  if (!node) return false
+  if (node.type === 'group') return Array.isArray(node.tabs) && node.tabs.every((tab) => tab && validLayout(tab.panes))
+  if (node.type === 'split') {
+    return (node.direction === 'horizontal' || node.direction === 'vertical') &&
+      validLayout(node.first) && validLayout(node.second)
+  }
+  return node.type === 'terminal' && (node.handle == null || typeof node.handle === 'string')
+}
+
+function validWorkspace(ws: SavedWorkspaceRecord): boolean {
+  if (!ws || typeof ws.worktreeId !== 'string' || !ws.worktreeId || typeof ws.worktreePath !== 'string' ||
+      typeof ws.name !== 'string' || (ws.branch != null && typeof ws.branch !== 'string') ||
+      (ws.layout != null && !validLayout(ws.layout)) || !Array.isArray(ws.panes)) return false
+  const handles = new Set<string>()
+  for (const pane of ws.panes) {
+    if (!pane || typeof pane.handle !== 'string' || !pane.handle || handles.has(pane.handle) ||
+        pane.worktreeId !== ws.worktreeId || typeof pane.cwd !== 'string' || typeof pane.isIdleShell !== 'boolean' ||
+        [pane.command, pane.executable, pane.ptyId, pane.tabId, pane.leafId].some((field) => field != null && typeof field !== 'string') ||
+        (pane.argv != null && (!Array.isArray(pane.argv) || pane.argv.some((arg) => typeof arg !== 'string'))) ||
+        (pane.autoRestoreBlocked !== undefined && typeof pane.autoRestoreBlocked !== 'boolean')) return false
+    const agent = pane.agent
+    if (agent != null && (typeof agent.agent !== 'string' || typeof agent.sessionId !== 'string' ||
+        (agent.launcherExecutable != null && typeof agent.launcherExecutable !== 'string') ||
+        (agent.profileDir != null && typeof agent.profileDir !== 'string') ||
+        (agent.profileExplicit != null && typeof agent.profileExplicit !== 'boolean'))) return false
+    handles.add(pane.handle)
+  }
+  return true
+}
+
+function readSnapshot(filePath: string, expectedId?: string): ReviveSnapshot {
+  let snap: ReviveSnapshot | null
+  try {
+    snap = readJsonIfExists<ReviveSnapshot>(filePath)
+  } catch {
+    throw new Error('Snapshot is unreadable or contains invalid JSON.')
+  }
+  return validateSnapshot(snap, expectedId)
+}
+
+function validateSnapshot(snap: ReviveSnapshot | null, expectedId?: string): ReviveSnapshot {
+  if (!snap || snap.schemaVersion !== 1 || typeof snap.id !== 'string' || !snap.id ||
+      (expectedId !== undefined && snap.id !== expectedId) ||
+      typeof snap.runtimeId !== 'string' || typeof snap.createdAt !== 'string' ||
+      !Number.isFinite(snap.createdAtMs) || !['manual', 'timer', 'hook', 'autosave'].includes(snap.trigger) ||
+      (snap.pinned !== undefined && typeof snap.pinned !== 'boolean') ||
+      !Array.isArray(snap.workspaces) || !snap.summary ||
+      ![snap.summary.workspaceCount, snap.summary.paneCount, snap.summary.commandPaneCount, snap.summary.agentPaneCount]
+        .every((count) => Number.isSafeInteger(count) && count >= 0)) {
+    throw new Error('Snapshot metadata is invalid.')
+  }
+  const keys = new Set<string>()
+  const workspaces = new Set<string>()
+  for (const ws of snap.workspaces) {
+    if (!validWorkspace(ws) || workspaces.has(ws.worktreeId)) throw new Error('Invalid workspace in snapshot.')
+    workspaces.add(ws.worktreeId)
+    for (const pane of ws.panes) {
+      const key = ws.worktreeId + '::' + pane.handle
+      if (keys.has(key)) throw new Error('Duplicate pane in snapshot.')
+      keys.add(key)
+    }
+  }
+  if (snap.summary.paneCount !== keys.size || snap.summary.workspaceCount !== workspaces.size) {
+    throw new Error('Snapshot counts do not match its contents.')
+  }
+  return snap
+}
+
+function writeLatest(paths: RevivePaths, { filePath, snapshot }: SnapshotFile) {
   atomicWriteJson(paths.latestFile, {
-    id: snapshot.id,
-    filePath,
-    createdAt: snapshot.createdAt,
-    createdAtMs: snapshot.createdAtMs
+    id: snapshot.id, filePath, createdAt: snapshot.createdAt, createdAtMs: snapshot.createdAtMs
   })
+}
+
+export function saveSnapshot(paths: RevivePaths, snapshot: ReviveSnapshot, retention: number): string {
+  validateSnapshot(snapshot, localSnapshotId(snapshot.id))
+  const filePath = join(paths.snapshotsDir, snapshot.id + '.json')
+  atomicWriteJson(filePath, snapshot)
+  writeLatest(paths, { filePath, snapshot })
   pruneSnapshots(paths, Math.max(1, retention))
   return filePath
 }
 
-export function listSnapshots(paths: RevivePaths): Array<{ filePath: string; snapshot: ReviveSnapshot }> {
+function latestId(paths: RevivePaths): string | null {
+  const pointer = readJsonIfExists<{ id?: string }>(paths.latestFile)
+  if (!pointer && !existsSync(paths.latestFile)) return null
+  if (!pointer?.id || localSnapshotId(pointer.id) !== pointer.id) throw new Error('Invalid latest snapshot reference.')
+  return pointer.id
+}
+
+export function listSnapshots(paths: RevivePaths): SnapshotFile[] {
   if (!existsSync(paths.snapshotsDir)) return []
-  const files = readdirSync(paths.snapshotsDir).filter((name) => name.endsWith('.json'))
-  const items: Array<{ filePath: string; snapshot: ReviveSnapshot }> = []
-  for (const name of files) {
+  const items: SnapshotFile[] = []
+  for (const name of readdirSync(paths.snapshotsDir)) {
+    if (!name.endsWith('.json')) continue
     const filePath = join(paths.snapshotsDir, name)
     try {
-      const snap = readJsonIfExists<ReviveSnapshot>(filePath)
-      if (snap && snap.schemaVersion === 1 && Array.isArray(snap.workspaces)) {
-        items.push({ filePath, snapshot: snap })
-      }
+      const id = localSnapshotId(name)
+      if (name === id + '.json') items.push({ filePath, snapshot: readSnapshot(filePath, id) })
     } catch {
-      // Skip corrupted snapshot files during listing.
+      // Keep damaged files intact. Only validated records can be listed, pruned or executed.
     }
   }
-  items.sort((a, b) => b.snapshot.createdAtMs - a.snapshot.createdAtMs || b.snapshot.id.localeCompare(a.snapshot.id))
+  let current: string | null = null
+  try { current = latestId(paths) } catch { /* Inspection reports a damaged pointer separately. */ }
+  items.sort((a, b) => Number(b.snapshot.id === current) - Number(a.snapshot.id === current) ||
+    b.snapshot.createdAtMs - a.snapshot.createdAtMs || b.snapshot.id.localeCompare(a.snapshot.id))
   return items
 }
 
+// Only inspection may fall back to a different record. Hooks, timers and untargeted
+// restores must never use an older set of commands because the current one is damaged.
 export function loadLatestSnapshot(paths: RevivePaths): ReviveSnapshot | null {
-  const pointer = readJsonIfExists<{ id?: string; filePath?: string }>(paths.latestFile)
-  if (pointer?.id) {
-    const candidate = join(paths.snapshotsDir, `${pointer.id}.json`)
-    const snap = readJsonIfExists<ReviveSnapshot>(candidate)
-    if (snap && snap.schemaVersion === 1) return snap
+  try {
+    const id = latestId(paths)
+    if (id) return readSnapshot(join(paths.snapshotsDir, id + '.json'), id)
+    if (!existsSync(paths.snapshotsDir) || !readdirSync(paths.snapshotsDir).some((name) => name.endsWith('.json'))) {
+      return null
+    }
+  } catch {
+    // Report a stable diagnostic without including any fragment of the saved JSON.
   }
-  const all = listSnapshots(paths)
-  return all[0]?.snapshot ?? null
+  throw new Error('Latest snapshot or its reference is missing or damaged. Automatic actions are paused. Save a new snapshot or explicitly select a valid ID.')
+}
+
+export function inspectLatestSnapshot(paths: RevivePaths, items?: SnapshotFile[]): {
+  snapshot: ReviveSnapshot | null; warning?: string
+} {
+  try {
+    return { snapshot: loadLatestSnapshot(paths) }
+  } catch (err) {
+    const snapshot = (items ?? listSnapshots(paths))[0]?.snapshot ?? null
+    return { snapshot, warning: (err as Error).message }
+  }
+}
+
+export function retainedSnapshot(paths: RevivePaths, selector: string): ReviveSnapshot | null {
+  const id = localSnapshotId(selector)
+  const filePath = join(paths.snapshotsDir, id + '.json')
+  return existsSync(filePath) ? readSnapshot(filePath, id) : null
 }
 
 export function loadSnapshotBySelector(paths: RevivePaths, selector?: string): ReviveSnapshot | null {
-  if (!selector) return loadLatestSnapshot(paths)
-  if (isAbsolute(selector) && existsSync(selector)) {
-    return readJsonIfExists<ReviveSnapshot>(selector)
+  if (selector === undefined) return loadLatestSnapshot(paths)
+  if (!isAbsolute(selector) && !selector.includes('/') && !selector.includes('\\')) {
+    const local = retainedSnapshot(paths, selector)
+    if (local) return local
   }
-  const byId = join(paths.snapshotsDir, selector.endsWith('.json') ? selector : `${selector}.json`)
-  if (existsSync(byId)) {
-    return readJsonIfExists<ReviveSnapshot>(byId)
-  }
-  if (existsSync(selector)) {
-    return readJsonIfExists<ReviveSnapshot>(selector)
-  }
-  return null
+  return existsSync(selector) ? readSnapshot(selector) : null
 }
 
 export function pruneSnapshots(paths: RevivePaths, retention: number): number {
-  const all = listSnapshots(paths)
+  const unpinned = listSnapshots(paths).filter(({ snapshot }) => !snapshot.pinned)
   let removed = 0
-  for (let i = retention; i < all.length; i += 1) {
+  for (const item of unpinned.slice(Math.max(1, retention))) {
     try {
-      unlinkSync(all[i].filePath)
+      unlinkSync(item.filePath)
       removed += 1
     } catch {
-      // Ignore already deleted file.
+      // Ignore already deleted files.
     }
   }
   return removed
 }
 
+export function setSnapshotPinned(paths: RevivePaths, selector: string, pinned: boolean) {
+  const snapshot = retainedSnapshot(paths, selector)
+  if (!snapshot) throw new Error('Snapshot not found. Refresh the history.')
+  if (typeof pinned !== 'boolean') throw new Error('Expected a boolean pin state.')
+  if (Boolean(snapshot.pinned) !== pinned) {
+    atomicWriteJson(join(paths.snapshotsDir, snapshot.id + '.json'), { ...snapshot, pinned })
+  }
+  return { snapshotId: snapshot.id, pinned }
+}
+
+export function inspectSnapshotDeletion(paths: RevivePaths, selector: string) {
+  const id = localSnapshotId(selector)
+  const snapshot = retainedSnapshot(paths, id)
+  return { id, dryRun: true, deleted: false, pinned: Boolean(snapshot?.pinned), wouldDelete: Boolean(snapshot && !snapshot.pinned) }
+}
+
 export function deleteSnapshot(
-  paths: RevivePaths,
-  selector: string
+  paths: RevivePaths, selector: string
 ): { deleted: boolean; deletedId: string | null; nextLatestId: string | null } {
-  const trimmed = selector.trim()
-  const id = trimmed.endsWith('.json') ? trimmed.slice(0, -'.json'.length) : trimmed
-  if (!id || id === '.' || id === '..' || id.includes('..') || !/^[A-Za-z0-9._-]+$/.test(id)) {
-    throw new Error(`Invalid snapshot ID: "${selector}"`)
+  const { id, wouldDelete, pinned } = inspectSnapshotDeletion(paths, selector)
+  if (pinned) throw new Error('Unpin the snapshot before deleting it.')
+  const current = inspectLatestSnapshot(paths)
+  if (!wouldDelete) return { deleted: false, deletedId: null, nextLatestId: current.snapshot?.id ?? null }
+  unlinkSync(join(paths.snapshotsDir, id + '.json'))
+  const next = listSnapshots(paths)[0]
+  if (!current.warning && current.snapshot?.id === id) {
+    if (next) writeLatest(paths, next)
+    else if (existsSync(paths.latestFile)) unlinkSync(paths.latestFile)
   }
-  const targetPath = join(paths.snapshotsDir, `${id}.json`)
-  if (!existsSync(targetPath)) {
-    return {
-      deleted: false,
-      deletedId: null,
-      nextLatestId: loadLatestSnapshot(paths)?.id ?? null
-    }
-  }
-  unlinkSync(targetPath)
-  const remaining = listSnapshots(paths)
-  if (remaining.length > 0) {
-    const next = remaining[0]
-    atomicWriteJson(paths.latestFile, {
-      id: next.snapshot.id,
-      filePath: next.filePath,
-      createdAt: next.snapshot.createdAt,
-      createdAtMs: next.snapshot.createdAtMs
-    })
-    return { deleted: true, deletedId: id, nextLatestId: next.snapshot.id }
-  }
-  try {
-    if (existsSync(paths.latestFile)) unlinkSync(paths.latestFile)
-  } catch {
-    // Ignore missing latest pointer file.
-  }
-  return { deleted: true, deletedId: id, nextLatestId: null }
+  return { deleted: true, deletedId: id, nextLatestId: next?.snapshot.id ?? null }
+}
+
+function validPending(pending: PendingRecovery): boolean {
+  return Boolean(pending && typeof pending.generation === 'string' && pending.generation &&
+    typeof pending.runtimeId === 'string' && typeof pending.startedAt === 'string' &&
+    ['rehydrate', 'restore', 'recreate', 'clone', 'space-open', 'hook-rehydrate'].includes(pending.mode) &&
+    ['in_progress', 'partial', 'interrupted'].includes(pending.state) &&
+    Array.isArray(pending.targets) && pending.targets.every((target) =>
+      target && typeof target.targetKey === 'string' && typeof target.worktreeId === 'string' &&
+      ['planned', 'sent', 'created', 'skipped', 'failed'].includes(target.status)))
 }
 
 export function loadJournal(paths: RevivePaths): RecoveryJournal {
-  const existing = readJsonIfExists<RecoveryJournal>(paths.journalFile)
-  if (existing && existing.schemaVersion === 1) {
-    return {
-      schemaVersion: 1,
-      pending: existing.pending ?? null,
-      claims: existing.claims ?? {},
-      acknowledgedHistory: Array.isArray(existing.acknowledgedHistory) ? existing.acknowledgedHistory : []
+  if (!existsSync(paths.journalFile)) {
+    return { schemaVersion: 1, pending: null, claims: {}, acknowledgedHistory: [] }
+  }
+  try {
+    const existing = readJsonIfExists<RecoveryJournal>(paths.journalFile)
+    if (existing?.schemaVersion === 1 && (existing.pending === null || validPending(existing.pending)) &&
+        (existing.claims === undefined || (existing.claims && typeof existing.claims === 'object' &&
+          !Array.isArray(existing.claims) && Object.values(existing.claims).every((item) =>
+            item?.panes && typeof item.panes === 'object' && !Array.isArray(item.panes)))) &&
+        (existing.acknowledgedHistory === undefined || (Array.isArray(existing.acknowledgedHistory) &&
+          existing.acknowledgedHistory.every((entry) => entry && typeof entry.generation === 'string' &&
+            (entry.targetKeys === undefined || Array.isArray(entry.targetKeys)))))) {
+      return {
+        schemaVersion: 1, pending: existing.pending, claims: existing.claims ?? {},
+        acknowledgedHistory: existing.acknowledgedHistory ?? []
+      }
     }
+  } catch {
+    // A broken journal cannot safely establish that there is no outstanding operation.
   }
-  return {
-    schemaVersion: 1,
-    pending: null,
-    claims: {},
-    acknowledgedHistory: []
-  }
+  throw new Error('Recovery journal is invalid or unreadable. Preserve journal.json and inspect it before continuing.')
 }
 
 export function generateGenerationId(): string {
@@ -296,7 +441,7 @@ export function beginMutation(
   paths: RevivePaths,
   mode: PendingRecovery['mode'],
   runtimeId: string,
-  targets: Array<{ targetKey: string; handle?: string; worktreeId: string; command?: string }>,
+  targets: Array<Pick<JournalTargetOutcome, 'targetKey' | 'handle' | 'ptyId' | 'worktreeId' | 'command'>>,
   snapshotId?: string
 ): PendingRecovery {
   const journal = loadJournal(paths)
@@ -314,6 +459,7 @@ export function beginMutation(
     targets: targets.map((t) => ({
       targetKey: t.targetKey,
       handle: t.handle,
+      ptyId: t.ptyId,
       worktreeId: t.worktreeId,
       command: t.command,
       status: 'planned',
@@ -330,15 +476,25 @@ export function recordTargetProgress(
   generation: string,
   targetKey: string,
   status: JournalTargetOutcome['status'],
-  detail?: string
+  detail?: string,
+  progress: { claim?: string; agentClaim?: string; worktreeId?: string } = {}
 ): void {
   const journal = loadJournal(paths)
-  if (!journal.pending || journal.pending.generation !== generation) return
+  if (!journal.pending || journal.pending.generation !== generation) throw new Error('Recovery generation changed')
   const target = journal.pending.targets.find((item) => item.targetKey === targetKey)
-  if (!target) return
+  if (!target) throw new Error('Recovery target missing')
   target.status = status
   target.detail = detail
+  if (progress.worktreeId) target.worktreeId = progress.worktreeId
   target.updatedAt = new Date().toISOString()
+  if (status === 'sent' && progress.claim) {
+    // Commit both identities in the same write as the send outcome, even if a later send fails.
+    const panes = claimsFor(journal, journal.pending.runtimeId)
+    if (target.handle) panes[target.handle] = progress.claim
+    if (target.ptyId) panes[target.ptyId] = progress.claim
+    if (progress.agentClaim) panes[progress.agentClaim] = progress.claim
+    pruneJournal(journal, journal.pending.runtimeId)
+  }
   if (status === 'failed') {
     journal.pending.state = 'partial'
   }
@@ -374,6 +530,11 @@ export function pruneJournal(journal: RecoveryJournal, keepRuntimeId?: string): 
   }
 }
 
+function claimsFor(journal: RecoveryJournal, runtimeId: string): Record<string, string> {
+  journal.claims[runtimeId] ??= { claimedAt: new Date().toISOString(), panes: {} }
+  return journal.claims[runtimeId].panes
+}
+
 export function completeMutation(
   paths: RevivePaths,
   generation: string,
@@ -389,31 +550,21 @@ export function completeMutation(
     return
   }
   journal.pending = null
-  if (Object.keys(claimedPaneKeys).length > 0 || journal.claims[runtimeId]) {
-    const existing = journal.claims[runtimeId] ?? {
-      claimedAt: new Date().toISOString(),
-      panes: {}
-    }
-    journal.claims[runtimeId] = {
-      claimedAt: existing.claimedAt,
-      panes: {
-        ...existing.panes,
-        ...claimedPaneKeys
-      }
-    }
+  for (const [key, decision] of Object.entries(claimedPaneKeys)) {
+    claimsFor(journal, runtimeId)[key] ??= decision
   }
   pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
 }
 
-export function markBootPaneClaimed(paths: RevivePaths, runtimeId: string, paneKey: string, decision: string): void {
+export function markBootPaneClaimed(
+  paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, agentClaim?: string
+): void {
   const journal = loadJournal(paths)
-  const existing = journal.claims[runtimeId] ?? {
-    claimedAt: new Date().toISOString(),
-    panes: {}
-  }
-  existing.panes[paneKey] = decision
-  journal.claims[runtimeId] = existing
+  const panes = claimsFor(journal, runtimeId)
+  panes[paneKey] = decision
+  if (ptyId) panes[ptyId] = decision
+  if (agentClaim) panes[agentClaim] = decision
   pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
 }
@@ -421,6 +572,12 @@ export function markBootPaneClaimed(paths: RevivePaths, runtimeId: string, paneK
 export function isBootPaneClaimed(paths: RevivePaths, runtimeId: string, paneKey: string): boolean {
   const journal = loadJournal(paths)
   return Boolean(journal.claims[runtimeId]?.panes[paneKey])
+}
+
+export function acknowledgedPaneKeys(journal: RecoveryJournal, snapshotId: string): Set<string> {
+  return new Set(journal.acknowledgedHistory.flatMap((entry) =>
+    entry.snapshotId === snapshotId ? entry.targetKeys ?? [] : []
+  ))
 }
 
 export function acknowledgeRecovery(paths: RevivePaths, generation: string): RecoveryJournal {
@@ -433,35 +590,69 @@ export function acknowledgeRecovery(paths: RevivePaths, generation: string): Rec
       `Pending recovery generation mismatch: expected "${journal.pending.generation}", got "${generation}".`
     )
   }
+  const { runtimeId, mode, targets, snapshotId } = journal.pending
   journal.acknowledgedHistory.push({
     generation: journal.pending.generation,
     mode: journal.pending.mode,
     state: journal.pending.state,
     startedAt: journal.pending.startedAt,
     acknowledgedAt: new Date().toISOString(),
-    targetCount: journal.pending.targets.length
+    targetCount: targets.length,
+    ...(snapshotId ? { snapshotId, targetKeys: targets.map((target) => target.targetKey) } : {})
   })
+  if (mode === 'rehydrate' || mode === 'restore' || mode === 'hook-rehydrate') {
+    // Acknowledgement releases the journal, never authorizes an automatic retry.
+    for (const target of targets) {
+      const panes = claimsFor(journal, runtimeId)
+      if (target.handle) panes[target.handle] ??= 'acknowledged'
+      if (target.ptyId) panes[target.ptyId] ??= 'acknowledged'
+    }
+  }
   journal.pending = null
-  pruneJournal(journal)
+  pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
   return journal
 }
 
-export function saveNamedSpace(paths: RevivePaths, space: NamedSpace): string {
-  ensureDir(paths.spacesDir)
-  const slug = sanitizeSlug(space.name)
-  const normalized: NamedSpace = { ...space, slug }
+function validSpace(space: NamedSpace | null): space is NamedSpace {
+  return Boolean(space && space.schemaVersion === 1 && typeof space.name === 'string' &&
+    typeof space.slug === 'string' && Number.isFinite(space.savedAtMs) && validWorkspace(space.workspace))
+}
+
+function locateSpace(paths: RevivePaths, name: string) {
+  const slug = spaceSlug(name)
   const filePath = join(paths.spacesDir, `${slug}.json`)
-  atomicWriteJson(filePath, normalized, true)
+  const read = (path: string) => {
+    const data = readJsonIfExists<NamedSpace>(path)
+    if (!validSpace(data)) {
+      throw new Error('Invalid saved space. Check the file before modifying it.')
+    }
+    return spaceNameKey(data.name) === spaceNameKey(name) ? data : null
+  }
+  if (existsSync(filePath)) return { filePath, slug, data: read(filePath) }
+  // v1 generated ASCII-only slugs. Never use an old file for a different display name.
+  let legacy: string | undefined
+  try { legacy = sanitizeSlug(name) } catch { /* No previous ASCII representation. */ }
+  if (legacy && legacy !== slug) {
+    const path = join(paths.spacesDir, `${legacy}.json`)
+    if (existsSync(path)) {
+      const data = read(path)
+      if (data) return { filePath: path, slug: legacy, data }
+    }
+  }
+  return { filePath, slug, data: null }
+}
+
+export function saveNamedSpace(paths: RevivePaths, space: NamedSpace): string {
+  if (!validSpace(space)) throw new Error('Invalid named space or workspace.')
+  const { filePath, slug, data } = locateSpace(paths, space.name)
+  if (!data && existsSync(filePath)) throw new Error('A different space uses this filename. Choose a different name.')
+  atomicWriteJson(filePath, { ...space, slug }, true)
   return filePath
 }
 
 export function loadNamedSpace(paths: RevivePaths, name: string): NamedSpace | null {
-  const slug = sanitizeSlug(name)
-  const filePath = join(paths.spacesDir, `${slug}.json`)
-  const data = readJsonIfExists<NamedSpace>(filePath)
-  if (!data || data.schemaVersion !== 1) return null
-  return data
+  return locateSpace(paths, name).data
 }
 
 export function listNamedSpaces(paths: RevivePaths): NamedSpace[] {
@@ -471,7 +662,7 @@ export function listNamedSpaces(paths: RevivePaths): NamedSpace[] {
   for (const name of files) {
     try {
       const space = readJsonIfExists<NamedSpace>(join(paths.spacesDir, name))
-      if (space && space.schemaVersion === 1) spaces.push(space)
+      if (validSpace(space)) spaces.push(space)
     } catch {
       // Ignore unreadable space file.
     }
@@ -481,19 +672,28 @@ export function listNamedSpaces(paths: RevivePaths): NamedSpace[] {
 }
 
 export function deleteNamedSpace(paths: RevivePaths, name: string): boolean {
-  const slug = sanitizeSlug(name)
-  const filePath = join(paths.spacesDir, `${slug}.json`)
-  if (!existsSync(filePath)) return false
+  const { filePath, data } = locateSpace(paths, name)
+  if (!data) return false
   unlinkSync(filePath)
   return true
 }
 
 export function loadMigrationLedger(paths: RevivePaths): MigrationLedger {
-  const existing = readJsonIfExists<MigrationLedger>(paths.migratedFile)
-  if (existing && existing.schemaVersion === 1 && existing.entries) {
-    return existing
+  if (!existsSync(paths.migratedFile)) return { schemaVersion: 1, entries: {} }
+  try {
+    const ledger = readJsonIfExists<MigrationLedger>(paths.migratedFile)
+    if (ledger?.schemaVersion === 1 && ledger.entries && typeof ledger.entries === 'object' && !Array.isArray(ledger.entries) &&
+        Object.entries(ledger.entries).every(([key, entry]) =>
+          entry?.sourceKey === key && typeof entry.fingerprint === 'string' && typeof entry.sourceWorktreeId === 'string' &&
+          typeof entry.targetWorktreeId === 'string' && typeof entry.targetName === 'string' &&
+          (entry.launchFingerprints === undefined || (Array.isArray(entry.launchFingerprints) &&
+            entry.launchFingerprints.every((item) => item === null || typeof item === 'string'))))) {
+      return ledger
+    }
+  } catch {
+    // An unreadable ledger is not evidence that this destination was never copied.
   }
-  return { schemaVersion: 1, entries: {} }
+  throw new Error('Migration ledger is invalid or unreadable. Inspect migrated.json before copying.')
 }
 
 export function saveMigrationLedger(paths: RevivePaths, ledger: MigrationLedger): void {

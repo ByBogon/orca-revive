@@ -69,6 +69,8 @@ export type SavedPaneRecord = {
   agent?: CapturedAgentInfo
   capturedAt: string
   retainedFromPrevious?: boolean
+  /** Automatic captures may inherit an acknowledged, unresolved recovery. */
+  autoRestoreBlocked?: boolean
 }
 
 export type VisualLayoutNode =
@@ -123,6 +125,7 @@ export type SnapshotSummary = {
 }
 
 export type ReviveSnapshot = {
+  pinned?: boolean
   schemaVersion: 1
   id: string
   createdAt: string
@@ -152,6 +155,7 @@ export type PaneRestoreDecision =
   | 'nothing_to_relaunch'
 
 export type PanePreviewRow = {
+  autoRestoreBlocked?: boolean
   key: string
   handle: string
   ptyId?: string
@@ -168,6 +172,8 @@ export type PanePreviewRow = {
   targetHandle?: string
   targetPtyId?: string
 }
+
+export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId'>
 
 export type RestorePreviewResult = {
   snapshotId: string | null
@@ -188,6 +194,7 @@ export type RestorePreviewResult = {
 export type JournalTargetOutcome = {
   targetKey: string
   handle?: string
+  ptyId?: string
   worktreeId: string
   command?: string
   status: 'planned' | 'sent' | 'created' | 'skipped' | 'failed'
@@ -212,6 +219,8 @@ export type AcknowledgedRecovery = {
   startedAt: string
   acknowledgedAt: string
   targetCount: number
+  snapshotId?: string
+  targetKeys?: string[]
 }
 
 export type RecoveryJournal = {
@@ -227,6 +236,9 @@ export type MigrationLedgerEntry = {
   targetWorktreeId: string
   targetName: string
   fingerprint: string
+  layoutFingerprint?: string
+  /** Digest per source pane. Null means that a shell opened without a command. */
+  launchFingerprints?: (string | null)[]
   copiedAt: string
   tabCount: number
   paneCount: number
@@ -248,10 +260,13 @@ export type MigrationPlanRow = {
   action: 'create' | 'unchanged' | 'skip'
   reason?: string
   existingTargetId?: string
+  changedPanes?: string[]
+  selectedPanes?: string[]
   notes: string[]
 }
 
 export type MigrationReport = {
+  planId?: string
   sourceWorktreeId: string
   targetWorktreeId?: string
   targetName?: string
@@ -285,6 +300,8 @@ export type ObservedAgentSession = {
   title?: string | null
   state?: string | null
   updatedAt: number
+  /** Set only while combining local state with a fresh runtime observation. */
+  cached?: boolean
 }
 
 export type PaneHookRecord = {
@@ -311,7 +328,11 @@ export type ReviveConfigSummary = {
   path: string
   exists: boolean
   source: 'file' | 'defaults' | 'settings'
+  fileKeys?: string[]
+  settingsKeys?: string[]
+  error?: string
   auto_save: boolean
+  interval_seconds?: number
   auto_restore: boolean
   resume_agents: boolean
   match_program_basename: boolean
@@ -333,7 +354,9 @@ export type LiveWorkspaceSummary = {
 }
 
 export type ReviveStatusResult = {
+  snapshotWarning?: string
   latest: {
+    pinned?: boolean
     id: string
     createdAt: string
     createdAtMs: number
@@ -342,6 +365,7 @@ export type ReviveStatusResult = {
     summary: SnapshotSummary
   } | null
   snapshots: {
+    pinned?: boolean
     id: string
     createdAt: string
     createdAtMs: number
@@ -352,6 +376,7 @@ export type ReviveStatusResult = {
   }[]
   panes: PanePreviewRow[]
   recovery: {
+    error?: string
     pending: PendingRecovery | null
     acknowledgedCount: number
   }
@@ -463,4 +488,32 @@ export type RestoreResult = {
   skipped: number
   failed: number
   outcomes: JournalTargetOutcome[]
+}
+
+export type SnapshotChange = {
+  worktreeId: string
+  workspaceName: string
+  change: 'added' | 'removed' | 'changed'
+  fields: string[]
+}
+
+export type SnapshotComparison = {
+  fromId: string
+  toId: string
+  counts: { added: number; removed: number; changed: number; unchanged: number }
+  workspaces: SnapshotChange[]
+  panes: (SnapshotChange & { handle: string })[]
+  warnings: string[]
+}
+
+export type DiagnosticCheck = {
+  id: string
+  level: 'ok' | 'warning' | 'error'
+  message: string
+  hint?: string
+}
+
+export type DiagnosticReport = {
+  checks: DiagnosticCheck[]
+  counts: Record<DiagnosticCheck['level'], number>
 }

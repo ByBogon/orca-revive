@@ -1,15 +1,17 @@
 import { fileURLToPath } from 'node:url'
 import { resolveDaemonGenerationId, resolvePaths, resolveReviveBinary } from '../core/paths'
 import {
-  isBootPaneClaimed,
+  acknowledgedPaneKeys,
+  inspectSnapshotDeletion,
   listNamedSpaces,
+  loadNamedSpace,
   listSnapshots,
   loadJournal,
+  loadPaneHookRecords,
   loadSnapshotBySelector,
-  RecoveryPendingError,
-  savePaneHookRecord
+  RecoveryPendingError
 } from '../core/storage'
-import type { RestoreMode, ReviveStatusResult, SupportedShell } from '../core/types'
+import type { MigrationReport, PanePreviewRow, RestoreMode, ReviveSnapshot, ReviveStatusResult, SupportedShell } from '../core/types'
 
 const VERSION = '0.2.1'
 
@@ -29,6 +31,7 @@ const VALUE_FLAGS = new Set([
   '--to',
   '--new-worktree',
   '--only',
+  '--pane',
   '--shell',
   '--phase',
   '--command',
@@ -40,57 +43,78 @@ const VALUE_FLAGS = new Set([
   '--pane-key'
 ])
 
+const GLOBAL_FLAGS = ['--config-dir', '--state-dir', '--orca-bin', '--json', '--help', '--version']
+const RESTORE_FLAGS = ['--snapshot', '--file', '--worktree', '--pane', '--rehydrate', '--recreate']
+const HOOK_FLAGS = ['--handle', '--cwd', '--runtime-id', '--pty-id', '--pane-key']
+const INSTALL_FLAGS = ['--shell', '--dry-run', '--yes']
+const CLONE_FLAGS = ['--from', '--to', '--new-worktree', '--only', '--pane', '--dry-run', '--yes']
+const OPEN_FLAGS = ['--worktree', '--new-worktree', '--dry-run', '--no-focus', '--yes']
+
+// Validate the complete invocation before reading the host or acquiring a mutation lock.
+const COMMANDS = new Map<string, [number, string[], number?]>([
+  ['doctor', [0, []]], ['status', [0, []]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
+  ['preview', [0, RESTORE_FLAGS]], ['restore', [0, [...RESTORE_FLAGS, '--yes', '--dry-run']]],
+  ['diff', [0, [], 2]], ['snapshot diff', [0, [], 2]],
+  ['pin', [1, []]], ['unpin', [1, []]], ['snapshot pin', [1, []]], ['snapshot unpin', [1, []]],
+  ['delete', [1, ['--dry-run']]], ['snapshot delete', [1, ['--dry-run']]],
+  ['space list', [0, []]], ['space save', [1, ['--worktree']]], ['space preview', [1, []]],
+  ['space open', [1, OPEN_FLAGS]], ['space restore', [1, OPEN_FLAGS]], ['space delete', [1, ['--dry-run']]],
+  ['clone', [0, CLONE_FLAGS]], ['migrate', [0, CLONE_FLAGS]],
+  ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
+  ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]],
+  ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, HOOK_FLAGS]]
+])
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = []
-  const flags = new Map<string, string | boolean | string[]>()
-
+  const flags: ParsedArgs['flags'] = new Map()
+  const short = new Map([['-h', '--help'], ['-v', '--version'], ['-y', '--yes']])
   for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]
+    const token = short.get(argv[i]) ?? argv[i]
     if (token === '--') {
       positionals.push(...argv.slice(i + 1))
       break
     }
-    if (token.startsWith('--')) {
-      const eq = token.indexOf('=')
-      if (eq !== -1) {
-        const key = token.slice(0, eq)
-        const val = token.slice(eq + 1)
-        if (key === '--only') {
-          const prev = (flags.get(key) as string[] | undefined) ?? []
-          flags.set(key, [...prev, val])
-        } else {
-          flags.set(key, val)
-        }
-        continue
-      }
-      if (VALUE_FLAGS.has(token)) {
-        const next = argv[i + 1]
-        if (next === undefined) {
-          throw new Error(`Missing value for flag ${token}`)
-        }
-        i += 1
-        if (token === '--only') {
-          const prev = (flags.get(token) as string[] | undefined) ?? []
-          flags.set(token, [...prev, next])
-        } else {
-          flags.set(token, next)
-        }
-        continue
-      }
-      flags.set(token, true)
+    if (!token.startsWith('-')) {
+      positionals.push(token)
       continue
     }
-    if (token === '-h') {
-      flags.set('--help', true)
-    } else if (token === '-v') {
-      flags.set('--version', true)
-    } else if (token === '-y') {
-      flags.set('--yes', true)
-    } else {
-      positionals.push(token)
+    const eq = token.indexOf('=')
+    const key = eq < 0 ? token : token.slice(0, eq)
+    const repeat = key === '--pane' || key === '--only'
+    if (!repeat && flags.has(key)) throw new Error('Repeated option ' + key)
+    if (!VALUE_FLAGS.has(key)) {
+      if (eq >= 0) throw new Error('Unexpected value for option ' + key)
+      flags.set(key, true)
+      continue
+    }
+    const value = eq < 0 ? argv[++i] : token.slice(eq + 1)
+    if (value === undefined || (eq < 0 && value.startsWith('-') && key !== '--command' && key !== '--exit-code') ||
+        (!value.trim() && !['--pty-id', '--pane-key', '--command'].includes(key))) {
+      throw new Error('Missing value for option ' + key)
+    }
+    if (repeat) flags.set(key, [...getList(flags, key), value])
+    else flags.set(key, value)
+  }
+  const [command, sub] = positionals
+  const nested = command === 'space' || command === 'snapshot' || (command === 'recovery' && sub !== undefined)
+  const name = nested ? command + ' ' + (sub ?? '') : command
+  const spec = COMMANDS.get(name)
+  for (const flag of flags.keys()) {
+    if (!GLOBAL_FLAGS.includes(flag) && !spec?.[1].includes(flag)) throw new Error('Unknown or unsupported option ' + flag)
+  }
+  if (command !== undefined && !flags.has('--help') && !flags.has('--version')) {
+    if (!spec) throw new Error('Unknown command ' + name + '. Run --help for usage.')
+    const args = positionals.slice(nested ? 2 : 1)
+    if (args.length < spec[0] || args.some((arg) => !arg.trim())) throw new Error('Missing argument for ' + name)
+    if (args.length > (spec[2] ?? spec[0])) throw new Error('Unexpected argument for ' + name)
+    for (const [a, b] of [
+      ['--rehydrate', '--recreate'], ['--snapshot', '--file'],
+      ['--new-worktree', '--worktree'], ['--new-worktree', '--to']
+    ]) {
+      if (flags.has(a) && flags.has(b)) throw new Error('Choose only one of ' + a + ' and ' + b)
     }
   }
-
   return { positionals, flags }
 }
 
@@ -110,6 +134,34 @@ function getList(flags: ParsedArgs['flags'], key: string): string[] {
   return []
 }
 
+function selectedPaneKeys(snapshot: ReviveSnapshot, flags: ParsedArgs['flags']): string[] | undefined {
+  if (!flags.has('--pane')) return undefined
+  const panes = snapshot.workspaces.flatMap((ws) => ws.panes.map((pane) => ({
+    handle: pane.handle, key: `${ws.worktreeId}::${pane.handle}`
+  })))
+  return getList(flags, '--pane').map((value) => {
+    const matches = panes.filter((pane) => pane.handle === value || pane.key === value)
+    if (matches.length !== 1) throw new Error(`Expected one saved pane matching "${value}". Check the preview.`)
+    return matches[0].key
+  })
+}
+
+function printPreview(rows: PanePreviewRow[]): void {
+  for (const row of rows) {
+    process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
+    if (row.command && ['will_relaunch', 'will_resume_agent', 'pane_missing'].includes(row.decision)) {
+      process.stdout.write(`    ${row.command}\n`)
+    }
+  }
+}
+
+function printCopyDetails(report: MigrationReport): void {
+  for (const note of [...report.rows.flatMap((row) => row.notes), ...report.warnings]) {
+    process.stdout.write(`  - ${note}\n`)
+  }
+  if (report.createdTerminals) process.stdout.write(`Created ${report.createdTerminals.length} terminal(s).\n`)
+}
+
 function formatHelp(): string {
   return `orca-revive v${VERSION} — Session, program, and AI agent revival for Orca
 
@@ -125,24 +177,27 @@ Global Options:
   -v, --version             Show version
 
 Commands:
+  doctor                                  Check local setup and saved state without making changes
   status                                  Show latest snapshot, next-start plan, recovery & hook status
   save                                    Capture a manual snapshot now
   autosave [--force]                      Capture an automatic snapshot (respects debounce_ms)
-  preview [--snapshot <id|file>] [--worktree <sel>]
+  preview [--snapshot <id|file>] [--worktree <sel>] [--pane <handle>...] [--rehydrate | --recreate]
                                           Preview restore decisions without mutating terminals
-  restore [--snapshot <id|file>] [--rehydrate | --recreate] [--worktree <sel>] [--dry-run] [--yes]
+  restore [--snapshot <id|file>] [--rehydrate | --recreate] [--worktree <sel>] [--pane <handle>...] [--dry-run] [--yes]
                                           Relaunch idle panes and/or rebuild missing tabs/panes
   list                                    List retained snapshots
-  delete <snapshot-id>                    Delete a retained snapshot by ID (alias: snapshot delete)
+  diff [from-id] [to-id]                  Compare the last two snapshots or specific retained IDs
+  pin|unpin <snapshot-id>                 Protect a snapshot from automatic pruning and deletion
+  delete <snapshot-id> [--dry-run]        Delete a retained snapshot by ID (alias: snapshot delete)
 
   space save <name> [--worktree <sel>]    Save a workspace layout & commands as a named space
   space preview <name>                    Preview opening a named space
   space open <name> [--worktree <sel> | --new-worktree <name>] [--dry-run] [--no-focus] [--yes]
                                           Open a copy of a named space
   space list                              List saved named spaces
-  space delete <name>                     Delete a saved named space
+  space delete <name> [--dry-run]         Delete a saved named space
 
-  clone|migrate [--from <sel>] [--to <sel> | --new-worktree <name>] [--only <id>...] [--dry-run] [--yes]
+  clone|migrate [--from <sel>] [--to <sel> | --new-worktree <name>] [--only <id>...] [--pane <handle>...] [--dry-run] [--yes]
                                           Copy tabs, splits, folders, commands & agents to another worktree
 
   recovery inspect                        Inspect pending recovery evidence
@@ -205,15 +260,18 @@ function printStatusHuman(status: ReviveStatusResult): void {
     process.stdout.write('Another orca-revive operation is running.\n')
     return
   }
+  if (status.config.error) process.stdout.write('Warning: ' + status.config.error + '\n')
+  if (status.snapshotWarning) process.stdout.write('Warning: ' + status.snapshotWarning + '\n')
   if (status.latest) {
     process.stdout.write(
-      `Latest snapshot: ${status.latest.id} (${status.latest.createdAt}) — ` +
+      `${status.snapshotWarning ? 'Last valid' : 'Latest'} snapshot: ${status.latest.id}${status.latest.pinned ? ' [pinned]' : ''} (${status.latest.createdAt}) — ` +
         `${status.latest.summary.commandPaneCount} of ${status.latest.summary.paneCount} panes with a command ` +
         `(${status.latest.summary.agentPaneCount} agent)\n`
     )
   } else {
     process.stdout.write('No snapshot yet. Run `orca-revive save` or enable auto_save.\n')
   }
+  if (status.recovery.error) process.stdout.write('Warning: ' + status.recovery.error + '\n')
   if (status.recovery.pending) {
     process.stdout.write(
       `RECOVERY PENDING: generation ${status.recovery.pending.generation} (${status.recovery.pending.state})\n` +
@@ -221,9 +279,9 @@ function printStatusHuman(status: ReviveStatusResult): void {
     )
   }
   if (status.panes.length > 0) {
-    process.stdout.write('\nNext start:\n')
+    process.stdout.write('\nRestore preview\n')
     for (const row of status.panes) {
-      process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})\n`)
+      process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
     }
   }
   process.stdout.write(
@@ -240,34 +298,51 @@ function printStatusHuman(status: ReviveStatusResult): void {
 
 export async function runCli(argv: string[]): Promise<number> {
   let parsed: ParsedArgs
+  let paths
   try {
     parsed = parseArgs(argv)
+    paths = resolvePaths({
+      configDir: getString(parsed.flags, '--config-dir'),
+      stateDir: getString(parsed.flags, '--state-dir')
+    })
   } catch (err) {
-    process.stderr.write(`orca-revive: ${err instanceof Error ? err.message : String(err)}\n`)
+    const message = err instanceof Error ? err.message : String(err)
+    if (argv.includes('--json')) emitJson({ error: { code: 'invalid_params', message } })
+    else process.stderr.write(`orca-revive: ${message}\n`)
     return 1
   }
 
   const { positionals, flags } = parsed
   const asJson = getBool(flags, '--json')
-
-  if (getBool(flags, '--help') || positionals.length === 0) {
-    process.stdout.write(formatHelp())
-    return 0
-  }
   if (getBool(flags, '--version')) {
     process.stdout.write(`${VERSION}\n`)
     return 0
   }
+  if (getBool(flags, '--help') || positionals.length === 0) {
+    process.stdout.write(formatHelp())
+    return 0
+  }
 
-  const paths = resolvePaths({
-    configDir: getString(flags, '--config-dir'),
-    stateDir: getString(flags, '--state-dir')
-  })
   const explicitOrcaBin = getString(flags, '--orca-bin')
   const cmd = positionals[0]
   const sub = positionals[1]
 
   try {
+    if (cmd === 'doctor') {
+      const { runDiagnostics } = await import('../core/doctor')
+      const result = runDiagnostics(paths, { orcaBin: explicitOrcaBin })
+      if (asJson) emitJson({ result })
+      else {
+        for (const check of result.checks) {
+          process.stdout.write(`[${check.level}] ${check.id} — ${check.message}\n`)
+          if (check.hint) process.stdout.write(`  ${check.hint}\n`)
+        }
+        const { ok, warning, error } = result.counts
+        process.stdout.write(`${ok} OK, ${warning} warning(s), ${error} error(s).\n`)
+      }
+      return result.counts.error ? 1 : 0
+    }
+
     if (cmd === 'init') {
       const shell = sub as SupportedShell | undefined
       if (shell !== 'zsh' && shell !== 'bash' && shell !== 'fish') {
@@ -289,28 +364,23 @@ export async function runCli(argv: string[]): Promise<number> {
       const exitRaw = getString(flags, '--exit-code')
       const exitCode = exitRaw !== undefined ? Number(exitRaw) : null
       const normalizedExit = Number.isFinite(exitCode) ? exitCode : null
-      if (phase === 'end' && (normalizedExit === 129 || normalizedExit === 137 || normalizedExit === 143)) {
-        return 0
-      }
       const hints = collectSelectorEnvHints()
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
-      const command = getString(flags, '--command')
-      const { splitCommandLine } = await import('../core/agents')
-      const tokens = command ? splitCommandLine(command.trim()) : []
-      savePaneHookRecord(paths, {
+      const { handleHookEvent } = await import('../core/engine')
+      const { loadConfigFile } = await import('../core/toml')
+      handleHookEvent({
+        paths,
         handle,
         paneKey: getString(flags, '--pane-key') || process.env.ORCA_PANE_KEY,
         ptyId: getString(flags, '--pty-id') || process.env.ORCA_PTY_ID,
         worktreeId: process.env.ORCA_WORKTREE_ID,
         cwd: getString(flags, '--cwd') ?? process.cwd(),
-        state: phase === 'start' ? 'running' : 'idle',
-        ...(phase === 'start' && tokens.length > 0
-          ? { executable: tokens[0], argv: tokens, command }
-          : {}),
+        phase,
+        command: getString(flags, '--command'),
+        launchers: phase === 'start' ? loadConfigFile(paths.configFile).config.agent_launchers : undefined,
         ...(Object.keys(hints).length > 0 ? { envHints: hints } : {}),
         exitCode: normalizedExit,
-        updatedAt: new Date().toISOString(),
-        ...(runtimeId ? { runtimeId } : {})
+        runtimeId
       })
       return 0
     }
@@ -321,12 +391,8 @@ export async function runCli(argv: string[]): Promise<number> {
       const { loadConfigFile } = await import('../core/toml')
       const { config } = loadConfigFile(paths.configFile)
       if (!config.auto_restore) return 0
-      if (loadJournal(paths).pending) return 0
       const ptyId = getString(flags, '--pty-id') || process.env.ORCA_PTY_ID
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
-      if ((ptyId && isBootPaneClaimed(paths, runtimeId, ptyId)) || isBootPaneClaimed(paths, runtimeId, handle)) {
-        return 0
-      }
       const { handleHookRehydrate } = await import('../core/engine')
       const relaunch = handleHookRehydrate({
         paths,
@@ -334,6 +400,7 @@ export async function runCli(argv: string[]): Promise<number> {
         handle,
         ptyId,
         paneKey: getString(flags, '--pane-key') || process.env.ORCA_PANE_KEY,
+        worktreeId: process.env.ORCA_WORKTREE_ID,
         runtimeId,
         cwd: getString(flags, '--cwd') ?? process.cwd()
       })
@@ -408,6 +475,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (cmd === 'list') {
       const items = listSnapshots(paths).map(({ filePath, snapshot }) => ({
         id: snapshot.id,
+        pinned: Boolean(snapshot.pinned),
         filePath,
         createdAt: snapshot.createdAt,
         trigger: snapshot.trigger,
@@ -420,16 +488,51 @@ export async function runCli(argv: string[]): Promise<number> {
       } else {
         for (const item of items) {
           process.stdout.write(
-            `${item.id}\t${item.createdAt}\t${item.trigger}\t${item.summary.commandPaneCount}/${item.summary.paneCount} cmd\n`
+            `${item.id}\t${item.createdAt}\t${item.trigger}\t${item.summary.commandPaneCount}/${item.summary.paneCount} cmd${item.pinned ? ' [pinned]' : ''}\n`
           )
         }
       }
       return 0
     }
 
+    if (cmd === 'diff' || (cmd === 'snapshot' && sub === 'diff')) {
+      const { compareRetained } = await import('../core/compare')
+      const [fromId, toId] = positionals.slice(cmd === 'diff' ? 1 : 2)
+      const result = compareRetained(paths, fromId, toId)
+      if (asJson) emitJson({ result })
+      else {
+        const { added, removed, changed, unchanged } = result.counts
+        process.stdout.write(`${result.fromId} → ${result.toId}\n`)
+        process.stdout.write(`Panes: ${added} added, ${removed} removed, ${changed} changed, ${unchanged} unchanged.\n`)
+        for (const warning of result.warnings) process.stdout.write(`Warning: ${warning}\n`)
+        for (const row of [...result.workspaces, ...result.panes]) {
+          const target = 'handle' in row ? `${row.workspaceName} / ${row.handle}` : `workspace ${row.workspaceName}`
+          const fields = row.fields.length ? ' (' + row.fields.join(', ') + ')' : ''
+          process.stdout.write(`  ${target} — ${row.change}${fields}\n`)
+        }
+      }
+      return 0
+    }
+
+    if (cmd === 'pin' || cmd === 'unpin' || (cmd === 'snapshot' && (sub === 'pin' || sub === 'unpin'))) {
+      const pinned = cmd === 'pin' || (cmd === 'snapshot' && sub === 'pin')
+      const { performPinSnapshot } = await import('../core/engine')
+      const result = performPinSnapshot(paths, cmd === 'snapshot' ? positionals[2] : sub, pinned)
+      if (asJson) emitJson({ result })
+      else process.stdout.write(`${pinned ? 'Pinned' : 'Unpinned'} snapshot ${result.snapshotId}.\n`)
+      return 0
+    }
+
     if (cmd === 'delete' || (cmd === 'snapshot' && sub === 'delete')) {
       const targetId = cmd === 'delete' ? sub : positionals[2]
       if (!targetId) throw new Error('Usage: orca-revive delete <snapshot-id>')
+      if (getBool(flags, '--dry-run')) {
+        const preview = inspectSnapshotDeletion(paths, targetId)
+        if (asJson) emitJson({ result: preview })
+        else if (preview.pinned) process.stdout.write('Snapshot is pinned. Unpin it before deleting.\n')
+        else process.stdout.write(`${preview.wouldDelete ? 'Would delete' : 'No matching'} snapshot ${preview.id}.\n`)
+        return 0
+      }
       const { performDeleteSnapshot } = await import('../core/engine')
       const res = await performDeleteSnapshot(paths, targetId)
       if (!res.ok) {
@@ -461,7 +564,9 @@ export async function runCli(argv: string[]): Promise<number> {
             `Pending recovery: ${journal.pending.generation} (mode=${journal.pending.mode}, state=${journal.pending.state})\n`
           )
           for (const t of journal.pending.targets) {
-            process.stdout.write(`  - ${t.targetKey}: ${t.status}${t.detail ? ` (${t.detail})` : ''}\n`)
+            const destination = journal.pending.mode === 'clone' || journal.pending.mode === 'space-open'
+              ? ` → ${t.worktreeId}` : ''
+            process.stdout.write(`  - ${t.targetKey}${destination}: ${t.status}${t.detail ? ` (${t.detail})` : ''}\n`)
           }
         }
         return 0
@@ -499,7 +604,6 @@ export async function runCli(argv: string[]): Promise<number> {
       performSaveSpace,
       resolveWorkspaceSelector
     } = engine
-    const { config, exists: configExists } = loadConfigFile(paths.configFile)
 
     if (cmd === 'status') {
       let runtime = null
@@ -509,12 +613,7 @@ export async function runCli(argv: string[]): Promise<number> {
       } catch {
         runtime = null
       }
-      const status = await getReviveStatus({
-        paths,
-        runtime,
-        config,
-        configExists
-      })
+      const status = await getReviveStatus({ paths, runtime })
       if (status.lockBusy && asJson) {
         emitJson({ status: 'operation_in_progress' })
         return 0
@@ -527,6 +626,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0
     }
 
+    const { config } = loadConfigFile(paths.configFile)
     if (cmd === 'save' || cmd === 'autosave') {
       const trigger = cmd === 'save' ? 'manual' : 'autosave'
       const client = createOrcaCliClient(explicitOrcaBin)
@@ -545,6 +645,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       if (asJson) {
         emitJson({ result: { snapshot: res.snapshot, filePath: res.filePath } })
+      } else if (!res.filePath) {
+        process.stdout.write(`No new snapshot needed. Keeping ${res.snapshot.id}.\n`)
       } else {
         process.stdout.write(
           `Saved snapshot ${res.snapshot.id} (${res.snapshot.summary.commandPaneCount} of ${res.snapshot.summary.paneCount} panes with a command, ${res.snapshot.summary.agentPaneCount} agent).\n`
@@ -553,108 +655,56 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0
     }
 
-    if (cmd === 'preview') {
+    if (cmd === 'preview' || cmd === 'restore') {
       const snapshotSelector = getString(flags, '--snapshot') ?? getString(flags, '--file')
       const snapshot = loadSnapshotBySelector(paths, snapshotSelector)
       if (!snapshot) {
         throw new Error(snapshotSelector ? `Snapshot not found: ${snapshotSelector}` : 'No snapshot found yet.')
       }
-      let runtime = null
+      const mode: RestoreMode = getBool(flags, '--recreate')
+        ? 'recreate'
+        : getBool(flags, '--rehydrate') ? 'rehydrate' : 'restore'
+      const paneKeys = selectedPaneKeys(snapshot, flags)
+      const worktreeFilter = getString(flags, '--worktree')
+      let client
+      let runtime
       try {
-        const client = createOrcaCliClient(explicitOrcaBin)
+        client = createOrcaCliClient(explicitOrcaBin)
         runtime = await client.readRuntimeState()
-      } catch {
-        runtime = {
-          runtimeId: 'offline',
-          workspaces: [],
-          terminals: [],
-          visualLayouts: [],
-          observedAgents: [],
-          historySessions: []
-        }
+      } catch (err) {
+        if (cmd !== 'preview') throw err
+        runtime = { runtimeId: 'offline', workspaces: [], terminals: [], visualLayouts: [], observedAgents: [], historySessions: [] }
       }
-      const mode: RestoreMode = getBool(flags, '--recreate')
-        ? 'recreate'
-        : getBool(flags, '--rehydrate')
-          ? 'rehydrate'
-          : 'restore'
-      const result = previewRestore({
-        snapshot,
-        runtime,
-        config,
-        mode,
-        worktreeFilter: getString(flags, '--worktree')
+      const preview = previewRestore({
+        snapshot, runtime, config, mode, paneKeys, worktreeFilter, hookRecords: loadPaneHookRecords(paths),
+        acknowledgedKeys: acknowledgedPaneKeys(loadJournal(paths), snapshot.id)
       })
-      if (asJson) {
-        emitJson({ result })
-      } else {
-        process.stdout.write(`Preview (${result.mode}) for snapshot ${result.snapshotId}:\n`)
-        for (const row of result.rows) {
-          process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})\n`)
-        }
-      }
-      return 0
-    }
-
-    if (cmd === 'restore') {
-      const snapshotSelector = getString(flags, '--snapshot') ?? getString(flags, '--file')
-      const mode: RestoreMode = getBool(flags, '--recreate')
-        ? 'recreate'
-        : getBool(flags, '--rehydrate')
-          ? 'rehydrate'
-          : 'restore'
-      const client = createOrcaCliClient(explicitOrcaBin)
-      const runtime = await client.readRuntimeState()
-      const snapshot = loadSnapshotBySelector(paths, snapshotSelector)
-      if (!snapshot) {
-        throw new Error(snapshotSelector ? `Snapshot not found: ${snapshotSelector}` : 'No snapshot found yet.')
-      }
-      if (getBool(flags, '--dry-run')) {
-        const preview = previewRestore({
-          snapshot,
-          runtime,
-          config,
-          mode,
-          worktreeFilter: getString(flags, '--worktree')
-        })
+      if (cmd === 'preview' || getBool(flags, '--dry-run')) {
         if (asJson) emitJson({ result: preview })
         else {
-          for (const row of preview.rows) {
-            process.stdout.write(`  - ${row.handle} [${row.program}] -> ${row.decision} (${row.reason})\n`)
-          }
+          process.stdout.write(`Preview (${mode}) for snapshot ${snapshot.id}\n`)
+          printPreview(preview.rows)
         }
         return 0
       }
-      if (!getBool(flags, '--yes') && !asJson) {
-        const preview = previewRestore({
-          snapshot,
-          runtime,
-          config,
-          mode,
-          worktreeFilter: getString(flags, '--worktree')
-        })
-        const actionable = preview.rows.filter(
-          (r) => r.decision === 'will_relaunch' || r.decision === 'will_resume_agent'
-        )
-        if (actionable.length > 0) {
-          process.stdout.write(
-            `Plan (${mode}): ${actionable.length} pane(s) will receive relaunch or agent resume commands.\n`
-          )
-          const ok = await confirmPrompt('Proceed with restoring panes?')
+      if (!client) throw new Error('Orca is unavailable.')
+      const interactive = !getBool(flags, '--yes') && !asJson
+      const actions = preview.rows.filter((r) => r.decision === 'will_relaunch' || r.decision === 'will_resume_agent')
+      if (interactive) {
+        printPreview(preview.rows)
+        if (actions.length) {
+          const ok = await confirmPrompt(`Restore ${actions.length} pane(s) from ${snapshot.id}?`)
           if (!ok) {
             process.stdout.write('Aborted.\n')
             return 1
           }
+          runtime = await client.readRuntimeState()
         }
       }
       const res = await performRestore({
-        paths,
-        runtime,
-        config,
-        mode,
-        executor: client,
-        snapshotSelector,
-        worktreeFilter: getString(flags, '--worktree')
+        paths, runtime, config, mode, executor: client, paneKeys, worktreeFilter,
+        snapshotSelector: snapshotSelector ?? snapshot.id,
+        expectedTargets: actions
       })
       if (!res.ok) {
         if (asJson) emitJson(res.busy)
@@ -686,6 +736,12 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'delete') {
         const name = positionals[2]
         if (!name) throw new Error('Usage: orca-revive space delete <name>')
+        if (getBool(flags, '--dry-run')) {
+          const wouldDelete = Boolean(loadNamedSpace(paths, name))
+          if (asJson) emitJson({ result: { name, dryRun: true, deleted: false, wouldDelete } })
+          else process.stdout.write(`${wouldDelete ? 'Would delete' : 'No matching'} space "${name}".\n`)
+          return 0
+        }
         const deleted = performDeleteSpace(paths, name)
         if (asJson) emitJson({ result: { name, deleted } })
         else process.stdout.write(deleted ? `Deleted space "${name}".\n` : `Space "${name}" not found.\n`)
@@ -714,11 +770,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const runtime = await client.readRuntimeState()
         const preview = performPreviewSpace({ paths, runtime, config, name })
         if (asJson) emitJson({ result: preview })
-        else {
-          for (const row of preview.rows) {
-            process.stdout.write(`  - ${row.handle} [${row.program}] -> ${row.decision} (${row.reason})\n`)
-          }
-        }
+        else printPreview(preview.rows)
         return 0
       }
       if (sub === 'open' || sub === 'restore') {
@@ -727,8 +779,10 @@ export async function runCli(argv: string[]): Promise<number> {
         const client = createOrcaCliClient(explicitOrcaBin)
         const runtime = await client.readRuntimeState()
         const wtSel = getString(flags, '--worktree')
-        const resolvedWt = wtSel ? resolveWorkspaceSelector(runtime, wtSel)?.id ?? wtSel : undefined
+        const resolvedWt = wtSel ? resolveWorkspaceSelector(runtime, wtSel)?.id : undefined
+        if (wtSel && !resolvedWt) throw new Error(`Target workspace not found: ${wtSel}`)
         const dryRun = getBool(flags, '--dry-run')
+        let expectedPlanId: string | undefined
         if (!dryRun && !getBool(flags, '--yes') && !asJson) {
           const planRes = await performOpenSpace({
             paths,
@@ -740,11 +794,13 @@ export async function runCli(argv: string[]): Promise<number> {
             newWorktreeName: getString(flags, '--new-worktree'),
             dryRun: true
           })
+          if (planRes.ok) expectedPlanId = planRes.report.planId
           if (planRes.ok && planRes.report.totalToCreate > 0) {
             const row = planRes.report.rows[0]
             process.stdout.write(
               `Plan: open space "${name}" (${row.tabCount} tabs, ${row.paneCount} panes, ${row.agentCount} agents)\n`
             )
+            printCopyDetails(planRes.report)
             const ok = await confirmPrompt('Proceed with opening named space?')
             if (!ok) {
               process.stdout.write('Aborted.\n')
@@ -754,7 +810,8 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         const res = await performOpenSpace({
           paths,
-          runtime,
+          runtime: expectedPlanId ? await client.readRuntimeState() : runtime,
+          expectedPlanId,
           config,
           executor: client,
           name,
@@ -770,6 +827,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if (asJson) emitJson({ result: res.report })
         else {
           const row = res.report.rows[0]
+          printCopyDetails(res.report)
           process.stdout.write(
             `Space "${name}": ${row.action} (${row.tabCount} tabs, ${row.paneCount} panes, ${row.agentCount} agents)\n`
           )
@@ -783,7 +841,8 @@ export async function runCli(argv: string[]): Promise<number> {
       const client = createOrcaCliClient(explicitOrcaBin)
       const runtime = await client.readRuntimeState()
       const toSel = getString(flags, '--to')
-      const resolvedTo = toSel ? resolveWorkspaceSelector(runtime, toSel)?.id ?? toSel : undefined
+      const resolvedTo = toSel ? resolveWorkspaceSelector(runtime, toSel)?.id : undefined
+      if (toSel && !resolvedTo) throw new Error(`Target workspace not found: ${toSel}`)
       const common = {
         paths,
         runtime,
@@ -791,13 +850,15 @@ export async function runCli(argv: string[]): Promise<number> {
         sourceSelector: getString(flags, '--from'),
         targetWorktreeId: resolvedTo,
         newWorktreeName: getString(flags, '--new-worktree'),
-        only: getList(flags, '--only')
+        only: getList(flags, '--only'),
+        paneHandles: getList(flags, '--pane')
       }
       const dryRun = getBool(flags, '--dry-run')
       if (dryRun) {
         const report = performPlanClone(common)
         if (asJson) emitJson({ result: report })
         else {
+          printCopyDetails(report)
           for (const row of report.rows) {
             process.stdout.write(
               `${row.sourceName}: ${row.action} (${row.tabCount} tabs, ${row.paneCount} panes, ${row.agentCount} agents)` +
@@ -808,13 +869,16 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0
       }
       const yes = getBool(flags, '--yes')
+      let expectedPlanId: string | undefined
       if (!yes) {
         const plan = performPlanClone(common)
+        expectedPlanId = plan.planId
         if (plan.totalToCreate > 0) {
           const row = plan.rows[0]
           process.stdout.write(
             `Plan: copy "${row.sourceName}" (${row.tabCount} tabs, ${row.paneCount} panes, ${row.agentCount} agents)\n`
           )
+          printCopyDetails(plan)
           const ok = await confirmPrompt('Proceed with copying? The source workspace will not be modified.')
           if (!ok) {
             process.stdout.write('Aborted.\n')
@@ -822,7 +886,10 @@ export async function runCli(argv: string[]): Promise<number> {
           }
         }
       }
-      const res = await performApplyClone({ ...common, executor: client })
+      const res = await performApplyClone({
+        ...common, executor: client, expectedPlanId,
+        runtime: expectedPlanId ? await client.readRuntimeState() : runtime
+      })
       if (!res.ok) {
         if (asJson) emitJson(res.busy)
         else process.stderr.write('orca-revive: operation in progress\n')
@@ -830,6 +897,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       if (asJson) emitJson({ result: res.report })
       else {
+        printCopyDetails(res.report)
         process.stdout.write(
           `Copied ${res.report.applied ?? 0} of ${res.report.totalToCreate} workspace(s).\n`
         )

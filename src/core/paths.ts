@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -73,7 +73,7 @@ export function resolvePaths(overrides: PathOverrides = {}): RevivePaths {
 function isExecutable(filePath: string): boolean {
   try {
     accessSync(filePath, constants.X_OK)
-    return true
+    return statSync(filePath).isFile()
   } catch {
     return false
   }
@@ -96,8 +96,8 @@ export function resolveOrcaBinary(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = env.HOME ?? homedir()
 ): string | null {
+  if (explicit !== undefined) return isExecutable(explicit) ? explicit : null
   const directCandidates = [
-    explicit,
     env.ORCA_BIN,
     env.ORCA_CLI_COMMAND,
     env.ORCA_CLI_BIN_DIR ? join(env.ORCA_CLI_BIN_DIR, 'orca') : undefined
@@ -255,4 +255,23 @@ export function resolveDaemonGenerationId(options: {
 
 export function parentDir(filePath: string): string {
   return dirname(filePath)
+}
+
+export function spaceNameKey(name: string): string {
+  return name.trim().normalize('NFC').toLowerCase()
+}
+
+// Leave room for the atomic writer's extension on filesystems that decompose Unicode.
+export function spaceSlug(name: string): string {
+  const key = spaceNameKey(name)
+  const slug = key.replace(/[^\p{L}\p{N}\p{M}._-]+/gu, '-').replace(/^-+|-+$/g, '')
+  if (!slug || slug === '.' || slug === '..') throw new Error('Invalid space name.')
+  let head = ''
+  let bytes = 0
+  for (const ch of slug) {
+    bytes += Buffer.from(ch.normalize('NFD')).length
+    if (bytes > 168) return head + '-' + createHash('sha256').update(key).digest('hex').slice(0, 16)
+    head += ch
+  }
+  return slug
 }

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { AgentLauncherRule, ReviveConfig } from './types'
 
@@ -369,6 +369,10 @@ function launcherSignature(rule: AgentLauncherRule): string {
 }
 
 export function parseConfigToml(source: string): ReviveConfig {
+  return parseConfigDocument(source).config
+}
+
+function parseConfigDocument(source: string) {
   const config: ReviveConfig = {
     ...DEFAULT_CONFIG,
     allowed_programs: [],
@@ -464,25 +468,21 @@ export function parseConfigToml(source: string): ReviveConfig {
     config.agent_launchers.push(rule)
   }
 
-  return config
+  return { config, fileKeys: [...seenRootKeys] }
 }
 
 export function loadConfigFile(configFile: string): {
   config: ReviveConfig
   exists: boolean
+  fileKeys: string[]
 } {
-  if (!existsSync(configFile)) {
-    return {
-      config: {
-        ...DEFAULT_CONFIG,
-        allowed_programs: [],
-        agent_extra_args: {},
-        agent_launchers: []
-      },
-      exists: false
-    }
+  let stat
+  try {
+    stat = lstatSync(configFile)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { ...parseConfigDocument(''), exists: false }
+    throw err
   }
-  const stat = lstatSync(configFile)
   if (stat.isSymbolicLink()) {
     throw new ConfigValidationError(
       `Refusing symlinked config file: ${configFile} (symlink the parent directory instead)`
@@ -493,8 +493,20 @@ export function loadConfigFile(configFile: string): {
   }
   const content = readFileSync(configFile, 'utf8')
   return {
-    config: parseConfigToml(content),
+    ...parseConfigDocument(content),
     exists: true
+  }
+}
+
+// Read-only inspection should stay available without echoing rejected TOML values.
+export function inspectConfigFile(configFile: string): ReturnType<typeof loadConfigFile> & { error?: string } {
+  try {
+    return loadConfigFile(configFile)
+  } catch {
+    return {
+      config: DEFAULT_CONFIG, fileKeys: [], exists: true,
+      error: 'config.toml is invalid or unreadable. Check file access, syntax and allowed keys.'
+    }
   }
 }
 

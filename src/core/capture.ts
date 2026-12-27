@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
-import { isRecognizedAgentExecutable, resolveCapturedAgent, splitCommandLine } from './agents'
+import { agentCommand, agentSessionKey, type CodexSessionIndex, isRecognizedAgentExecutable, resolveCapturedAgent, splitCommandLine } from './agents'
+import { blockedSessions, matchTerminals } from './matching'
 import { generateSnapshotId } from './storage'
 import type {
   DetectedLiveProcess,
@@ -393,37 +394,16 @@ function indexVisualLayout(node: VisualLayoutNode | undefined): Map<string, { ta
   return map
 }
 
-function findPreviousPane(
-  previous: ReviveSnapshot | null | undefined,
-  term: LiveTerminalRecord
-): SavedPaneRecord | null {
-  if (!previous) return null
-  // Priority 1: ptyId survives pty-host daemon death/reboot.
-  if (term.ptyId) {
-    for (const ws of previous.workspaces) {
-      for (const pane of ws.panes) {
-        if (pane.ptyId === term.ptyId) return pane
-      }
-    }
-  }
-  // Priority 2: runtime handle.
-  for (const ws of previous.workspaces) {
-    for (const pane of ws.panes) {
-      if (pane.handle === term.handle) return pane
-    }
-  }
-  // Priority 3: same worktree + tabId + leafId.
-  if (term.leafId) {
-    for (const ws of previous.workspaces) {
-      if (ws.worktreeId !== term.worktreeId) continue
-      for (const pane of ws.panes) {
-        if (pane.leafId === term.leafId && (!term.tabId || !pane.tabId || pane.tabId === term.tabId)) {
-          return pane
-        }
-      }
-    }
-  }
-  return null
+export function currentPaneHook(
+  term: LiveTerminalRecord, runtime: RuntimeStateSnapshot, records?: Map<string, PaneHookRecord>
+): PaneHookRecord | null {
+  const hook = records?.get(term.handle)
+  if (!hook || (hook.worktreeId && hook.worktreeId !== term.worktreeId)) return null
+  if (term.ptyId && hook.ptyId && hook.ptyId !== term.ptyId) return null
+  // A daemon generation is authoritative. Older hooks may carry only a transient runtime ID.
+  if (hook.runtimeId?.startsWith('daemon-v1:') && runtime.daemonGenerationId &&
+      hook.runtimeId !== runtime.daemonGenerationId) return null
+  return hook
 }
 
 export function findLiveProcessForTerminal(
@@ -431,18 +411,17 @@ export function findLiveProcessForTerminal(
   liveProcesses: DetectedLiveProcess[] | undefined
 ): DetectedLiveProcess | null {
   if (!liveProcesses || liveProcesses.length === 0) return null
-  if (term.handle) {
-    const byHandle = liveProcesses.find((p) => p.handle === term.handle)
-    if (byHandle) return byHandle
-  }
+  const compatible = liveProcesses.filter((p) =>
+    (!p.worktreeId || p.worktreeId === term.worktreeId) && (!term.ptyId || !p.ptyId || term.ptyId === p.ptyId))
   if (term.ptyId) {
-    const byPty = liveProcesses.find((p) => p.ptyId === term.ptyId)
+    const byPty = compatible.find((p) => p.ptyId === term.ptyId)
     if (byPty) return byPty
   }
+  const byHandle = compatible.find((p) => p.handle === term.handle)
+  if (byHandle) return byHandle
   if (term.tabId && term.leafId) {
     const key = `${term.tabId}:${term.leafId}`
-    const byPaneKey = liveProcesses.find((p) => p.paneKey === key)
-    if (byPaneKey) return byPaneKey
+    return compatible.find((p) => p.paneKey === key) ?? null
   }
   return null
 }
@@ -465,6 +444,7 @@ export type CaptureSnapshotInput = {
   previousSnapshot?: ReviveSnapshot | null
   hookRecords?: Map<string, PaneHookRecord>
   claimedPanesForRuntime?: Record<string, string>
+  acknowledgedPreviousKeys?: ReadonlySet<string>
   nowMs?: number
   allowSessionFileLookup?: boolean
 }
@@ -474,11 +454,22 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
   const nowIso = new Date(nowMs).toISOString()
   const hookRecords = input.hookRecords ?? new Map<string, PaneHookRecord>()
   const observedMap = mapObservedByTerminal(input.runtime.observedAgents)
+  const codexIndex: CodexSessionIndex = new Map()
   const layoutByWorktree = new Map(
     input.runtime.visualLayouts.map((entry) => [entry.worktreeId, entry.root])
   )
   const wsMetaById = new Map(input.runtime.workspaces.map((ws) => [ws.id, ws]))
   const bootId = input.runtime.daemonGenerationId ?? input.runtime.runtimeId
+
+  const isAuto = input.trigger !== 'manual'
+  const previousPanes = isAuto ? input.previousSnapshot?.workspaces.flatMap((ws) => ws.panes) ?? [] : []
+  const previousByTerminal = new Map<LiveTerminalRecord, SavedPaneRecord>()
+  if (previousPanes.length) {
+    for (const [pane, match] of matchTerminals(previousPanes, input.runtime.terminals)) {
+      if (match.terminal) previousByTerminal.set(match.terminal, pane)
+    }
+  }
+  const interruptedSessions = blockedSessions(previousPanes, input.acknowledgedPreviousKeys)
 
   const grouped = new Map<string, LiveTerminalRecord[]>()
   for (const term of input.runtime.terminals) {
@@ -513,12 +504,25 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
 
     for (let i = 0; i < sortedTerminals.length; i += 1) {
       const term = sortedTerminals[i]
-      const hook = hookRecords.get(term.handle) ?? null
+      let hook = currentPaneHook(term, input.runtime, hookRecords)
       const liveProc = findLiveProcessForTerminal(term, input.runtime.liveProcesses)
-      const observed = observedMap.get(term.handle) ?? null
-      const previous = findPreviousPane(input.previousSnapshot, term)
+      if (hook?.state === 'running' && liveProc && !liveProc.isIdle && !liveProc.isStartup) {
+        const foregroundAgent = agentCommand(liveProc.command, liveProc.argv, input.config.agent_launchers)
+        const oldProcess = liveProc.foregroundStartedAtMs &&
+          Date.parse(hook.updatedAt) + 1000 < liveProc.foregroundStartedAtMs
+        if (oldProcess || foregroundAgent) {
+          // Prefer an exact ID in the foreground argv to a sanitized or stale hook command.
+          const sameLaunch = !oldProcess && foregroundAgent?.executable === hook.executable
+          hook = sameLaunch ? { ...hook, argv: liveProc.argv, command: liveProc.command } : null
+        }
+      }
+      const observation = observedMap.get(term.handle)
+      const observed = observation && (!observation.workspaceId || observation.workspaceId === term.worktreeId)
+        ? observation
+        : null
+      const previous = previousByTerminal.get(term)
       const layoutInfo = layoutIndex.get(term.handle)
-      const cwd =
+      let cwd =
         (hook?.state === 'running' ? hook.cwd : undefined) ||
         liveProc?.cwd ||
         hook?.cwd ||
@@ -539,6 +543,8 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       if (!executable && argv && argv.length > 0) {
         executable = argv[0]
       }
+      const invocation = agentCommand(command, argv, input.config.agent_launchers)
+      if (invocation) executable = invocation.executable
 
       const mergedEnvHints: Record<string, string> = {
         ...(hook?.envHints ?? {}),
@@ -546,18 +552,19 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       }
 
       const isHookIdle = hook?.state === 'idle'
+      const liveSession = observed && !observed.cached && observed.sessionId
       const isIdleShell = liveProc
-        ? liveProc.isIdle && !observed?.sessionId
+        ? liveProc.isIdle && !liveSession
         : isHookIdle
-          ? !observed?.sessionId
-          : !command && !observed?.sessionId && !term.agentIdentity
+          ? !liveSession
+          : !command && !liveSession && !term.agentIdentity
 
       const agent = resolveCapturedAgent({
         terminalHandle: term.handle,
         worktreeId: term.worktreeId,
         cwd,
         executable,
-        argv,
+        argv: invocation?.argv ?? argv,
         agentIdentity: term.agentIdentity,
         observed,
         hook,
@@ -565,12 +572,13 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         historySessions: input.runtime.historySessions,
         launchers: input.config.agent_launchers,
         allowSessionFileLookup: input.allowSessionFileLookup ?? false,
+        codexIndex,
         pid: liveProc?.foregroundPid,
         startedAtMs: liveProc?.foregroundStartedAtMs
       })
 
+      let finalAgent = agent
       let retainedFromPrevious = false
-      const isAuto = input.trigger !== 'manual'
 
       // Rule 1: Startup shell-init protection — before a pane has checked in for this daemon boot
       // (or while the shell is actively executing rc commands), autosave retains the pre-boot command.
@@ -588,42 +596,15 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         previous &&
         (previous.command || previous.agent)
       ) {
+        cwd = previous.cwd || cwd
         command = previous.command
         argv = previous.argv
-        executable = previous.executable
+        const oldInvocation = agentCommand(command, argv, input.config.agent_launchers)
+        executable = oldInvocation?.executable ?? previous.executable
+        finalAgent = previous.agent
         retainedFromPrevious = true
-        panes.push({
-          handle: term.handle,
-          ptyId: term.ptyId ?? previous.ptyId,
-          incarnationId: term.incarnationId,
-          worktreeId: term.worktreeId,
-          worktreePath: term.worktreePath || meta?.path || previous.worktreePath,
-          workspaceName: meta?.name ?? previous.workspaceName,
-          branch: term.branch ?? meta?.branch ?? previous.branch ?? null,
-          tabId: term.tabId ?? layoutInfo?.tabId,
-          tabTitle: layoutInfo?.tabTitle,
-          leafId: term.leafId,
-          paneIndex: layoutInfo?.paneIndex ?? i,
-          title: term.title ?? previous.title,
-          cwd: previous.cwd || cwd,
-          isIdleShell: false,
-          executable: previous.executable,
-          argv: previous.argv,
-          command: previous.command,
-          agent: previous.agent,
-          capturedAt: nowIso,
-          retainedFromPrevious: true
-        })
-        paneCount += 1
-        if (previous.command || previous.agent) commandPaneCount += 1
-        if (previous.agent) agentPaneCount += 1
-        continue
-      }
-
-      // Rule 2: Autosave retains the last exact agent session when a pane temporarily
-      // returns to its shell prompt in the same workspace & cwd. Manual save clears it.
-      let finalAgent = agent
-      if (
+      } else if (
+        // Rule 2: retain an exact session when the agent briefly returns to the shell.
         isAuto &&
         !finalAgent &&
         isIdleShell &&
@@ -644,12 +625,18 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       if (finalAgent) {
         argv = undefined
         command = undefined
-      } else if (!isIdleShell && recognizedAgentExe && executable) {
+      } else if (recognizedAgentExe && executable) {
         argv = [executable]
         command = executable
       }
 
       const finalIsIdle = !finalAgent && (!command || isShellExecutable(executable))
+      // A timer changes the snapshot ID even when the pane is carried over untouched.
+      // Keep the user's acknowledgement with that work across handle and daemon changes.
+      const autoRestoreBlocked = finalAgent
+        ? interruptedSessions.has(agentSessionKey(finalAgent))
+        : previous && !previous.agent && command && command === previous.command && cwd === previous.cwd &&
+          (previous.autoRestoreBlocked || input.acknowledgedPreviousKeys?.has(`${previous.worktreeId}::${previous.handle}`))
 
       panes.push({
         handle: term.handle,
@@ -667,10 +654,11 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         cwd,
         isIdleShell: finalIsIdle,
         ...(!finalIsIdle && executable ? { executable } : {}),
-        ...(!finalIsIdle && argv ? { argv } : {}),
+        ...(!finalIsIdle && argv ? { argv: [...argv] } : {}),
         ...(!finalIsIdle && command ? { command } : {}),
-        ...(finalAgent ? { agent: finalAgent } : {}),
+        ...(finalAgent ? { agent: { ...finalAgent } } : {}),
         capturedAt: nowIso,
+        ...(autoRestoreBlocked ? { autoRestoreBlocked: true } : {}),
         ...(retainedFromPrevious ? { retainedFromPrevious: true } : {})
       })
 
@@ -690,7 +678,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         branch: meta?.branch ?? terminals[0]?.branch ?? null,
         hostId: meta?.hostId ?? 'local',
         kind: meta?.kind ?? 'worktree',
-        layout,
+        layout: layout ? JSON.parse(JSON.stringify(layout)) : null,
         panes
       })
     }
