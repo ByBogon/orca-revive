@@ -44,14 +44,15 @@ Codex fallback looks at the first JSONL metadata line of regular `rollout-*.json
 ## Safety defaults and limitations
 
 - Local diagnostics read configuration, executable availability, shell markers, access permissions and saved state. They never invoke Orca or install hooks. Diagnostic messages omit file contents. Snapshot comparisons name workspaces, pane handles and changed fields without printing raw commands, profile paths or session IDs.
-- Pinned snapshots stay on disk outside the retention limit and may include ordinary commands in plain text. Unpinning permits deletion or automatic pruning on a later save. Boot session claims and per-pane copy decisions use digests. These digests provide no encryption.
+- Pinned snapshots stay on disk outside the retention limit and may include ordinary commands in plain text. Unpinning permits deletion or automatic pruning on a later save. Boot claims for programs and sessions, unresolved launch keys and per-pane copy decisions use digests. These digests provide no encryption.
 - An explicit `false` or empty array in the file overrides Orca Settings. Invalid configuration or unreadable latest or journal data prevents automatic execution. Status may show an older valid snapshot for inspection with a warning.
 - Automation (`auto_save`, `auto_restore`) starts **off**, and `allowed_programs` starts **empty** (`[]`).
 - The allowlist decides what may relaunch; it is **not** a sandbox.
 - Recognized agent binaries have raw launch flags and initial prompt arguments scrubbed from snapshots and `panes/*.json` hook records, and are never replayed when a `sessionId` is unavailable.
 - The CLI hook and the snapshot engine share agent detection, including configured launchers, common package runners and simple shell chains such as `cd api && codex`. This detection cannot resolve arbitrary scripts, aliases or shell expansions. Older on-disk records are not rewritten retroactively. Ordinary commands and their arguments can be saved in plain text. Avoid secrets in command lines.
 - A copy remaps working directories inside the source tree. A directory outside that tree opens a blank shell when copying to another workspace. Literal paths in program arguments or scripts are preserved.
-- Disconnected, read-only, orphaned and busy terminals cannot receive a relaunch. Each accepted send is recorded immediately. A refusal or uncertain result stops further sends.
+- Disconnected, read-only, orphaned and busy terminals cannot receive a relaunch. Each accepted send is recorded immediately. A dispatch refusal or exception stops further sends. Later verification uses process metadata, live session observations and limited shell exit events. Missing evidence leaves an unverified launch out of bulk restore.
+- Shell startup never resumes an agent. Agent recovery checks live Orca state, exact session IDs and the allowlist. Choose `agent_restore_mode = "orca"` or `resume_agents = false` to disable Revive agent launches. Use the file for a policy shared with the CLI.
 - Commands containing ASCII control characters or newlines are refused during restore.
 - Interrupted or partial restores remain in `journal.json` and block further saves/restores until explicitly acknowledged (`recovery acknowledge <generation>`).
 - Tests, `orca plugin check` scenarios, and marketplace artwork use sample fixtures only (`/projects/app`), never real user sessions.

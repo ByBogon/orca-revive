@@ -7,7 +7,9 @@
 auto_restore = false
 auto_save = false
 debounce_ms = 5000
+# Give Orca time to restore its own sessions before checking idle panes.
 settle_ms = 2500
+# Shared observation window after dispatch (0 disables checks, capped at 10000 ms).
 timeout_ms = 5000
 # Keep this many unpinned snapshots. Pinned snapshots are extra.
 retention = 10
@@ -18,7 +20,11 @@ interval_seconds = 900
 # Explicit "*" trusts every executable. Interpreters are not sandboxed.
 allowed_programs = []
 match_program_basename = false
+# false leaves all agents to Orca regardless of agent_restore_mode.
 resume_agents = true
+# "fallback" waits for Orca at startup. "orca" leaves agents to Orca.
+# "manual" requires selecting a specific saved pane in Restore or with --pane.
+agent_restore_mode = "fallback"
 
 # Optional reviewed arguments appended after the exact saved resume session ID.
 # Session selectors, prompts, unknown flags, and missing values are rejected.

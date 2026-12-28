@@ -2,7 +2,7 @@
 
 <h1 align="center">Revive</h1>
 
-<p align="center"><b>Reboot it. Crash it. Restart the terminal daemon. It all comes back.</b></p>
+<p align="center"><b>Recover the terminal work still missing after a restart.</b></p>
 
 <p align="center">
   <a href="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml"><img src="https://github.com/ByBogon/orca-revive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -73,6 +73,7 @@ auto_restore = true
 retention = 10
 match_program_basename = true
 resume_agents = true
+agent_restore_mode = "fallback"
 allowed_programs = ["ssh", "top", "tail", "claude", "codex", "omp"]
 ```
 
@@ -80,7 +81,11 @@ Automatic saving and restoration default to **off**, with an empty program allow
 
 ### 4. Review and restore individual panes
 
-In **Restore**, choose a snapshot and check the panes you want. **Commands and reasons** shows the command for each eligible pane and explains why others are blocked. **Relaunch idle panes** sends commands to existing prompts. **Restore missing** creates only the selected missing tabs. Verify the commands and check for unsent input before confirming.
+**Restore** groups work by workspace. Check the missing, failed and unverified counts first. Expand **No action needed** to find programs already running, including in another tab. Choose a snapshot and check the panes you want. **Commands and reasons** shows the command for each eligible pane and explains why others are blocked. **Relaunch idle panes** sends commands to existing prompts. **Restore missing** creates only the selected missing tabs. Verify the commands and check for unsent input before confirming.
+
+**Agent recovery** in Orca Settings defaults to **Fallback**. The worker waits for Orca at startup and rechecks the exact session before resuming it. Choose **Orca managed** to leave agents to Orca, or **Manual only** to require an individual pane selection. The matching TOML values are `"fallback"`, `"orca"` and `"manual"`. Setting `resume_agents = false` disables all Revive agent launches.
+
+**Awaiting Enter** means a shell has queued input. Inspect that terminal before pressing Enter. **Unverified** means Revive sent a command but could not confirm the expected foreground program or session in the target terminal. Check it before explicitly selecting a retry.
 
 For the CLI, take the saved handle from the preview. Repeat `--pane` to select multiple panes. Use the same snapshot ID for both calls if autosave is enabled.
 
@@ -111,7 +116,8 @@ If the latest record is damaged, status shows a warning and the last valid recor
 
 - **Hookless live process-tree capture:** Scans `orca-terminal-host` descendant shells and foreground process groups (`tpgid`) directly so even panes opened *before* installing shell hooks are captured and checked for idleness.
 - **`ptyId`-first matching & daemon generation identity:** Tracks persistent `ptyId` ahead of transient runtime handles (`term_...`) and hashes `pty-host-v2.pid` + OS boot UUID (`kern.bootsessionuuid` / `/proc/sys/kernel/random/boot_id`) so UI reloads never double-relaunch. When `auto_restore = true`, the plugin worker automatically rehydrates eligible panes once per boot generation (after `settle_ms`, even in hookless shells) and records dual `ptyId` + `handle` claims so shell hooks and the worker never double-fire.
-- **Duplicate running agent guard:** Checks live agent states, Orca Agent Session History (`running: true`), and foreground `argv` before resuming so Revive never double-starts an agent Orca already restored.
+- **Duplicate prevention** checks live agent sessions, foreground programs and current shell hooks. An ordinary command is matched by worktree, folder, executable and full arguments. Different ports and separate worktrees can run independently.
+- **Recovery verification** checks the target terminal after dispatch. Unverified attempts stay out of batch recovery. See [recovery modes and verification](docs/GUIDE.md#agent-recovery-and-verification).
 - **Allowlist & command safety:** Only executables in `allowed_programs` (or explicit `"*"`) relaunch; commands containing ASCII control characters or newlines are refused.
 - **Exact AI agent session resumption & wrappers:** Resumes exact IDs via Orca live metadata, `argv`, hook records, unique `orca-history` matches, or strict unique session-file matching (`~/.claude`, `~/.codex`, `~/.omp/agent/sessions`). Custom wrappers are mapped via `[[agent_launchers]]` and reviewed flags via `[agent_extra_args]`.
 - **Snapshot history, preview, and recovery journal:** Uses an exclusive PID-checked operation lock and persists every mutation in `journal.json`. Interrupted or partial restores block further saves/restores until explicitly acknowledged.
@@ -145,6 +151,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **Orca `1.4.259` or later** (desktop app; `manifestVersion: 2`, `pluginApi: 1`).
 - **Node.js `22.15` or later** for the standalone `orca-revive` CLI and shell hooks (native TypeScript execution, zero runtime npm dependencies).
 - **macOS and Linux local workspaces** for hookless OS process-tree inspection (`ps`, `lsof`, `sysctl` / `/proc/sys/kernel/random/boot_id`) and Zsh/Bash/Fish hooks. Remote SSH and WSL daemon process trees are not inspected directly.
+- **Native Windows** CI covers offline CLI operations on existing snapshots. Run `node .\bin\orca-revive.mjs list --json` from a checkout. The tests also cover status, pinning, comparison and offline preview. Live recovery on Windows is unverified. PowerShell and CMD have no Revive hooks.
 - **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
 
 [Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Releasing](docs/RELEASING.md) · [AI Agent Guide](AGENTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
@@ -156,6 +163,9 @@ If the latest record is damaged, status shows a warning and the last valid recor
 **Revive**(`orca-revive`)는 `stablyai/orca#24152` 이슈처럼 Orca 데몬(`pty-host`) 종료나 재부팅 이후 사라지는 실행 프로세스·작업 디렉터리·AI 에이전트 세션을 안전하게 복구하는 **Orca 플러그인 + `orca-revive` CLI + Zsh/Bash/Fish 쉘 훅** 패키지입니다.
 
 - **설정 우선순위**는 파일에 명시한 값이 가장 높습니다. `false`와 빈 목록도 그대로 적용합니다. 플러그인은 생략된 항목을 Orca 설정에서 가져올 수 있고 CLI와 셸 훅은 파일과 기본값을 사용합니다.
+- **에이전트 복구**의 기본 모드인 `fallback`은 Orca가 먼저 복구할 시간을 준 뒤 같은 세션이 실행 중인지 다시 확인합니다. Orca에 모두 맡기려면 `agent_restore_mode = "orca"`, 직접 고른 창만 복구하려면 `"manual"`로 설정하세요.
+- **복구 결과**는 워크스페이스별로 확인하세요. **Awaiting Enter**는 셸에 명령을 입력해 둔 상태이고, **Unverified**는 실행을 확인하지 못한 상태입니다. 먼저 **Focus pane**으로 해당 창을 확인하세요. 같은 워크트리의 다른 탭에서 이미 같은 경로와 인자로 실행 중인 명령은 건너뜁니다.
+- **Windows**에서는 `node .\bin\orca-revive.mjs list --json`처럼 기존 스냅샷을 다루는 CLI 기능을 테스트합니다. Windows에서 실제 프로세스 복구는 검증되지 않았으며 PowerShell·CMD 훅은 제공하지 않습니다. WSL 내부의 프로세스도 외부에서 직접 감지하지 않습니다.
 - **고정과 비교**는 Restore에서 이용할 수 있습니다. **Pin snapshot**으로 고정하면 일반 보관 한도와 별개로 유지됩니다. 삭제하려면 먼저 고정을 해제하세요. `orca-revive diff`는 최근 두 스냅샷을 비교하고 `orca-revive diff 이전ID 이후ID`는 지정한 두 시점을 비교합니다.
 - **환경 진단**은 Setup의 **Run diagnostics** 또는 `orca-revive doctor --json`으로 실행합니다. 파일을 수정하거나 Orca에 접속하지 않습니다. 최신 저장본이 손상되면 경고와 함께 마지막 정상본을 표시하고 자동 실행을 멈춥니다. 정상본 ID를 직접 선택하거나 수동으로 새로 저장하세요.
 - **선택 복구**는 **Restore**에서 스냅샷과 터미널을 고른 뒤 **Commands and reasons**로 실행 명령과 제외 사유를 확인하세요. **Relaunch idle panes**는 비어 있는 기존 셸에만 명령을 보내고 **Restore missing**은 사라진 터미널만 새 탭으로 엽니다. CLI에서는 `--pane term_1 --pane term_2`처럼 여러 번 지정할 수 있습니다.

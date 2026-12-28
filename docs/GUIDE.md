@@ -8,6 +8,7 @@
 - **`src/core/storage.ts`**: Atomic JSON persistence (`temp -> fsync -> rename`), exclusive PID-checked operation locks (`operation.lock`), retained snapshot store, synced recovery journal (`journal.json`), named spaces (`spaces/`), hook state (`panes/`), and clone ledger (`migrated.json`).
 - **`src/core/agents.ts`**: Agent identification (including `agy` ↔ `antigravity` mapping), control-character validation (`hasControlCharacters`), exact session-ID extraction (`orca-live`, `argv`, `hook`, unique `orca-history`, open-FD `.jsonl` inspection via `lsof -Fn` / `/proc/<pid>/fd`, and strict unique timestamp-window checks across `~/.claude`, `~/.codex`, `~/.omp/agent/sessions`, and `~/.pi/agent/sessions`), wrapper launcher matching, allowlist enforcement, and shell-quoted resume command generation.
 - **`src/core/capture.ts`**: Hookless OS process-tree inspection (`analyzeProcessTree` / `inspectLiveOrcaProcesses` reading `tpgid`, `tty`, whitelisted non-secret env hints, `cwd`s, and batched `ps lstart` foreground start times), `ptyId`-first previous-pane lookup, raw launch prompt/flag scrubbing for recognized agent executables, autosave agent-session retention, and startup shell-init protection.
+- **`src/core/activity.ts`** indexes running foreground commands and sessions for recovery and copy plans. **`src/core/verification.ts`** checks accepted launches against the intended destinations.
 - **`src/core/restore.ts`**: Pure `previewRestore` classifier (`ptyId`-first matching, `tpgid` busy check, duplicate running agent suppression, control-character rejection, and raw launch replay refusal when a recognized agent's `sessionId` is unavailable), journaled `runRestore` executor (`rehydrate`, `restore`, `recreate`), Named Space materialization, and idempotent worktree clone/migration.
 - **`src/core/hooks.ts`**: Idempotent `# >>> orca-revive >>>` rc-file installer/uninstaller and `zsh`/`bash`/`fish` init scripts passing `--pty-id` / `--pane-key` with shutdown exit-code guards (`129`, `137`, `143`).
 - **`src/core/install-cli.ts`**: Safe symlink installer (`~/.local/bin/orca-revive`), non-clobbering starter `config.toml` creator, and rc hook installer shared by the panel and palette command.
@@ -22,7 +23,7 @@ When Orca's UI reloads while `pty-host` stays alive, `resolveDaemonGenerationId(
 
 The **Restore** tab follows the latest save until you choose a historical snapshot. The selection stays on screen across saves until you select the newest entry, save manually, or the selected snapshot is removed. History shows the UTC time and the last six characters of the ID. Recovery and deletion confirmations show the full ID.
 
-Open **Commands and reasons** to see the shell commands and the reasons for skipped panes. A missing agent ID, a running agent, an unavailable terminal and a disallowed executable have separate explanations. **Focus pane** lets you inspect a busy terminal without selecting it for relaunch.
+Check **Recovery** for missing and failed panes, queued shell input and unverified launches. Each workspace has its own selection. **Commands and reasons** explains the visible decisions. Expand **No action needed** to review running programs, Orca-managed sessions and empty shells. **Focus pane** opens a known live terminal without selecting it for relaunch.
 
 Check one or more rows. **Relaunch idle panes** sends only to selected idle prompts. **Restore missing** opens only selected missing panes. A confirmation lists the target and command. Orca can resume a supported agent in a new tab by the same exact ID via its native API. If the snapshot, target or command changes, review the new plan before confirming. Revive cannot see unsent text at a shell prompt.
 
@@ -36,6 +37,26 @@ orca-revive restore --snapshot SNAPSHOT_ID --pane term_1 --pane term_4
 After **Acknowledge without retry**, the panel marks affected panes **Manual retry** and leaves them unchecked. Inspect the command and select a pane to retry it. Automatic saves preserve this protection for the same command or agent session. A manual CLI restore can include those panes, so use `--pane` to limit a retry.
 
 Use the **saved** handle even if the live handle has rotated. The CLI accepts a full row key as well. A missing or ambiguous selector fails before any send. CLI restore includes idle and missing panes by default. Add `--rehydrate` for existing prompts only. A normal interactive restore asks for confirmation. Both `--yes` and `--json` skip that prompt, so use `--dry-run` when reviewing JSON.
+
+## Agent recovery and verification
+
+Choose **Agent recovery** under Revive in Orca Settings, or set `agent_restore_mode` in `config.toml`. Setup shows the worker's effective choice. To apply a choice to the CLI as well, use the file. A file value overrides the corresponding Orca setting.
+
+| Choice | TOML | When Revive resumes an exact saved session |
+| --- | --- | --- |
+| Fallback (default) | `"fallback"` | On automatic recovery the worker waits `settle_ms` (2500 by default), checks Orca again before dispatch and skips active sessions. Manual restore also checks current activity. |
+| Orca managed | `"orca"` | Never. Revive can still capture the session and recover ordinary programs. |
+| Manual only | `"manual"` | Select the individual pane in Restore or pass `--pane` to `restore`. Batch recovery, named spaces and clones omit the agent command. |
+
+`resume_agents = false` always leaves agents to Orca. The allowlist and exact session ID checks apply in every mode. Startup hooks leave agent panes to the worker. An unavailable or incomplete live agent list blocks agent recovery until the host can be checked again.
+
+Revive checks for the same ordinary command in other terminals of the destination worktree. It compares the absolute working directory, executable and full arguments. A different folder or port remains eligible. Shell expressions require matching text. A duplicate in the same plan runs at most once, preferring an existing eligible pane. When copying, the check uses the destination folder. Missing process metadata, aliases, shell functions and wrappers can prevent an exact match.
+
+After sending commands or opening tabs, the worker and CLI check for the expected foreground command or agent session in the intended terminal. The group shares one `timeout_ms` observation window (5000 by default, maximum 10000). With `0`, launches stay unverified. Checks stop early if the host cannot supply evidence. A verified process can still exit later. A brief command that finishes before observation can remain unverified.
+
+- **Awaiting Enter** means Zsh or Fish received a command for the input line. Inspect the line there. Press Enter to run it or clear the text and submit an empty line, then refresh. Bash starts its command directly. Older installed hooks can be refreshed with `orca-revive install` after reviewing `--dry-run`.
+- **Unverified** means Revive could not verify the accepted launch. Inspect the terminal first. Choose its individual row or use `--pane` to retry deliberately.
+- **Failed** can indicate an explicit refusal or a nonzero shell exit observed after a send. Inspect the recovery record before acknowledging it. Acknowledgement sends nothing.
 
 ## Keeping and comparing snapshots
 
