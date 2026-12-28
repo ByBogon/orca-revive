@@ -8,6 +8,7 @@ orca plugin validate . --json
 orca plugin check . --json > /dev/null
 orca plugin test . --json
 node bin/orca-revive.mjs --help > /dev/null
+node .github/scripts/bench-status.mjs --indexed
 node .github/scripts/hygiene.mjs
 node .github/scripts/release-check.mjs
 if git cat-file -e HEAD:orca-plugin.json 2>/dev/null; then

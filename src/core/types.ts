@@ -436,6 +436,18 @@ export type ReadinessReport = {
 
 export type SnapshotProtection = { protectedId: string; protectionReason: 'empty' | 'large_drop'; warning?: string }
 
+export type SnapshotListItem = {
+  pinned?: boolean
+  id: string
+  createdAt: string
+  createdAtMs: number
+  trigger: SnapshotTrigger
+  paneCount: number
+  commandPaneCount: number
+  agentPaneCount: number
+}
+export type SnapshotPage = { items: SnapshotListItem[]; nextCursor: string | null }
+
 export type ReviveStatusResult = {
   bootId?: string
   protection?: SnapshotProtection
@@ -450,16 +462,8 @@ export type ReviveStatusResult = {
     trigger: SnapshotTrigger
     summary: SnapshotSummary
   } | null
-  snapshots: {
-    pinned?: boolean
-    id: string
-    createdAt: string
-    createdAtMs: number
-    trigger: SnapshotTrigger
-    paneCount: number
-    commandPaneCount: number
-    agentPaneCount: number
-  }[]
+  snapshots: SnapshotListItem[]
+  nextCursor?: string | null
   panes: PanePreviewRow[]
   recovery: {
     reports?: RecoveryReport[]

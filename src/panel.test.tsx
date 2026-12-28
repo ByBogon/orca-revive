@@ -936,3 +936,56 @@ test('stage drafts do not cross tabs, boots or snapshots', async () => {
   assert.equal(view.find({ text: 'Review stage 1' }), null)
   assert.deepEqual(view.errors, [])
 })
+
+test('history loads older metadata and keeps selections outside the first page across push updates', async () => {
+  const current = sampleStatus({ nextCursor: 'snap-001' })
+  const old = { ...current.snapshots[0], id: 'old' }
+  const selected = { ...current, latest: { ...current.latest!, id: old.id }, panes: [current.panes[1]] }
+  let pages = 0
+  const host = mockHost({ requests: {
+    'revive.status': input => input?.snapshotId === old.id ? selected : current,
+    'revive.snapshots.page': ({ cursor }) => {
+      assert.equal(cursor, 'snap-001')
+      pages++
+      return { items: [old], nextCursor: null }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: 'Load older snapshots' })
+  await view.select({ label: 'Snapshot history' }, 'old')
+  await view.post('revive.changed', current)
+  assert.equal(pages, 1)
+  assert.deepEqual(view.rowsOf({ label: 'Recovery decisions' }), ['ws::term_2'])
+  assert.equal(view.find({ label: 'Snapshot history' })?.props.value, 'old')
+  assert.deepEqual(view.errors, [])
+})
+
+test('a delayed historical status cannot overwrite an intervening push that removed its selection', async () => {
+  const current = sampleStatus()
+  const first = current.snapshots[0]
+  const old = { ...first, id: 'old' }
+  current.snapshots = [first, old]
+  const newer = { ...current, snapshots: [{ ...first, id: 'new' }, first],
+    latest: { ...current.latest!, id: 'new' }, panes: [current.panes[0]] }
+  let resolve!: (value: ReviveStatusResult) => void
+  let signal!: () => void
+  const started = new Promise<void>(done => { signal = done })
+  const pending = new Promise<ReviveStatusResult>(done => { resolve = done })
+  const host = mockHost({ requests: {
+    'revive.status': (input) => {
+      if (input?.snapshotId !== old.id) return current
+      signal()
+      return pending
+    }
+  } })
+  view = await mount(panel, { host })
+  const selection = view.select({ label: 'Snapshot history' }, old.id)
+  await started
+  const update = view.post('revive.changed', newer)
+  await Promise.resolve()
+  resolve({ ...current, latest: { ...current.latest!, id: old.id }, panes: [current.panes[1]] })
+  await Promise.all([selection, update])
+  assert.equal(view.find({ label: 'Snapshot history' })?.props.value, 'new')
+  assert.deepEqual(view.rowsOf({ label: 'Recovery decisions' }), ['ws::term_1'])
+  assert.deepEqual(view.errors, [])
+})

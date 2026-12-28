@@ -32,12 +32,12 @@ import {
   acknowledgedPaneKeys,
   deleteNamedSpace,
   deleteSnapshot,
-  inspectLatestSnapshot,
+  displayedSnapshot,
   inspectProtection,
   releaseProtection,
   isLockHeld,
   listNamedSpaces,
-  listSnapshots,
+  listSnapshotPage,
   loadJournal,
   loadLatestSnapshot,
   loadNamedSpace,
@@ -373,6 +373,7 @@ function mergeObservedAgents(
 }
 
 export async function getReviveStatus(params: {
+  pageSize?: number
   snapshotSelector?: string
   paths: RevivePaths
   runtime: RuntimeStateSnapshot | null
@@ -387,12 +388,10 @@ export async function getReviveStatus(params: {
   const loaded = params.config
     ? { config: params.config, exists: Boolean(params.configExists), fileKeys: [], error: params.configError }
     : inspectConfigFile(params.paths.configFile)
-  const snapshots = listSnapshots(params.paths)
-  const inspected = inspectLatestSnapshot(params.paths, snapshots)
+  const page = listSnapshotPage(params.paths, null, params.pageSize ?? 20)
+  const inspected = displayedSnapshot(params.paths, page, params.snapshotSelector)
   const protection = inspectProtection(params.paths)
-  const latest = params.snapshotSelector
-    ? snapshots.find((item) => item.snapshot.id === params.snapshotSelector)?.snapshot ?? null
-    : inspected.snapshot
+  const latest = inspected.snapshot
   let journal: ReturnType<typeof loadJournal> | undefined
   let recovery: ReviveStatusResult['recovery']
   try {
@@ -429,7 +428,7 @@ export async function getReviveStatus(params: {
   return {
     ...(protection ? { protection } : {}),
     ...(latest ? { readiness: assessReadiness(permittedSnapshot(latest, loaded.config.exclude_roots), loaded.config, {
-      scope: params.snapshotSelector && latest.id !== inspected.snapshot?.id ? 'selected' : 'latest',
+      scope: params.snapshotSelector && latest.id !== inspected.currentId ? 'selected' : 'latest',
       supported: localSupport(params.env).sendShellCommand,
       pending: Boolean(journal?.pending || recovery.error || inspected.warning),
       configError: Boolean(loaded.error),
@@ -450,16 +449,8 @@ export async function getReviveStatus(params: {
           summary: latest.summary
         }
       : null,
-    snapshots: snapshots.map(({ snapshot }) => ({
-      id: snapshot.id,
-      pinned: Boolean(snapshot.pinned),
-      createdAt: snapshot.createdAt,
-      createdAtMs: snapshot.createdAtMs,
-      trigger: snapshot.trigger,
-      paneCount: snapshot.summary.paneCount,
-      commandPaneCount: snapshot.summary.commandPaneCount,
-      agentPaneCount: snapshot.summary.agentPaneCount
-    })),
+    snapshots: page.items,
+    nextCursor: page.nextCursor,
     panes: preview.rows,
     recovery,
     config: {

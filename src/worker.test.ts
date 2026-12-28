@@ -1199,3 +1199,28 @@ test('worker stage planning is read-only, validates a fresh target and does not 
     assert.equal(loadJournal(paths).pending, null)
   } finally { await worker.deactivate() }
 })
+
+test('worker pages retained metadata and loads the selected detail beyond the first twenty', async () => {
+  const { host, paths } = ordinaryTerminalFixture('retention = 30\n')
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    const snapshot = JSON.parse(readFileSync(join(paths.snapshotsDir, snapshotId + '.json'), 'utf8'))
+    for (let i = 0; i < 22; i++) {
+      const id = 'older-' + i
+      writeFileSync(join(paths.snapshotsDir, id + '.json'), JSON.stringify({ ...snapshot, id,
+        createdAtMs: i, createdAt: new Date(i).toISOString() }))
+    }
+    const page = await worker.request('revive.status')
+    assert.equal(page.snapshots.length, 20)
+    assert.equal(page.nextCursor, page.snapshots[19].id)
+    const older = await worker.request('revive.snapshots.page', { cursor: page.nextCursor! })
+    assert.deepEqual(older.items.map(item => item.id), ['older-2', 'older-1', 'older-0'])
+    assert.equal(older.nextCursor, null)
+    const selected = await worker.request('revive.status', { snapshotId: 'older-0' })
+    assert.equal(selected.latest?.id, 'older-0')
+    assert.equal(selected.readiness?.scope, 'selected')
+    assert.equal(selected.snapshots[0].id, snapshotId)
+    await assert.rejects(() => worker.request('revive.snapshots.page', { cursor: 'deleted' }), /history changed/i)
+  } finally { await worker.deactivate() }
+})

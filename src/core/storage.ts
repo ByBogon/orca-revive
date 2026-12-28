@@ -1,4 +1,5 @@
 import { isRecognizedAgentExecutable, isValidSessionId } from './agents'
+import { snapshotCheckpoint, snapshotSummaries } from './snapshot-index'
 import { readReports, recordReport } from './reports'
 import { randomBytes } from 'node:crypto'
 import {
@@ -27,6 +28,7 @@ import type {
   PendingRecovery,
   RecoveryJournal,
   SnapshotProtection,
+  SnapshotPage,
   RestoreMode,
   ReviveSnapshot,
   SavedWorkspaceRecord,
@@ -352,6 +354,48 @@ function latestId(paths: RevivePaths): string | null {
   return pointer.id
 }
 
+export function listSnapshotPage(paths: RevivePaths, cursor: string | null, limit: number): SnapshotPage {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Choose a page size from 1 to 100.')
+  const summaries = existsSync(paths.snapshotsDir) ? snapshotSummaries(paths.snapshotsDir, (file, name) => {
+    const id = localSnapshotId(name)
+    if (name !== id + '.json') throw new Error('Invalid snapshot file name.')
+    return readSnapshot(file, id)
+  }) : []
+  let current: string | null = null
+  try { current = latestId(paths) } catch { /* A separate inspection reports pointer damage. */ }
+  summaries.sort((a, b) => Number(b.id === current) - Number(a.id === current) ||
+    b.createdAtMs - a.createdAtMs || b.id.localeCompare(a.id))
+  const start = cursor === null ? 0 : summaries.findIndex(s => s.id === cursor) + 1
+  if (cursor !== null && !start) throw new Error('Snapshot history changed. Refresh the first page.')
+  const items = summaries.slice(start, start + limit)
+  return { items, nextCursor: start + limit < summaries.length ? items[items.length - 1].id : null }
+}
+
+export function displayedSnapshot(paths: RevivePaths, page: SnapshotPage, selector?: string) {
+  const first = page.items[0]?.id
+  const exists = Boolean(first || (existsSync(paths.snapshotsDir) && readdirSync(paths.snapshotsDir).some(n => n.endsWith('.json'))))
+  let currentId: string | null
+  let damaged = false
+  try {
+    currentId = latestId(paths)
+    damaged = Boolean(currentId ? currentId !== first : exists)
+  } catch {
+    damaged = true
+    currentId = null
+  }
+  let snapshot: ReviveSnapshot | null = null
+  const id = selector ?? first
+  if (id) {
+    try {
+      if (localSnapshotId(id) === id) snapshot = retainedSnapshot(paths, id)
+      if (!snapshot && id === currentId) damaged = true
+    } catch { damaged = true }
+  }
+  return { snapshot, currentId, ...(damaged ? {
+    warning: 'Latest snapshot or its reference is missing or damaged. Automatic actions are paused. Save a new snapshot or explicitly select a valid ID.'
+  } : {}) }
+}
+
 export function listSnapshots(paths: RevivePaths): SnapshotFile[] {
   if (!existsSync(paths.snapshotsDir)) return []
   const items: SnapshotFile[] = []
@@ -415,7 +459,8 @@ export function loadSnapshotBySelector(paths: RevivePaths, selector?: string): R
 
 export function pruneSnapshots(paths: RevivePaths, retention: number): number {
   const protectedId = protectedPointer(paths)?.protectedId
-  const unpinned = listSnapshots(paths).filter(({ snapshot }) => !snapshot.pinned && snapshot.id !== protectedId)
+  const files = listSnapshots(paths)
+  const unpinned = files.filter(({ snapshot }) => !snapshot.pinned && snapshot.id !== protectedId)
   let removed = 0
   for (const item of unpinned.slice(Math.max(1, retention))) {
     try {
@@ -425,6 +470,8 @@ export function pruneSnapshots(paths: RevivePaths, retention: number): number {
       // Ignore already deleted files.
     }
   }
+  // Reuse the originals already validated for pruning. A cache failure cannot undo a save.
+  try { atomicWriteJson(join(paths.stateDir, 'snapshot-index.json'), snapshotCheckpoint(files)) } catch { /* optional */ }
   return removed
 }
 

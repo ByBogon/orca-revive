@@ -345,7 +345,7 @@ function applyStatus(next: ReviveStatusResult): void {
   const selection = read(selectedSnapshotId)
   const current = read(statusAtom)
   if (selection && next.latest?.id !== selection) {
-    if (next.snapshots.some((snapshot) => snapshot.id === selection)) {
+    if (next.nextCursor || next.snapshots.some((snapshot) => snapshot.id === selection)) {
       // A push always describes the newest snapshot. Ask for fresh decisions on the selected one.
       if (current?.latest?.id === selection) set(statusAtom, { ...next, latest: current.latest, panes: current.panes, readiness: current.readiness })
       void refreshStatus(selection)
@@ -399,6 +399,27 @@ function applyStatus(next: ReviveStatusResult): void {
     set(spacePlan, null)
     set(spaceWorkspaceAtom, next.focusedWorkspaceId ?? next.workspaces[0]?.id ?? '')
   }
+}
+
+async function loadOlderSnapshots() {
+  const current = read(statusAtom)
+  if (!current?.nextCursor || read(busyActionAtom)) return
+  const revision = read(statusRevision)
+  const cursor = current.nextCursor
+  set(errorAtom, null)
+  set(busyActionAtom, 'history-page')
+  try {
+    const page = await plugin.request('revive.snapshots.page', { cursor })
+    if (read(statusRevision) !== revision || read(statusAtom)?.nextCursor !== cursor) return
+    const seen = new Set(current.snapshots.map(s => s.id))
+    const snapshots = [...current.snapshots, ...page.items.filter(s => !seen.has(s.id))]
+    set(statusAtom, { ...current, snapshots, nextCursor: page.nextCursor })
+  } catch (err) {
+    if (read(statusRevision) === revision) {
+      await refreshStatus()
+      set(errorAtom, errorMessage(err))
+    }
+  } finally { set(busyActionAtom, null) }
 }
 
 async function refreshStatus(snapshotId = read(selectedSnapshotId)): Promise<void> {
@@ -1052,7 +1073,11 @@ export default function Panel() {
     }
   }))
 
-  const snapshotOptions = status.snapshots.map((s, index) => ({
+  const history = [...status.snapshots]
+  if (status.latest && !history.some(s => s.id === status.latest?.id)) {
+    history.push({ ...status.latest, ...status.latest.summary })
+  }
+  const snapshotOptions = history.map((s, index) => ({
     value: s.id,
     label: `${s.pinned ? 'Pinned · ' : status.protection?.protectedId === s.id ? 'Protected · ' : ''}${index === 0 ? (status.snapshotWarning ? 'Last valid · ' : 'Latest · ') : ''}${s.createdAt.slice(0, 19).replace('T', ' ')}Z · ${s.id.slice(-6)} (${s.commandPaneCount}/${s.paneCount} cmd)`
   }))
@@ -1060,6 +1085,9 @@ export default function Panel() {
   const currentSnapshotId = status.latest?.id ?? ''
   const compareOptions = snapshotOptions.filter((option) => option.value !== currentSnapshotId)
   const baseline = read(compareFrom) || compareOptions[0]?.value || ''
+  if (baseline && !compareOptions.some(s => s.value === baseline)) {
+    compareOptions.push({ value: baseline, label: 'Selected · ' + baseline })
+  }
   const diff = read(comparison)
 
   const nameCounts = new Map<string, number>()
@@ -1209,6 +1237,11 @@ export default function Panel() {
               />
             ) : null}
 
+            {status.nextCursor ? (
+              <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => void loadOlderSnapshots()}>
+                {busy === 'history-page' ? 'Loading history...' : 'Load older snapshots'}
+              </Button>
+            ) : null}
             {draft ? stageCard(draft, status, blocked) : attention.length ? (
               <Stack gap="sm">
                 {eligible.length ? (

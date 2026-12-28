@@ -28,6 +28,7 @@ import {
   isLockHeld,
   loadJournal,
   loadLatestSnapshot,
+  listSnapshotPage,
   loadObservedSessions,
   loadPaneHookRecords,
   loadSnapshotBySelector,
@@ -565,6 +566,7 @@ async function computeStatus(
       : await readRuntimeFromHost(orca).catch(() => null)
   const status = await getReviveStatus({
     snapshotSelector: snapshotId,
+    pageSize: 20,
     paths,
     runtime,
     config,
@@ -837,6 +839,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
       return runDiagnostics(resolvePaths(), { effective: await loadEffectiveConfig(orca, true) })
+    })
+  )
+
+  activeDisposables.push(
+    orca.panels.handle('revive.snapshots.page', async ({ cursor }) => {
+      const fixture = await readFixture(orca)
+      if (fixture) {
+        const start = fixture.status.snapshots.findIndex(s => s.id === cursor) + 1
+        const items = fixture.status.snapshots.slice(start, start + 20)
+        return { items, nextCursor: start + items.length < fixture.status.snapshots.length ? items[items.length - 1].id : null }
+      }
+      return listSnapshotPage(resolvePaths(), cursor, 20)
     })
   )
 

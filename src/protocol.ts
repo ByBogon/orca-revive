@@ -8,6 +8,7 @@ import type {
   RestorePreviewResult,
   RestoreResult,
   SnapshotComparison,
+  SnapshotPage,
   ReadinessReport,
   RecheckInput,
   RecheckResult,
@@ -27,6 +28,7 @@ export type {
   RestorePreviewResult,
   RestoreResult,
   SnapshotComparison,
+  SnapshotPage,
   ReadinessReport,
   RecheckInput,
   RecheckResult,
@@ -50,6 +52,10 @@ declare module 'orca' {
     'revive.doctor.share': { output: SupportSummary }
     'revive.doctor': {
       output: DiagnosticReport
+    }
+    'revive.snapshots.page': {
+      input: { cursor: string }
+      output: SnapshotPage
     }
     'revive.status': {
       input: { snapshotId?: string } | undefined

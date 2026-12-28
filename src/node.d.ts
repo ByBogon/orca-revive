@@ -53,6 +53,8 @@ declare module 'node:fs' {
     isSymbolicLink(): boolean
     size: number
     mtimeMs: number
+    ctimeMs: number
+    ino: number
     birthtimeMs: number
   }
   export function accessSync(path: string, mode?: number): void
