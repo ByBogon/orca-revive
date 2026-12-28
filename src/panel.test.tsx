@@ -668,6 +668,59 @@ test('Setup runs local diagnostics on demand and displays remediation separately
   assert.deepEqual(view.errors, [])
 })
 
+test('Windows Setup discovers guests, waits for an explicit start and edits only the displayed profile', async () => {
+  const status = sampleStatus()
+  status.install.support = { offlineSnapshots: true, inspectProcesses: false, installHook: true,
+    sendShellCommand: false, powerShellStartup: true, reason: 'Windows' }
+  const edits: unknown[] = []
+  let running = false
+  let installed = false
+  const report = () => ({
+    distros: [{ name: 'Ubuntu', running, isDefault: true }], distro: 'Ubuntu',
+    connection: running ? 'ready' as const : 'stopped' as const,
+    message: running ? 'Connected to Windows Node.js.' : 'Stopped.',
+    loginShell: 'bash' as const, uid: '1000',
+    shells: running ? [
+      { shell: 'bash' as const, available: true, rcPath: '/tmp/project/.bashrc', state: 'missing' as const, revision: 'b'.repeat(64) },
+      { shell: 'fish' as const, available: true, rcPath: '/tmp/project/fish/config.fish',
+        state: installed ? 'installed' as const : 'missing' as const, revision: (installed ? 'c' : 'a').repeat(64),
+        ...(installed ? { last: { at: 1780000000000, code: 'typing' as const, message: 'Pending input was preserved.' } } : {}) }
+    ] : []
+  })
+  let scans = 0
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.wsl.inspect': (input) => {
+      scans++
+      if (input?.start && input.distro === 'Ubuntu') running = true
+      return report()
+    },
+    'revive.wsl.change': (input) => {
+      edits.push(input)
+      installed = input.action === 'install'
+      return report()
+    }
+  } })
+  view = await mount(panel, { host })
+  assert.equal(scans, 0)
+  await view.select({ type: 'Tabs' }, 'setup')
+  assert.equal(scans, 1)
+  assert.equal(running, false)
+  await view.press({ text: 'Start and inspect' })
+  assert.ok(view.find({ text: /Connected to Windows Node/ }))
+  await view.select({ label: 'Guest shell' }, 'fish')
+  assert.ok(JSON.stringify(view.tree()).includes('/tmp/project/fish/config.fish'))
+  await view.press({ text: 'Install Fish hook' })
+  assert.ok(view.find({ text: /Pending input was preserved/ }))
+  await view.press({ text: 'Remove Fish hook' })
+  assert.deepEqual(edits, [
+    { distro: 'Ubuntu', shell: 'fish', revision: 'a'.repeat(64), action: 'install' },
+    { distro: 'Ubuntu', shell: 'fish', revision: 'c'.repeat(64), action: 'uninstall' }
+  ])
+  assert.ok(view.find({ text: 'Install Fish hook' }))
+  assert.deepEqual(view.errors, [])
+})
+
 test('acknowledged rows are marked for a deliberate manual retry and initially excluded from batch relaunch', async () => {
   const status = sampleStatus()
   status.panes[0].autoRestoreBlocked = true

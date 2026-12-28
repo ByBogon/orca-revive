@@ -29,12 +29,16 @@ import {
   type TableRow,
   type Tone
 } from 'orca'
-import type { DiagnosticReport, RecheckResult, RecoveryStage, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
+import type { DiagnosticReport, RecheckResult, RecoveryStage, MigrationReport, ReviveStatusResult, SnapshotComparison, WslChange, WslSetup } from './protocol'
 
 const historyOpen = atom('historyOpen', false)
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
 const supportText = atom('supportText', '')
 const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
+const wslState = atom<WslSetup | null>('wslState', null)
+const wslShell = atom('wslShell', '')
+const wslLoading = atom('wslLoading', false)
+const wslError = atom('wslError', '')
 type Observation = { observedAt: string; result: RecheckResult }
 const observations = atom<Record<string, Observation>>('observations', {})
 const readinessFilter = atom('readinessFilter', '')
@@ -898,6 +902,127 @@ async function handleFocusPane(key: string): Promise<void> {
   }
 }
 
+const guestShellNames = { bash: 'Bash', zsh: 'Zsh', fish: 'Fish' }
+
+function showWsl(data: WslSetup) {
+  const keep = data.distro === read(wslState)?.distro ? read(wslShell) : ''
+  const choice = data.shells.find(s => s.shell === keep) ?? data.shells.find(s => s.shell === data.loginShell) ??
+    data.shells.find(s => s.available) ?? data.shells[0]
+  set(wslShell, choice?.shell ?? '')
+  set(wslState, data)
+}
+
+async function loadWsl(distro?: string, start = false) {
+  if (read(wslLoading) || read(busyActionAtom) === 'wsl') return
+  set(wslLoading, true)
+  set(wslError, '')
+  try {
+    showWsl(await plugin.request('revive.wsl.inspect', distro ? { distro, start } : {}))
+  } catch (err) {
+    set(wslState, null)
+    set(wslError, errorMessage(err))
+  } finally { set(wslLoading, false) }
+}
+
+async function changeWsl(action: WslChange['action']) {
+  const data = read(wslState)
+  const profile = data?.shells.find(s => s.shell === read(wslShell))
+  if (!data?.distro || !profile?.revision || read(wslLoading) || read(busyActionAtom)) return
+  set(busyActionAtom, 'wsl')
+  set(wslError, '')
+  set(noticeAtom, null)
+  try {
+    const { shell, revision } = profile
+    const result = await plugin.request('revive.wsl.change', { distro: data.distro, shell, revision, action })
+    showWsl(result)
+    set(diagnostics, null)
+    const verb = action === 'uninstall' ? 'removed' : profile.state === 'update' ? 'updated' : 'installed'
+    set(noticeAtom, { tone: 'success', text: `${guestShellNames[shell]} hook ${verb} in ${data.distro}. Open a new guest terminal.` })
+  } catch (err) {
+    set(wslState, null)
+    set(wslError, errorMessage(err))
+  } finally { set(busyActionAtom, null) }
+}
+
+function wslSetupCard(isBusy: boolean, status: ReviveStatusResult) {
+  const data = read(wslState)
+  const loading = read(wslLoading)
+  const busy = loading || isBusy
+  const profile = data?.shells.find(s => s.shell === read(wslShell))
+  const shell = profile ? guestShellNames[profile.shell] : ''
+  const ready = data?.connection === 'ready'
+  const managed = profile?.state === 'installed' || profile?.state === 'update'
+  const last = profile?.last
+  return (
+    <Card title="WSL2 startup">
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          <Badge tone={ready ? 'success' : 'neutral'}>{ready ? 'Connected' : data?.connection === 'stopped' ? 'Stopped' : 'WSL2'}</Badge>
+          <Button size="xs" variant="ghost" icon="refresh" disabled={busy} onPress={() => void loadWsl(data?.distro)}>Refresh WSL</Button>
+        </Row>
+        {loading ? <Spinner label="Checking WSL2" /> : null}
+        {read(wslError) ? <Callout tone="warning" title="Check WSL2 setup"><Text size="sm">{read(wslError)}</Text></Callout> : null}
+        {data?.distro ? (
+          <Select
+            label="Distribution"
+            value={data.distro}
+            disabled={busy}
+            options={data.distros.map(d => ({ value: d.name, label: `${d.name} · ${d.running ? 'Running' : 'Stopped'}${d.isDefault ? ' · Default' : ''}` }))}
+            onChange={value => void loadWsl(value)}
+          />
+        ) : null}
+        {data ? <Text size="sm">{data.message}</Text> : null}
+        {data?.connection === 'stopped' ? (
+          <Button size="sm" variant="outline" disabled={busy} onPress={() => void loadWsl(data.distro, true)}>Start and inspect</Button>
+        ) : null}
+        {profile && data ? (
+          <Stack gap="xs">
+            <Select
+              label="Guest shell"
+              value={profile.shell}
+              disabled={busy}
+              options={data.shells.map(p => ({
+                value: p.shell,
+                label: `${guestShellNames[p.shell]}${p.shell === data.loginShell ? ' · Login shell' : ''}${!p.available ? ' · Missing shell' : p.state === 'installed' ? ' · Installed' : p.state === 'update' ? ' · Update available' : ''}`
+              }))}
+              onChange={value => set(wslShell, value)}
+            />
+            <Text size="xs" muted>{`Linux UID ${data.uid} · ${profile.rcPath || 'Profile unavailable'}`}</Text>
+            {profile.state === 'blocked' ? (
+              <Text size="sm">Cannot edit this profile. Check its ownership, symlinks and existing Revive blocks.</Text>
+            ) : (
+              <Stack gap="xs">
+                <Text size="xs">{managed ? 'Removal leaves saved sessions intact.' : 'Installation adds one marked block to this profile.'}</Text>
+                <Row gap="xs" align="center">
+                  {profile.state !== 'installed' && profile.available ? (
+                    <Button size="sm" variant="solid" disabled={busy || !ready} onPress={() => void changeWsl('install')}>
+                      {`${profile.state === 'update' ? 'Update' : 'Install'} ${shell} hook`}
+                    </Button>
+                  ) : null}
+                  {managed ? (
+                    <Button size="sm" variant="outline" disabled={busy} onPress={() => void changeWsl('uninstall')}>
+                      {`Remove ${shell} hook`}
+                    </Button>
+                  ) : null}
+                </Row>
+              </Stack>
+            )}
+            {last ? (
+              <Callout title={`Last ${shell} startup`} tone={last.code === 'completed' || last.code === 'authorized' ? 'neutral' : 'warning'}>
+                <Text size="sm">{last.message}</Text>
+                <Text size="xs"><RelativeTime at={last.at} format="long" /></Text>
+              </Callout>
+            ) : null}
+            <Text size="xs" muted>{!status.config.auto_restore ? 'Auto restore is off. Enable it in Revive settings.' :
+              !status.config.allowed_programs.length ? 'Allow a trusted program in Revive settings.' :
+                'Save a running program in a new guest pane. Recovery waits for the same shell to reopen.'}</Text>
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
 async function handleInstallCli(): Promise<void> {
   if (read(busyActionAtom)) return
   set(busyActionAtom, 'install')
@@ -922,7 +1047,9 @@ async function handleInstallCli(): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('revive.changed', (next) => applyStatus(next)))
-  void refreshStatus()
+  void refreshStatus().then(() => {
+    if (read(activeTab) === 'setup' && read(statusAtom)?.install.support?.powerShellStartup) void loadWsl()
+  })
 }
 
 function paneDetails(rows: Pane[], isBusy: boolean) {
@@ -1223,6 +1350,7 @@ export default function Panel() {
             set(confirmAction, null)
           }
           set(activeTab, value)
+          if (value === 'setup' && status.install.support?.powerShellStartup) void loadWsl()
         }}
       >
         <Tab value="restore" label="Restore" icon="refresh">
@@ -1717,13 +1845,7 @@ export default function Panel() {
                 <Text size="xs">{status.install.shells[0]?.rcPath}</Text>
               </Callout>
             ) : null}
-            {status.install.support?.powerShellStartup ? (
-              <Callout tone="neutral" title="WSL2 startup">
-                <Text size="sm">Preview one guest hook in Windows PowerShell. Replace Ubuntu with your distribution and choose bash, zsh or fish.</Text>
-                <Code block>{`node '${(status.install.binPath || '.\\bin\\orca-revive.mjs').replaceAll("'", "''")}' install --wsl Ubuntu --shell bash --dry-run`}</Code>
-                <Text size="xs">Remove --dry-run to install. Enable Auto restore, allow the program and save it while running in a new Orca WSL2 pane. Recovery waits for the same guest shell to open.</Text>
-              </Callout>
-            ) : null}
+            {status.install.support?.powerShellStartup ? wslSetupCard(isBusy, status) : null}
             {status.install.support && !status.install.support.installHook ? (
               <Callout tone="warning" title="Offline snapshots available">
                 <Text size="sm">{status.install.support.reason}</Text>

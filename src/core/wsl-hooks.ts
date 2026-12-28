@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -105,34 +105,66 @@ fi
 ${END}`
 }
 
-function checksum(source: string) {
+export function checksum(source: string) {
   return createHash('sha256').update(source).digest('hex')
 }
 
-export function planWslHook(paths: RevivePaths, distro: string, shell: string, action: 'install' | 'uninstall') {
+export const wslCli = fileURLToPath(new URL('../../bin/orca-revive.mjs', import.meta.url))
+
+export function runWsl(args: string[], input?: string, timeout = 15000): Promise<string> {
   if (process.platform !== 'win32' || !process.env.SystemRoot) throw new Error('Run --wsl from Windows Node.js.')
-  if (!validDistro(distro)) throw new Error('Specify one WSL2 distribution name.')
-  if (shell !== 'bash' && shell !== 'zsh' && shell !== 'fish') throw new Error('Select --shell bash, zsh or fish for WSL2.')
   const exe = join(process.env.SystemRoot, 'System32', 'wsl.exe')
-  const helper = fileURLToPath(new URL('../../bin/orca-revive-wsl.bash', import.meta.url))
-  const cli = fileURLToPath(new URL('../../bin/orca-revive.mjs', import.meta.url))
-  const home = process.env.ORCA_REVIVE_WSL_HOME || ''
+  return new Promise((resolve, reject) => {
+    const child = execFile(exe, args, {
+      windowsHide: true, encoding: 'utf8', timeout, maxBuffer: 1024 * 1024,
+      env: { ...process.env, WSL_UTF8: '1' }
+    }, (error, stdout) => {
+      if (!error) resolve(stdout)
+      else reject(new Error(args[0] === '--list' ? 'Cannot list WSL distributions. Check wsl.exe --status.'
+        : 'Cannot verify the WSL2 guest. Check Bash, the Windows drive mount, interop and profile permissions.'))
+    })
+    child.stdin?.on('error', () => reject(new Error('WSL closed the profile input before the change was written.')))
+    child.stdin?.end(input)
+  })
+}
+
+export function guestHome() {
+  const home = process.env.ORCA_REVIVE_WSL_HOME
   if (home && !guestDirectory(home)) throw new Error('Invalid redirected WSL home.')
-  function invoke(args: string[], input?: string) {
-    const start = 'exec /bin/bash --noprofile --norc "$(wslpath -u "$1")" "${@:2}"'
-    return execFileSync(exe, ['--distribution', distro, '--cd', '/', '--exec', '/bin/bash', '--noprofile', '--norc',
-      '-c', start, 'revive', helper, ...args], { input, encoding: 'utf8', timeout: 30000, windowsHide: true })
-  }
+  return home || '-'
+}
+
+export function runGuest(distro: string, args: string[], input?: string) {
+  if (!validDistro(distro)) throw new Error('Specify one WSL2 distribution name.')
+  const helper = fileURLToPath(new URL('../../bin/orca-revive-wsl.bash', import.meta.url))
+  const start = 'exec /bin/bash --noprofile --norc "$(wslpath -u "$1")" "${@:2}"'
+  return runWsl(['--distribution', distro, '--cd', '/', '--exec', '/bin/bash', '--noprofile', '--norc',
+    '-c', start, 'revive', helper, ...args], input, 30000)
+}
+
+export function profileRevision(distro: string, uid: string, shell: string, path: string, hash: string) {
+  return checksum(JSON.stringify([distro, uid, shell, path, hash]))
+}
+
+export async function planWslHook(
+  paths: RevivePaths, distro: string, shell: string, action: 'install' | 'uninstall', nodeExe = process.execPath
+) {
+  if (process.platform !== 'win32') throw new Error('Run --wsl from Windows Node.js.')
+  if (shell !== 'bash' && shell !== 'zsh' && shell !== 'fish') throw new Error('Select --shell bash, zsh or fish for WSL2.')
+  if (action !== 'install' && action !== 'uninstall') throw new Error('Unknown WSL profile action.')
+  const home = guestHome()
   const [name, uid, rcPath, node, script, source, ...extra] =
-    invoke(['--probe', shell, home || '-', process.execPath, action]).split('\0')
+    (await runGuest(distro, ['--probe', shell, home, nodeExe, action])).split('\0')
   if (extra.length || source === undefined || !validDistro(name) || name.toLowerCase() !== distro.toLowerCase() ||
-      !/^\d{1,10}$/.test(uid) || ![rcPath, node, script].every(guestDirectory)) throw new Error('Could not verify the WSL2 profile.')
-  const block = action === 'install' ? wslProfile({ shell, distro: name, uid, helper: script, node, cli, paths,
+      !/^\d{1,10}$/.test(uid) || ![rcPath, script].every(guestDirectory) ||
+      (action === 'install' && !guestDirectory(node))) throw new Error('Could not verify the WSL2 profile.')
+  const block = action === 'install' ? wslProfile({ shell, distro: name, uid, helper: script, node, cli: wslCli, paths,
     userData: resolveOrcaUserDataDir() }, source) : null
   const next = editWslProfile(source, block)
   const change = { shell, distro: name, rcPath, action: source === next ? 'unchanged' :
     action === 'uninstall' ? 'remove' : source.includes(START) ? 'update' : 'install' }
-  return { change, apply() {
-    if (next !== source) invoke(['--update', shell, home || '-', uid, rcPath, checksum(source), checksum(next)], next)
+  const hash = checksum(source)
+  return { change, revision: profileRevision(name, uid, shell, rcPath, hash), async apply() {
+    if (next !== source) await runGuest(distro, ['--update', shell, home, uid, rcPath, hash, checksum(next)], next)
   } }
 }

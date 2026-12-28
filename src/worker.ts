@@ -23,6 +23,7 @@ import {
 } from './core/engine'
 import { installCliAndHooks } from './core/install-cli'
 import { listenForPowerShell } from './core/pwsh-handoff'
+import { changeWslHook, inspectWsl, type WslSetup } from './core/wsl-setup'
 import { resolveDaemonGenerationId, resolvePaths, spaceNameKey, spaceSlug } from './core/paths'
 import { checkedActions, previewRestore, type RestoreExecutor } from './core/restore'
 import {
@@ -64,6 +65,7 @@ const OBSERVED_KEY = 'observed_sessions'
 const FIXTURE_KEY = '__check_fixture__'
 
 type CheckFixture = {
+  wsl?: WslSetup
   runtimeId?: string
   status: ReviveStatusResult
   snapshots?: ReviveSnapshot[]
@@ -859,6 +861,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   // Panel request handlers.
+  let changingWsl = false
+  activeDisposables.push(
+    orca.panels.handle('revive.wsl.inspect', async input => {
+      const fixture = await readFixture(orca)
+      if (fixture) return fixture.wsl ?? { distros: [], connection: 'empty' as const, shells: [], message: 'No WSL2 fixture.' }
+      return inspectWsl(resolvePaths(), input)
+    }),
+    orca.panels.handle('revive.wsl.change', async input => {
+      if (await readFixture(orca)) throw new Error('Guest profile changes are unavailable in panel checks.')
+      if (process.platform !== 'win32') throw new Error('WSL2 setup requires Windows.')
+      if (changingWsl) throw new Error('A WSL2 profile change is already in progress.')
+      changingWsl = true
+      try {
+        return await changeWslHook(resolvePaths(), input)
+      } finally { changingWsl = false }
+    })
+  )
   activeDisposables.push(
     orca.panels.handle('revive.doctor.share', async () => {
       const manifest = fileURLToPath(new URL('../orca-plugin.json', import.meta.url))

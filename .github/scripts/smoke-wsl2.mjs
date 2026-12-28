@@ -207,11 +207,39 @@ try {
     writeFileSync('profile', original)
     bash('cp "$(wslpath -u "$1")" "$2"', join(root, 'profile'), rc)
     const profile = () => bash('cat -- "$1"', rc)
+    const scan = handlers.get('revive.wsl.inspect')
+    const edit = handlers.get('revive.wsl.change')
+    if (shell === 'bash') {
+      execFileSync(wsl, ['--terminate', distro], { timeout: 20000 })
+      const offline = await scan({ distro })
+      console.log('Cold inventory:', offline.connection, offline.distros.length)
+      assert.equal(offline.connection, 'stopped', JSON.stringify(offline))
+      assert.deepEqual(offline.shells, [])
+      assert.equal((await scan({ distro })).connection, 'stopped')
+      await assert.rejects(() => scan({ distro: 'Not-Registered', start: true }))
+    }
+    const data = await scan({ distro, start: shell === 'bash' })
+    assert.equal(data.connection, 'ready', JSON.stringify(data))
+    assert.deepEqual(data.shells.filter(s => s.available).map(s => s.shell), ['bash','zsh','fish'])
+    const selected = data.shells.find(s => s.shell === shell)
+    assert.equal(selected.state, 'missing')
+    assert.equal(selected.rcPath, rc)
+    const request = { distro, shell, action: 'install', revision: selected.revision }
+    await assert.rejects(() => edit({ ...request, rcPath: '/tmp/unrelated' }))
+    if (shell === 'bash') {
+      bash('printf "# concurrent edit\\n" >> "$1"', rc)
+      await assert.rejects(() => edit(request), /changed/)
+      assert.equal(profile(), original + '# concurrent edit\n')
+      bash('cp "$(wslpath -u "$1")" "$2"', join(root, 'profile'), rc)
+    }
     assert.equal(install(shell, 'install', '--dry-run').action, 'install')
     assert.equal(profile(), original)
-    assert.equal(install(shell, 'install', '--yes').rcPath, rc)
+    const installed = await edit(request)
+    assert.equal(installed.shells.find(s => s.shell === shell).state, 'installed')
+    assert.equal(installed.shells.filter(s => s.state === 'installed').length, 1)
+    await assert.rejects(() => edit(request), /changed/)
     assert.equal(install(shell, 'install', '--yes').action, 'unchanged')
-    console.log('Verified profile installation for', shell)
+    console.log('Verified live WSL2 discovery, panel hook install and stale change refusal for', shell)
     let savedCwd
     await interactive(shell, 'capture', async cwd => {
       savedCwd = cwd
@@ -276,7 +304,11 @@ try {
       settings.allowedPrograms = 'revive-task'
       console.log('Verified guest-only restart, exact agent resume, prompt scrubbing and typed input')
     }
-    assert.equal(install(shell, 'uninstall', '--yes').action, 'remove')
+    const live = await scan({ distro })
+    const revision = live.shells.find(s => s.shell === shell).revision
+    const removed = await edit({ distro, shell, action: 'uninstall', revision })
+    assert.equal(removed.shells.find(s => s.shell === shell).state, 'missing')
+    assert.equal(install(shell, 'uninstall', '--yes').action, 'unchanged')
     assert.equal(profile(), original)
     deactivate()
     console.log('WSL2', shell, 'passed capture, settings, wrong pane, changed PTY, exact argv/cwd, single launch and uninstall')

@@ -5,29 +5,75 @@ set -u
 kernel=$(</proc/sys/kernel/osrelease)
 [[ $kernel == *[Mm]icrosoft*WSL2* ]] || exit 1
 
-# Probe and commit run only during an explicit Windows install/uninstall. Verify
-# the profile in the guest filesystem, where symlinks and permissions are known.
-if [[ $1 == --probe || $1 == --update ]]; then
+# Discovery returns only guest and managed block metadata. The complete
+# profile crosses to the CLI only when the user selects an edit or preview.
+if [[ $1 == --inspect || $1 == --probe || $1 == --update ]]; then
   set -eo pipefail
-  export PATH=/usr/bin:/bin
+  export PATH=/usr/local/bin:/usr/bin:/bin
   home=$3
   if [[ $home == - ]]; then home=$HOME; fi
   [[ $home == /* && $home != / && -d $home && $(realpath -e -- "$home") == "$home" ]]
-  case "$2" in
-    bash) rc=$home/.bashrc ;;
-    zsh) rc=${ZDOTDIR:-$home}/.zshrc ;;
-    fish) rc=${XDG_CONFIG_HOME:-$home/.config}/fish/config.fish ;;
-    *) exit 1 ;;
-  esac
-  [[ $rc == "$home/"* && ! -L $rc && $(realpath -m -- "$rc") == "$rc" ]]
-  [[ ! -e $rc || ( -f $rc && -O $rc && -r $rc && -w $rc ) ]]
+  profile() {
+    case "$1" in
+      bash) rc=$home/.bashrc ;;
+      zsh) rc=${ZDOTDIR:-$home}/.zshrc ;;
+      fish) rc=${XDG_CONFIG_HOME:-$home/.config}/fish/config.fish ;;
+      *) return 1 ;;
+    esac
+    [[ $rc == "$home/"* && ! -L $rc && $(realpath -m -- "$rc") == "$rc" ]] || return 1
+    [[ ! -e $rc || ( -f $rc && -O $rc && -r $rc && -w $rc ) ]]
+  }
+  if [[ $1 != --update ]]; then
+    node=-
+    connection=missing_node
+    if [[ $4 != - ]]; then
+      node=$(wslpath -u "$4") || node=-
+      connection=interop
+      if [[ -x $node && -n ${WSL_INTEROP-} ]]; then
+        version=$("$node" -p 'process.platform + "/" + process.versions.node' 2>/dev/null) || version=''
+        if [[ $version =~ ^win32/([0-9]+)\.([0-9]+)\. ]]; then
+          connection=old_node
+          if (( BASH_REMATCH[1] > 22 || BASH_REMATCH[1] == 22 && BASH_REMATCH[2] >= 15 )); then connection=ready; fi
+        fi
+      fi
+    fi
+    if ! type -P stty >/dev/null; then connection=no_stty; fi
+  fi
+  if [[ $1 == --inspect ]]; then
+    login=$(getent passwd "$UID" 2>/dev/null) || login=''
+    printf '%s\0' "$WSL_DISTRO_NAME" "$UID" "${login##*/}" "$connection" "$node" "$0"
+    for shell in bash zsh fish; do
+      available=0
+      if type -P "$shell" >/dev/null; then available=1; fi
+      rc='' hash='' install='' block='' state=blocked
+      if profile "$shell"; then
+        file=$rc
+        if [[ ! -e $file ]]; then file=/dev/null; fi
+        hash=$(sha256sum < "$file")
+        hash=${hash%% *}
+        if grep -qE 'orca-revive-wsl' "$file"; then
+          if [[ $(grep -cFx '# >>> orca-revive-wsl >>>' "$file") == 1 &&
+                $(grep -cFx '# <<< orca-revive-wsl <<<' "$file") == 1 ]]; then
+            install=$(sed -n 's/^# orca-revive-wsl-v1 \([0-9a-f]\{32\}\)$/\1/p' "$file")
+            if [[ $install =~ ^[0-9a-f]{32}$ ]]; then
+              state=managed
+              block=$(sed -n '/^# >>> orca-revive-wsl >>>$/,/^# <<< orca-revive-wsl <<<$/{p;}' "$file" | sha256sum)
+              block=${block%% *}
+            fi
+          fi
+        elif ! grep -qF '# >>> orca-revive >>>' "$file" && ! grep -q $'\r' "$file"; then
+          state=missing
+        fi
+      fi
+      printf '%s\0' "$shell" "$available" "$rc" "$state" "$hash" "$install" "$block"
+    done
+    exit 0
+  fi
+  profile "$2"
   if [[ $1 == --probe ]]; then
-    node=$(wslpath -u "$4")
     if [[ $5 == install ]]; then
-      [[ -x $node && -n ${WSL_INTEROP-} ]]
+      [[ $connection == ready ]]
       type -P "$2" >/dev/null
-      type -P stty >/dev/null
-      "$node" -e 'process.exit(process.platform === "win32" ? 0 : 1)'
     fi
     printf '%s\0' "$WSL_DISTRO_NAME" "$UID" "$rc" "$node" "$0"
     if [[ -f $rc ]]; then cat -- "$rc"; fi

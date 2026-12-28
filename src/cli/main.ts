@@ -387,12 +387,12 @@ export async function runCli(argv: string[]): Promise<number> {
     if ((cmd === 'install' || cmd === 'uninstall') && flags.has('--wsl')) {
       const { planWslHook } = await import('../core/wsl-hooks')
       const dryRun = getBool(flags, '--dry-run')
-      const plan = planWslHook(paths, getString(flags, '--wsl') ?? '', getString(flags, '--shell') ?? '', cmd)
+      const plan = await planWslHook(paths, getString(flags, '--wsl') ?? '', getString(flags, '--shell') ?? '', cmd)
       const { change } = plan
       const description = `${change.action} WSL2 hook in ${change.distro} ${change.rcPath}`
       if (!dryRun && change.action !== 'unchanged') {
         if (!getBool(flags, '--yes') && !await confirmPrompt(`Proceed to ${description}?`)) return 1
-        plan.apply()
+        await plan.apply()
       }
       if (asJson) emitJson({ result: { dryRun, changes: [change] } })
       else process.stdout.write(`${dryRun ? 'Preview: ' : ''}${description}\n`)

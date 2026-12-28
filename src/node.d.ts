@@ -134,7 +134,7 @@ declare module 'node:child_process' {
     args: readonly string[],
     options: ExecFileOptions,
     callback: (error: Error | null, stdout: string, stderr: string) => void
-  ): void
+  ): { stdin: { end(value?: string): void; on(event: 'error', listener: (err: Error) => void): void } | null }
   export function execFileSync(file: string, args?: readonly string[], options?: ExecFileOptions): string
 }
 

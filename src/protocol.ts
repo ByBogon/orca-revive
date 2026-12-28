@@ -1,4 +1,6 @@
 // Shared panel <-> worker contract read by both src/panel.tsx and src/worker.ts.
+import type { WslChange, WslInspect, WslSetup } from './core/wsl-setup'
+export type { WslChange, WslInspect, WslSetup }
 import type {
   ConfirmedPane,
   DiagnosticReport,
@@ -49,6 +51,8 @@ export type InstallSetupOutput = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'revive.wsl.inspect': { input: WslInspect; output: WslSetup }
+    'revive.wsl.change': { input: WslChange; output: WslSetup }
     'revive.doctor.share': { output: SupportSummary }
     'revive.doctor': {
       output: DiagnosticReport

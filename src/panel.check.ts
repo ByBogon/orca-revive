@@ -244,6 +244,15 @@ export default defineCheck({
     persisted: { plugin: { activeTab: 'setup' } },
     storage: {
       __check_fixture__: {
+        wsl: {
+          distros: [{ name: 'Ubuntu', running: true, isDefault: true }, { name: 'Debian', running: false, isDefault: false }],
+          distro: 'Ubuntu', uid: '1000', connection: 'ready', message: 'Connected to Windows Node.js through WSL2.',
+          loginShell: 'bash', shells: [
+            { shell: 'bash', available: true, state: 'installed', rcPath: '/tmp/fixture/.bashrc', revision: 'a'.repeat(64),
+              last: { code: 'typing', at: 1798000000000, message: 'Pending keyboard input was preserved. The program was not started.' } },
+            { shell: 'zsh', available: true, state: 'missing', rcPath: '/tmp/fixture/.zshrc', revision: 'b'.repeat(64) }
+          ]
+        },
         status: {
           latest: null,
           snapshots: [],

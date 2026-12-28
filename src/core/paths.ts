@@ -92,6 +92,15 @@ function findOnPath(name: string, pathEnv: string | undefined): string | null {
   return null
 }
 
+// The desktop worker can be an Electron executable. Guest hooks require a
+// standalone Windows node.exe, even when the worker also exposes Node APIs.
+export function windowsNode(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (process.platform !== 'win32') return null
+  const systemNode = env.ProgramFiles && join(env.ProgramFiles, 'nodejs', 'node.exe')
+  return findOnPath('node.exe', env.PATH) ??
+    (systemNode && isAbsolute(systemNode) && isExecutable(systemNode) ? systemNode : null)
+}
+
 export function resolveOrcaBinary(
   explicit?: string,
   env: NodeJS.ProcessEnv = process.env,
