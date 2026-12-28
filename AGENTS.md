@@ -34,7 +34,7 @@ Follow these rules whenever modifying **Revive** (`ByBogon/orca-revive`). Orca's
 - Only cut a new tag when shipping changes to installable files (`orca-plugin.json`, `assets/**`, `bin/**`, `src/**` excluding tests/checks). Never tag or push unless asked.
 - **Never delete, move, or force-push an indexed tag** (currently locked: `v0.1.0` -> `af101e974fac1026f04e0560503791720a60c4cb`, `v0.2.0` -> `d4496b387100e3203466ec7b8e8d2a0b8ee51d4e`, `v0.2.1` -> `385b3e3b34b276c2a4a20a796ec40f4fa6171d74`, `v0.3.0` -> `0b364edbece84f6e5bed9fbdc412b6075784778e`).
 - Keep all 5 version locations synchronized: `orca-plugin.json`, `package.json`, `bin/orca-revive.mjs`, `src/cli/main.ts`, and `CHANGELOG.md`.
-- Avoid unnecessary changes to `capabilities`, `execution`, or `contributes.{commands,keybindings,panels,events,vmRecipes}`, which trigger Orca re-approval prompts on update.
+- Avoid unnecessary changes to `capabilities`, `execution`, or `contributes.{commands,keybindings,panels,events,settings,vmRecipes}`, which can trigger Orca re-approval prompts on update.
 
 ## Required Checks Before Finishing
 

@@ -121,6 +121,15 @@ function contribKeys(manifest, field, keyFn) {
   return new Set(list.map(keyFn).filter(Boolean))
 }
 
+// Orca's plugin-update-access-growth.ts excludes only display text for settings.
+function settingDefinitions(manifest) {
+  const display = new Set(['title', 'description', 'placeholder', 'enumLabels'])
+  return new Map((manifest.contributes?.settings ?? []).map((setting) => [
+    setting.key,
+    JSON.stringify(Object.entries(setting).filter(([field]) => !display.has(field)))
+  ]))
+}
+
 function detectReapprovalTriggers(baseManifest, currentManifest) {
   const triggers = []
   if (!baseManifest) return triggers
@@ -148,6 +157,12 @@ function detectReapprovalTriggers(baseManifest, currentManifest) {
     for (const key of contribKeys(currentManifest, field, keyFn)) {
       if (!baseSet.has(key)) triggers.push(`added contributes.${field}: ${key}`)
     }
+  }
+
+  const previousSettings = settingDefinitions(baseManifest)
+  for (const [key, definition] of settingDefinitions(currentManifest)) {
+    if (!previousSettings.has(key)) triggers.push(`added contributes.settings: ${key}`)
+    else if (previousSettings.get(key) !== definition) triggers.push(`changed contributes.settings: ${key}`)
   }
 
   return triggers
@@ -234,9 +249,11 @@ const committedChanged = latestTag
 const allChanged = [...new Set([...committedChanged, ...dirtyPaths])].sort()
 const runtimeChanges = allChanged.filter(isInstallableRuntimePath)
 
+// A tag-triggered run already has the new tag. Compare approvals with its predecessor.
+const approvalBase = args.tag && args.tag === latestTag?.tag ? parsedTags.at(-2) : latestTag
 let baseManifest = null
-if (latestTag) {
-  const rawBase = gitTry(['show', `${latestTag.tag}:orca-plugin.json`])
+if (approvalBase) {
+  const rawBase = gitTry(['show', `${approvalBase.tag}:orca-plugin.json`])
   if (rawBase) {
     try {
       baseManifest = JSON.parse(rawBase)
@@ -298,6 +315,7 @@ const report = {
   runtimeChangesSinceLatestTag: runtimeChanges,
   releaseNeeded: runtimeChanges.length > 0,
   suggestedNextVersions: runtimeChanges.length > 0 && latestTag ? { patch: nextPatch, minor: nextMinor } : null,
+  reapprovalBaseTag: approvalBase?.tag ?? null,
   reapprovalRequired: reapprovalTriggers.length > 0,
   reapprovalTriggers,
   errors
@@ -313,6 +331,9 @@ if (args.asJson) {
     `Release checks passed (version=${manifestVersion}, latestTag=${latestTag?.tag ?? 'none'}, ` +
       `runtimeChanges=${runtimeChanges.length}, reapprovalRequired=${report.reapprovalRequired})`
   )
+  for (const trigger of reapprovalTriggers) {
+    console.log(`  Re-approval since ${approvalBase.tag}: ${trigger}`)
+  }
   if (runtimeChanges.length > 0) {
     console.log(
       `  Unreleased runtime files since ${latestTag?.tag ?? 'start'}: ${runtimeChanges.join(', ')}`

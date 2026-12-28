@@ -58,10 +58,11 @@ Orca asks users to approve a plugin once per authority level:
 - **Re-approval required:** Any release that:
   - adds a `capabilities` entry,
   - raises `execution`,
+  - adds a setting or changes its definition, including a default or an enum value,
   - adds `contributes.commands`, `contributes.keybindings`, `contributes.panels`, `contributes.events`, or `contributes.vmRecipes`, or
   - moves the repository or plugin root directory.
 
-`npm run release:check` diffs the current `orca-plugin.json` against the latest tag's `orca-plugin.json` and lists any `reapprovalTriggers`. If you add a capability, document its exact reason in [`SECURITY.md`](../SECURITY.md) (`npm run hygiene` enforces this).
+`npm run release:check` compares the current manifest with the latest tag. When `--tag` names the latest tag itself, the approval check uses the preceding release. The JSON report names the comparison tag in `reapprovalBaseTag` and lists `reapprovalTriggers`. Orca ignores edits to a setting's title, description, placeholder and enum labels when [checking update access](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/plugins/approval/plugin-update-access-growth.ts). Review Orca's own update prompt before approval. If you add a capability, document its exact reason in [`SECURITY.md`](../SECURITY.md) (`npm run hygiene` enforces this).
 
 ## 5. Five-Way Version Sync
 

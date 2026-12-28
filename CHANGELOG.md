@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [0.4.0] - 2026-12-28
 
+### Updating from 0.3.0
+
+Orca asks for approval because this release adds the **Agent recovery** setting. The plugin requests the same capabilities and execution level as 0.3.0.
+
 ### Added
 
 - Group recovery by workspace, highlight missing, failed and unverified panes, and jump to the tab that is already running a program.
