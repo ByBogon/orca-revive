@@ -134,6 +134,15 @@ export default defineCheck({
               agentPaneCount: 1
             }
           },
+          readiness: {
+            snapshotId: 'snap-2026-12-27-001', scope: 'latest',
+            counts: { candidate: 2, manual: 1, managed: 0, blocked: 0 },
+            rows: READY_PANES.map((pane, i) => ({
+              key: i === 2 ? BASE_WORKSPACES[1].id + '::term_3' : pane.key,
+              state: i === 2 ? 'manual' : 'candidate', reasonCode: i === 2 ? 'new_tab' : 'allowed',
+              nextAction: i === 2 ? 'Use Restore missing to open a tab after restart.' : 'Eligible if this pane returns idle.'
+            }))
+          },
           snapshots: [
             {
               id: 'snap-2026-12-27-001', pinned: true,

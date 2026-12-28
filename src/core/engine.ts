@@ -1,3 +1,4 @@
+import { assessReadiness } from './readiness'
 import { locationProbe, observedHost } from './location'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -13,7 +14,7 @@ import {
 import { indexActivity, pendingLaunch } from './activity'
 import { buildSnapshotFromInputs, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
 import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
-import { platformSupport } from './platform'
+import { localSupport, platformSupport } from './platform'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
@@ -372,6 +373,7 @@ export async function getReviveStatus(params: {
   paths: RevivePaths
   runtime: RuntimeStateSnapshot | null
   config?: ReviveConfig
+  configError?: string
   configExists?: boolean
   configSource?: ReviveConfigSummary['source']
   binPath?: string | null
@@ -379,7 +381,7 @@ export async function getReviveStatus(params: {
   homeDir?: string
 }): Promise<ReviveStatusResult> {
   const loaded = params.config
-    ? { config: params.config, exists: Boolean(params.configExists), fileKeys: [], error: undefined }
+    ? { config: params.config, exists: Boolean(params.configExists), fileKeys: [], error: params.configError }
     : inspectConfigFile(params.paths.configFile)
   const snapshots = listSnapshots(params.paths)
   const inspected = inspectLatestSnapshot(params.paths, snapshots)
@@ -415,6 +417,16 @@ export async function getReviveStatus(params: {
   })
 
   return {
+    ...(latest ? { readiness: assessReadiness(latest, loaded.config, {
+      scope: params.snapshotSelector && latest.id !== inspected.snapshot?.id ? 'selected' : 'latest',
+      supported: localSupport(params.env).sendShellCommand,
+      pending: Boolean(journal?.pending || recovery.error || inspected.warning),
+      configError: Boolean(loaded.error),
+      acknowledged: journal ? acknowledgedPaneKeys(journal, latest.id) : undefined,
+      destinations: new Map(preview.rows.map(row => [row.key, {
+        location: row.locationState ?? 'unknown', available: Boolean(row.targetHandle), unavailable: row.destinationUnavailable
+      }]))
+    }) } : {}),
     ...(inspected.warning ? { snapshotWarning: inspected.warning } : {}),
     latest: latest
       ? {

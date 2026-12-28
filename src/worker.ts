@@ -548,6 +548,7 @@ async function computeStatus(
     runtime,
     config,
     configExists: exists,
+    configError: error,
     configSource: source
   })
 

@@ -2,17 +2,12 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import {
   agentRestoreMode,
-  agentCommand,
   buildAgentResumeCommand,
   canUseOrcaAgentResume,
-  hasControlCharacters,
-  isAgentAllowed,
-  isProgramAllowed,
-  isRecognizedAgentExecutable,
-  isValidSessionId,
   orcaResumeAgentId,
   shellQuote
 } from './agents'
+import { evaluatePolicy } from './readiness'
 import { inspectDirectory, locationProbe, sameLocation } from './location'
 import { destinationSupport } from './platform'
 import { indexActivity, pendingLaunch } from './activity'
@@ -79,86 +74,25 @@ function buildCommandForPane(
   config: ReviveConfig,
   targetWorktreePath?: string
 ): { allowed: boolean; isAgent: boolean; command?: string; reason: string } {
-  if (pane.agent) {
-    if (!isValidSessionId(pane.agent.sessionId)) {
-      return { allowed: false, isAgent: true, reason: 'agent session ID unavailable or invalid' }
+  const policy = evaluatePolicy(pane, config)
+  const isAgent = Boolean(pane.agent || policy.reasonCode === 'raw_agent')
+  if (!policy.allowed) {
+    const name = pane.agent?.launcherExecutable ?? pane.agent?.agent ?? pane.executable
+    const reasons = {
+      idle: 'idle shell', invalid_session: 'agent session ID unavailable or invalid',
+      invalid_profile: 'agent profile directory is missing or not absolute',
+      managed: 'agent recovery is managed by Orca', agents_disabled: 'resume_agents is false',
+      raw_agent: 'agent session ID unavailable (refusing raw launch replay)',
+      not_allowed: `"${name}" is not in allowed_programs`,
+      unsafe_input: 'command contains control characters or newlines', allowed: ''
     }
-    if (pane.agent.profileExplicit && !pane.agent.launcherExecutable &&
-        (!pane.agent.profileDir || !isAbsolute(pane.agent.profileDir))) {
-      return { allowed: false, isAgent: true, reason: 'agent profile directory is missing or not absolute' }
-    }
-    if (agentRestoreMode(config) === 'orca') {
-      return {
-        allowed: false,
-        isAgent: true,
-        reason: config.resume_agents ? 'agent recovery is managed by Orca' : 'resume_agents is false'
-      }
-    }
-    if (!isAgentAllowed(pane.agent, config)) {
-      const name = pane.agent.launcherExecutable ?? pane.agent.agent
-      return {
-        allowed: false,
-        isAgent: true,
-        reason: `"${name}" is not in allowed_programs`
-      }
-    }
-    const resumeCmd = buildAgentResumeCommand(pane.agent, config)
-    const needsCd = pane.cwd && targetWorktreePath !== pane.cwd
-    const fullCmd = needsCd ? `cd ${shellQuote(pane.cwd)} && ${resumeCmd}` : resumeCmd
-    if (hasControlCharacters(fullCmd)) {
-      return {
-        allowed: false,
-        isAgent: true,
-        reason: 'command contains control characters or newlines'
-      }
-    }
-    return {
-      allowed: true,
-      isAgent: true,
-      command: fullCmd,
-      reason: `resume ${pane.agent.agent} session ${pane.agent.sessionId.slice(0, 12)}`
-    }
+    return { allowed: false, isAgent, reason: reasons[policy.reasonCode] }
   }
-
-  if (pane.isIdleShell || !pane.command || !pane.executable) {
-    return {
-      allowed: false,
-      isAgent: false,
-      reason: 'idle shell'
-    }
-  }
-
-  if (isRecognizedAgentExecutable(pane.executable, config.agent_launchers) ||
-      agentCommand(pane.command, pane.argv, config.agent_launchers)) {
-    return {
-      allowed: false,
-      isAgent: true,
-      reason: 'agent session ID unavailable (refusing raw launch replay)'
-    }
-  }
-
-  if (!isProgramAllowed(pane.executable, config)) {
-    return {
-      allowed: false,
-      isAgent: false,
-      reason: `"${pane.executable}" is not in allowed_programs`
-    }
-  }
-
+  const launch = pane.agent ? buildAgentResumeCommand(pane.agent, config) : pane.command!
   const needsCd = pane.cwd && targetWorktreePath !== pane.cwd
-  const fullCmd = needsCd ? `cd ${shellQuote(pane.cwd)} && ${pane.command}` : pane.command
-  if (hasControlCharacters(fullCmd)) {
-    return {
-      allowed: false,
-      isAgent: false,
-      reason: 'command contains control characters or newlines'
-    }
-  }
   return {
-    allowed: true,
-    isAgent: false,
-    command: fullCmd,
-    reason: `relaunch ${pane.executable}`
+    allowed: true, isAgent, command: needsCd ? `cd ${shellQuote(pane.cwd)} && ${launch}` : launch,
+    reason: pane.agent ? `resume ${pane.agent.agent} session ${pane.agent.sessionId.slice(0, 12)}` : `relaunch ${pane.executable}`
   }
 }
 
@@ -345,6 +279,8 @@ export function previewRestore(params: {
       const row: PanePreviewRow = {
         ...(location ? { location } : {}),
         locationState: state,
+        ...(match?.blocked || live?.connected === false || live?.writable === false || live?.orphaned
+          ? { destinationUnavailable: true } : {}),
         ...(branchChanged || (pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
           ? { requiresSelection: true } : {}),
         ...(recoveryState ? { recoveryState } : {}),

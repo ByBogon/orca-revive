@@ -347,7 +347,7 @@ test('relaunch uses the snapshot shown in the decision table after autosave', as
   view = await mount(panel, { host })
   current = updated
   await view.post('revive.changed', updated)
-  const rows = view.rowsOf({ label: 'Next start decisions' })
+  const rows = view.rowsOf({ label: 'Recovery decisions' })
   const shownId = rows.includes('ws::term_3') ? 'snap-002' : 'snap-001'
   await view.press({ text: 'Relaunch idle panes' })
   await view.press({ text: 'Confirm Relaunch' })
@@ -373,7 +373,7 @@ test('panel submits only checked eligible panes, with exact commands and a fresh
     }
   } })
   view = await mount(panel, { host })
-  const table = { label: 'Next start decisions' }
+  const table = { label: 'Recovery decisions' }
   await view.toggle({ type: 'Collapsible', label: 'Commands and reasons' })
   assert.ok(view.find({ text: /agent session ID unavailable/ }))
   assert.equal(view.find({ text: /private blocked text/ }), null)
@@ -441,10 +441,10 @@ test('history stays pinned across autosaves until retention deletes it, without 
   view = await mount(panel, { host })
   await view.select({ label: 'Snapshot history' }, 'snap-001')
   await view.post('revive.changed', newer)
-  assert.deepEqual(view.rowsOf({ label: 'Next start decisions' }), ['ws::term_1'])
+  assert.deepEqual(view.rowsOf({ label: 'Recovery decisions' }), ['ws::term_1'])
   await view.press({ text: 'Delete snapshot' })
   await view.post('revive.changed', { ...newer, snapshots: [newer.snapshots[0]] })
-  assert.deepEqual(view.rowsOf({ label: 'Next start decisions' }), ['ws::term_2'])
+  assert.deepEqual(view.rowsOf({ label: 'Recovery decisions' }), ['ws::term_2'])
   assert.equal(view.find({ text: 'Confirm delete snapshot' }), null)
   assert.deepEqual(view.errors, [])
 })
@@ -558,7 +558,7 @@ test('a busy pane remains focusable without being added to the relaunch selectio
   await view.toggle({ type: 'Collapsible', label: 'Commands and reasons' })
   await view.press({ text: 'Focus pane' })
   assert.deepEqual(focused, ['term_1'])
-  assert.deepEqual(view.valueOf({ label: 'Next start decisions' }), ['ws::term_2'])
+  assert.deepEqual(view.valueOf({ label: 'Recovery decisions' }), ['ws::term_2'])
   assert.deepEqual(view.errors, [])
 })
 
@@ -760,4 +760,26 @@ test('a queued shell is focusable and excluded from restore while waiting for En
   assert.equal(view.find({ text: 'Relaunch idle panes' })?.disabled, true)
   assert.equal(view.find({ text: 'Restore missing' })?.disabled, true)
   assert.deepEqual(view.errors, [])
+})
+
+test('next start previews an already running task and exposes advice without a launch action', async () => {
+  const status = sampleStatus()
+  status.readiness = {
+    snapshotId: status.latest!.id, scope: 'latest', counts: { candidate: 1, manual: 0, blocked: 1, managed: 0 },
+    rows: [
+      { key: status.panes[0].key, state: 'candidate', reasonCode: 'allowed', nextAction: 'Eligible after restart.' },
+      { key: status.panes[1].key, state: 'blocked', reasonCode: 'missing', nextAction: 'Working folder missing.' }
+    ]
+  }
+  status.panes[0].recoveryState = 'running'
+  status.panes[0].decision = 'pane_busy'
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  await view.press({ text: '1 candidate' })
+  assert.ok(view.find({ text: /Eligible after restart/ }))
+  await view.press({ text: '1 blocked' })
+  assert.ok(view.find({ text: /Working folder missing/ }))
+  assert.equal(view.find({ text: /Eligible after restart/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
 })

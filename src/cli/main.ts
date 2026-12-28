@@ -265,12 +265,20 @@ function printStatusHuman(status: ReviveStatusResult): void {
   if (status.snapshotWarning) process.stdout.write('Warning: ' + status.snapshotWarning + '\n')
   if (status.latest) {
     process.stdout.write(
-      `${status.snapshotWarning ? 'Last valid' : 'Latest'} snapshot: ${status.latest.id}${status.latest.pinned ? ' [pinned]' : ''} (${status.latest.createdAt}) — ` +
+      `${status.readiness?.scope === 'selected' ? 'Selected' : status.snapshotWarning ? 'Last valid' : 'Latest'} snapshot: ${status.latest.id}${status.latest.pinned ? ' [pinned]' : ''} (${status.latest.createdAt}) — ` +
         `${status.latest.summary.commandPaneCount} of ${status.latest.summary.paneCount} panes with a command ` +
         `(${status.latest.summary.agentPaneCount} agent)\n`
     )
   } else {
     process.stdout.write('No snapshot yet. Run `orca-revive save` or enable auto_save.\n')
+  }
+  if (status.readiness) {
+    const { candidate, manual, managed, blocked } = status.readiness.counts
+    const label = status.readiness.scope === 'selected' ? 'Selected snapshot (automatic target unchanged)' : 'Next start'
+    process.stdout.write(`${label}  ${candidate} candidates · ${manual} manual · ${managed} Orca managed · ${blocked} blocked\n`)
+    for (const row of status.readiness.rows) {
+      if (row.state === 'manual' || row.state === 'blocked') process.stdout.write(`  - ${row.key} [${row.reasonCode}] ${row.nextAction}\n`)
+    }
   }
   if (status.recovery.error) process.stdout.write('Warning: ' + status.recovery.error + '\n')
   if (status.recovery.pending) {
@@ -653,7 +661,7 @@ export async function runCli(argv: string[]): Promise<number> {
       } catch {
         runtime = null
       }
-      const status = await getReviveStatus({ paths, runtime })
+      const status = await getReviveStatus({ paths, runtime, snapshotSelector: getString(flags, '--snapshot') })
       if (status.lockBusy && asJson) {
         emitJson({ status: 'operation_in_progress' })
         return 0

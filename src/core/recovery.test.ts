@@ -449,3 +449,18 @@ test('explicit copying accepts a distinct root but binds the chosen host, path a
   state.inspectDirectory = () => 'missing'
   assert.equal(plan().rows[0].notes.join(' ').includes('npm run dev'), false)
 })
+
+test('a running command can still be a next-start candidate while history stays manual', async () => {
+  const paths = resolvePaths()
+  const first = snapshot(server)
+  saveSnapshot(paths, first, 10)
+  saveSnapshot(paths, { ...first, id: 'two', createdAtMs: 2 }, 10)
+  const opts = { paths, runtime: runtime({ liveProcesses: [live] }), config }
+  const status = await getReviveStatus(opts)
+  assert.equal(status.panes[0].recoveryState, 'running')
+  assert.equal(status.readiness?.counts.candidate, 1)
+  const history = await getReviveStatus({ ...opts, snapshotSelector: first.id })
+  assert.equal(history.readiness?.scope, 'selected')
+  assert.equal(history.readiness?.counts.candidate, 0)
+  assert.equal((await getReviveStatus(opts)).latest?.id, 'two')
+})

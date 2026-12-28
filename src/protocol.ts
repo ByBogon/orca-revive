@@ -8,6 +8,7 @@ import type {
   RestorePreviewResult,
   RestoreResult,
   SnapshotComparison,
+  ReadinessReport,
   ReviveStatusResult,
   SupportedShell
 } from './core/types'
@@ -21,6 +22,7 @@ export type {
   RestorePreviewResult,
   RestoreResult,
   SnapshotComparison,
+  ReadinessReport,
   ReviveStatusResult,
   SupportedShell
 }

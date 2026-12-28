@@ -33,6 +33,7 @@ import type { DiagnosticReport, MigrationReport, ReviveStatusResult, SnapshotCom
 
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
 const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
+const readinessFilter = atom('readinessFilter', '')
 const statusAtom = atom<ReviveStatusResult | null>('status', null)
 // An empty selection follows the newest snapshot. Only status.latest identifies the displayed plan.
 const selectedSnapshotId = atom('selectedSnapshotId', '')
@@ -137,7 +138,7 @@ function applyStatus(next: ReviveStatusResult): void {
   if (selection && next.latest?.id !== selection) {
     if (next.snapshots.some((snapshot) => snapshot.id === selection)) {
       // A push always describes the newest snapshot. Ask for fresh decisions on the selected one.
-      if (current?.latest?.id === selection) set(statusAtom, { ...next, latest: current.latest, panes: current.panes })
+      if (current?.latest?.id === selection) set(statusAtom, { ...next, latest: current.latest, panes: current.panes, readiness: current.readiness })
       void refreshStatus(selection)
       return
     }
@@ -155,7 +156,10 @@ function applyStatus(next: ReviveStatusResult): void {
       JSON.stringify(current?.panes) !== JSON.stringify(next.panes)) {
     set(confirmAction, null)
   }
-  if (changed) set(selectedPanes, null)
+  if (changed) {
+    set(readinessFilter, '')
+    set(selectedPanes, null)
+  }
   else if (read(selectedPanes) !== null) {
     const previous = new Map(current?.panes.map((row) => [row.key, row]))
     set(selectedPanes, selectedRows(next).filter((row) => {
@@ -216,6 +220,48 @@ async function handleDiagnostics(): Promise<void> {
   } finally {
     set(busyActionAtom, null)
   }
+}
+
+function readinessCard(status: ReviveStatusResult) {
+  const report = status.readiness
+  if (!report || report.snapshotId !== status.latest?.id || !report.rows.length) return null
+  const filter = read(readinessFilter)
+  const byKey = new Map(status.panes.map(p => [p.key, p]))
+  const selected = report.scope === 'selected'
+  const states = ['candidate', 'manual', 'managed', 'blocked'] as const
+  return (
+    <Card title={selected ? 'Selected snapshot' : 'Next start'}
+      description={selected ? 'Review only. The automatic startup snapshot is unchanged.' : 'Estimate for a restart. Select a count to see why.'}>
+      <Stack gap="xs">
+        <Row gap="xs" wrap align="center">
+          {states.map(state => {
+            const count = report.counts[state]
+            const label = state === 'managed' ? 'Orca managed' : state === 'candidate' && count !== 1 ? 'candidates' : state
+            return (
+              <Button key={state} size="xs" variant={filter === state ? undefined : 'outline'}
+                disabled={!count} onPress={() => set(readinessFilter, filter === state ? '' : state)}>
+                {`${count} ${label}`}
+              </Button>
+            )
+          })}
+        </Row>
+        {report.rows.filter(row => row.state === filter).map(row => {
+          const pane = byKey.get(row.key)
+          if (!pane) return null
+          return (
+            <Stack gap="xs" key={row.key}>
+              <Text size="sm">{`${pane.workspaceName} · ${pane.tabTitle ?? pane.handle} · ${pane.program}`}</Text>
+              <Text size="xs">{row.nextAction}</Text>
+              <Collapsible title="View location">
+                <Text size="xs">{pane.cwd}</Text>
+                {pane.locationState === 'branch_changed' ? <Text size="xs">{pane.reason}</Text> : null}
+              </Collapsible>
+            </Stack>
+          )
+        })}
+      </Stack>
+    </Card>
+  )
 }
 
 function diagnosticsCard(isBusy: boolean) {
@@ -819,6 +865,7 @@ export default function Panel() {
           <Stack gap="sm">
             {status.panes.length ? (
               <Stack gap="sm">
+                {readinessCard(status)}
                 <Card title="Recovery" description={read(selectedSnapshotId) ? 'Selected snapshot' : status.snapshotWarning ? 'Last valid snapshot' : 'Latest snapshot'}>
                   <Stack gap="xs">
                     <Row gap="xs" wrap align="center">
@@ -871,7 +918,7 @@ export default function Panel() {
                   <Text size="xs" muted>Manual retry only for acknowledged interruptions. Select a pane to include it.</Text>
                 ) : null}
                 {Array.from(groups.values()).map((rows) => recoveryGroup(rows,
-                  groups.size === 1 ? 'Next start decisions' : `Recovery · ${rows[0].worktreeId}`, checked, isBusy))}
+                  groups.size === 1 ? 'Recovery decisions' : `Recovery · ${rows[0].worktreeId}`, checked, isBusy))}
                 {!confirming ? (
                   <Collapsible title="Commands and reasons">
                     {paneDetails(attention, isBusy)}

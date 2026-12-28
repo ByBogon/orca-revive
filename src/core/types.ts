@@ -164,6 +164,7 @@ export type RecoveryLocation = { hostId: string; path: string; branch: string | 
 export type PanePreviewRow = {
   location?: RecoveryLocation
   locationState?: LocationState
+  destinationUnavailable?: boolean
   autoRestoreBlocked?: boolean
   requiresSelection?: boolean
   recoveryState?: 'running' | 'managed' | 'queued' | 'unverified' | 'failed'
@@ -388,7 +389,21 @@ export type LiveWorkspaceSummary = {
   terminalCount: number
 }
 
+export type ReadinessState = 'candidate' | 'manual' | 'managed' | 'blocked'
+export type PolicyReason = 'allowed' | 'idle' | 'invalid_session' | 'invalid_profile' | 'managed' |
+  'agents_disabled' | 'not_allowed' | 'raw_agent' | 'unsafe_input'
+export type ReadinessReason = PolicyReason | 'config' | 'pending' | 'unsupported' | 'missing' | 'host_changed' |
+  'path_changed' | 'unknown' | 'branch_changed' | 'new_tab' | 'selected' | 'manual_agent' | 'auto_off' |
+  'acknowledged' | 'duplicate' | 'destination_unavailable'
+export type ReadinessReport = {
+  snapshotId: string
+  scope: 'latest' | 'selected'
+  rows: Array<{ key: string; state: ReadinessState; reasonCode: ReadinessReason; nextAction: string }>
+  counts: Record<ReadinessState, number>
+}
+
 export type ReviveStatusResult = {
+  readiness?: ReadinessReport
   snapshotWarning?: string
   latest: {
     pinned?: boolean

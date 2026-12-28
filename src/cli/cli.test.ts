@@ -85,6 +85,8 @@ test('CLI runs end-to-end save, status, preview, space, and restore JSON contrac
     // Status reports latest snapshot
     const statusOut = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'status'], { encoding: 'utf8' }))
     assert.equal(statusOut.result.latest.id, saveOut.result.snapshot.id)
+    assert.equal(statusOut.result.readiness.snapshotId, saveOut.result.snapshot.id)
+    assert.equal(statusOut.result.readiness.counts.candidate, 0)
 
     // Save a second snapshot, delete the second one, and confirm latest falls back to the first
     const saveOut2 = JSON.parse(execFileSync(process.execPath, [CLI_BIN, ...common, 'save'], { encoding: 'utf8' }))
