@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Recovery
+
+- See automatic candidates, manual actions, Orca-managed sessions and blockers in **Next start**. Live decisions show where the saved task can run. Changing branches requires individual confirmation.
+- Use **Check again** for uncertain launches without sending another command. Review up to 20 recovery summaries or prepare a local, shareable diagnostic summary.
+- Split dependent work into up to five manually confirmed stages. Each stage rechecks its targets before dispatch.
+- Keep one protected comparison snapshot after a sudden automatic drop. Set `exclude_roots` in local TOML to omit private directories from future captures.
+- Browse snapshot history in pages of 20. A disposable summary index limits full reads to the displayed and protected snapshots when up to date.
+
+### Compatibility
+
+- Check local host, shell and working directory support before launch. Windows automatic recovery and hook installation remain disabled. PowerShell 7 has an experimental manual input helper.
+- Read existing schema 1 state without conversion. Defaults and requested Orca permissions are unchanged. See the [guide](docs/GUIDE.md) for the new controls.
+
 ## [0.4.0] - 2026-12-28
 
 ### Updating from 0.3.0
