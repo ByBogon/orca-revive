@@ -7,7 +7,7 @@ import {
   orcaResumeAgentId,
   shellQuote
 } from './agents'
-import { assertCopyAllowed, captureFilter } from './exclusions'
+import { assertCopyAllowed, captureFilter, visibleWslPane } from './exclusions'
 import { evaluatePolicy } from './readiness'
 import { isWslTerminal } from './wsl'
 import { inspectDirectory, locationProbe, sameLocation } from './location'
@@ -202,7 +202,9 @@ export function previewRestore(params: {
       const match = matches?.get(pane)
       const live = match?.terminal ?? null
       const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
-      const blockedByPrivacy = params.config.exclude_roots.length > 0 && (ws.hostId !== 'local' ||
+      const blockedByPrivacy = params.config.exclude_roots.length > 0 && (pane.wsl
+        ? !visibleWslPane(ws, pane, params.config.exclude_roots)
+        : ws.hostId !== 'local' ||
         capture(ws.worktreePath, pane.cwd) !== 'allow' || capture(pane.worktreePath, pane.cwd) !== 'allow' ||
         (live && (capture(ws.worktreePath, findLiveProcessForTerminal(live, params.runtime.liveProcesses)?.cwd) !== 'allow' ||
           capture(ws.worktreePath, target?.cwd) !== 'allow')))

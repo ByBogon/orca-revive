@@ -13,6 +13,9 @@ const ID = /^# orca-revive-wsl-v1 ([a-f0-9]{32})$/m
 
 export function editWslProfile(source: string, block: string | null): string {
   if (/[\0\r\ufffd]/.test(source)) throw new Error('WSL profiles must be UTF-8 with Linux line endings.')
+  if (block && source.includes('# >>> orca-revive >>>')) {
+    throw new Error('A Linux Revive hook is already installed in this shell. Remove it before enabling Windows recovery.')
+  }
   const at = source.indexOf(START)
   const end = source.indexOf(END)
   if (at === -1 && end === -1) {
@@ -35,10 +38,11 @@ export function wslProfile(p: Profile, source: string): string {
   const id = ID.exec(source)?.[1] ?? randomBytes(16).toString('hex')
   const parts = [p.helper, p.shell, id, p.distro, p.uid, p.node, p.cli, p.paths.configDir, p.paths.stateDir, p.userData]
   if (parts.some(hasControlCharacters)) throw new Error('Invalid WSL bridge path.')
-  const args = parts.map(value => shellQuote(p.shell === 'fish' ? value.replaceAll('\\', '\\\\') : value)).join(' ')
+  const quoted = parts.map(value => shellQuote(p.shell === 'fish' ? value.replaceAll('\\', '\\\\') : value))
+  const args = quoted.join(' ')
   const run = '/bin/bash --noprofile --norc ' + args
   const heading = START + '\n# orca-revive-wsl-v1 ' + id + '\n'
-  if (p.shell === 'fish') return heading + `if status is-interactive; and test -n "$ORCA_TERMINAL_HANDLE"; and test "$ORCA_REVIVE_WSL_OWNER" != "$ORCA_TERMINAL_HANDLE"
+  if (p.shell === 'fish') return heading + `if status is-interactive; and test -n "$ORCA_TERMINAL_HANDLE"; and test "$ORCA_REVIVE_WSL_OWNER" != "$ORCA_TERMINAL_HANDLE"; and test -r ${quoted[0]}
   set -gx ORCA_REVIVE_WSL_OWNER "$ORCA_TERMINAL_HANDLE"
   function __revive_wsl --no-scope-shadowing
     ${run} $argv
@@ -55,7 +59,7 @@ export function wslProfile(p: Profile, source: string): string {
   end
 end
 ${END}`
-  const common = heading + `if [[ $- == *i* && -n "\${ORCA_TERMINAL_HANDLE-}" && "\${ORCA_REVIVE_WSL_OWNER-}" != "$ORCA_TERMINAL_HANDLE" ]]; then
+  const common = heading + `if [[ $- == *i* && -n "\${ORCA_TERMINAL_HANDLE-}" && "\${ORCA_REVIVE_WSL_OWNER-}" != "$ORCA_TERMINAL_HANDLE" && -r ${quoted[0]} ]]; then
   export ORCA_REVIVE_WSL_OWNER="$ORCA_TERMINAL_HANDLE"
   __revive_wsl() { ${run} "$@"; }
   __revive_wsl_start() {
@@ -120,7 +124,7 @@ export function planWslHook(paths: RevivePaths, distro: string, shell: string, a
       '-c', start, 'revive', helper, ...args], { input, encoding: 'utf8', timeout: 30000, windowsHide: true })
   }
   const [name, uid, rcPath, node, script, source, ...extra] =
-    invoke(['--probe', shell, home, process.execPath, action]).split('\0')
+    invoke(['--probe', shell, home || '-', process.execPath, action]).split('\0')
   if (extra.length || source === undefined || !validDistro(name) || name.toLowerCase() !== distro.toLowerCase() ||
       !/^\d{1,10}$/.test(uid) || ![rcPath, node, script].every(guestDirectory)) throw new Error('Could not verify the WSL2 profile.')
   const block = action === 'install' ? wslProfile({ shell, distro: name, uid, helper: script, node, cli, paths,
@@ -129,6 +133,6 @@ export function planWslHook(paths: RevivePaths, distro: string, shell: string, a
   const change = { shell, distro: name, rcPath, action: source === next ? 'unchanged' :
     action === 'uninstall' ? 'remove' : source.includes(START) ? 'update' : 'install' }
   return { change, apply() {
-    if (next !== source) invoke(['--update', shell, home, uid, rcPath, checksum(source), checksum(next)], next)
+    if (next !== source) invoke(['--update', shell, home || '-', uid, rcPath, checksum(source), checksum(next)], next)
   } }
 }

@@ -24,12 +24,12 @@ export function wslScope(w: WslContext): string {
 // A Linux path is case-sensitive even when the coordinating process runs on Windows.
 // Reject noncanonical paths instead of resolving traversal in the other OS's namespace.
 export function guestDirectory(value: string): boolean {
-  return Boolean(value && value.startsWith('/') && !hasControlCharacters(value) && !/[\\:*?"<>|]/.test(value) &&
+  return Boolean(typeof value === 'string' && value.startsWith('/') && !hasControlCharacters(value) && !/[\\:*?"<>|]/.test(value) &&
     (value === '/' || value.slice(1).split('/').every(part => part && part !== '..' && part !== '.' && !/[. ]$/.test(part))))
 }
 
 export function guestPath(path: string, distro: string): string | null {
-  if (!validDistro(distro) || !path || hasControlCharacters(path)) return null
+  if (!validDistro(distro) || typeof path !== 'string' || !path || hasControlCharacters(path)) return null
   const slash = path.replaceAll('\\', '/')
   const unc = /^\/\/(?:wsl\.localhost|wsl\$)\/([^/]+)(\/.*)?$/i.exec(slash)
   const drive = /^([a-z]):\/(.*)$/i.exec(slash)

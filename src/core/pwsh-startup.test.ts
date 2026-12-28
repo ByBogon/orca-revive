@@ -103,6 +103,24 @@ test('managed WSL hosts require a verified distro and all available guest identi
   assert.equal(claimStartup(paths, plan.request, config, live), null)
 })
 
+test('a WSL restart retires stale hooks from the same distro without ignoring a live Windows command', async () => {
+  const { prepareWslStartup, claimStartup } = await import('./pwsh-startup')
+  const { paths, prompt, term, config, runtime } = fixture({ wsl, cwd: '/mnt/c/dev' }, 'C:\\dev')
+  const other = { ...term, leafId: 'side', handle: 'side', ptyId: 'side-pty' }
+  runtime.terminals = [term, other]
+  const input = { ...prompt, cwd: '/mnt/c/dev', wsl: { ...wsl, boot: 'e'.repeat(32) } }
+  const [plan] = prepareWslStartup(paths, input, config)
+  const record = { cwd: '/mnt/c/dev', state: 'running' as const, runtimeId: prompt.bootId, updatedAt: new Date().toISOString(),
+    command: 'npm run dev', executable: 'npm', argv: ['npm', 'run', 'dev'], worktreeId: 'w', handle: other.handle }
+  savePaneHookRecord(paths, { ...record, wsl: input.wsl })
+  assert.equal(claimStartup(paths, plan.request, config, runtime), null)
+  savePaneHookRecord(paths, { ...record, wsl })
+  savePaneHookRecord(paths, { ...record, shell: 'pwsh', handle: term.handle, paneKey: 'tab:leaf', cwd: term.worktreePath })
+  assert.equal(claimStartup(paths, plan.request, config, runtime), null)
+  savePaneHookRecord(paths, { ...record, wsl, handle: term.handle })
+  assert.equal(claimStartup(paths, plan.request, config, runtime), plan.proof)
+})
+
 test('the first PowerShell prompt recovers only its stable pane across a PTY restart and claims once', async () => {
   const { prepareStartup, claimStartup } = await import('./pwsh-startup')
   const { paths, config, runtime, prompt } = fixture()

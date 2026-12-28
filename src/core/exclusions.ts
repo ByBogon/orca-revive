@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import type { ReviveSnapshot, SavedWorkspaceRecord, WslContext } from './types'
+import type { ReviveSnapshot, SavedPaneRecord, SavedWorkspaceRecord, WslContext } from './types'
 import { guestPath, windowsPath } from './wsl'
 
 export type CapturePolicy = 'allow' | 'exclude' | 'unknown'
@@ -72,15 +72,24 @@ export function capturePolicy(worktreePath: string | undefined, cwd: string | un
 
 // The Windows process must check exclusions in its own filesystem namespace.
 // Only a live guest hook may ask it to resolve WSL UNC paths.
-export function wslPolicy(wsl: WslContext, root: string | undefined, cwd: string, roots: readonly string[]): CapturePolicy {
+export function wslPolicy(
+  wsl: WslContext, root: string | undefined, cwd: string, roots: readonly string[], live = true
+): CapturePolicy {
   if (!roots.length) return 'allow'
   const workspace = root && guestPath(root, wsl.distro)
   const winRoot = workspace && windowsPath(workspace, wsl.distro)
   const winCwd = windowsPath(cwd, wsl.distro)
   if (!winRoot || !winCwd || process.platform !== 'win32') return 'unknown'
   const native = roots.map(r => r.startsWith('/') ? windowsPath(r, wsl.distro) : r)
-  if (native.some(r => !r)) return 'unknown'
+  if (native.some(r => !r) || (!live && [winRoot, winCwd, ...native].some(r => r?.startsWith('\\\\')))) return 'unknown'
   return capturePolicy(winRoot, winCwd, native as string[])
+}
+
+export function visibleWslPane(ws: SavedWorkspaceRecord, pane: SavedPaneRecord, roots: readonly string[]): boolean {
+  const wsl = pane.wsl
+  if (!wsl || (ws.hostId !== 'local' && !ws.hostId?.startsWith('runtime:'))) return false
+  return wslPolicy(wsl, ws.worktreePath, pane.cwd, roots, false) === 'allow' &&
+    (ws.worktreePath === pane.worktreePath || wslPolicy(wsl, pane.worktreePath, pane.cwd, roots, false) === 'allow')
 }
 
 // This projects an older snapshot into memory only. Existing files remain user-managed.
@@ -89,9 +98,9 @@ export function permittedSnapshot(snapshot: ReviveSnapshot, roots: readonly stri
   const check = captureFilter(roots)
   const workspaces: SavedWorkspaceRecord[] = []
   for (const ws of snapshot.workspaces) {
-    if (ws.hostId !== 'local' || check(ws.worktreePath, ws.worktreePath) !== 'allow') continue
-    const panes = ws.panes.filter(p => check(p.worktreePath, p.cwd) === 'allow')
-    if (ws.panes.length && !panes.length) continue
+    const local = () => ws.hostId === 'local' && check(ws.worktreePath, ws.worktreePath) === 'allow'
+    const panes = ws.panes.filter(p => p.wsl ? visibleWslPane(ws, p, roots) : local() && check(p.worktreePath, p.cwd) === 'allow')
+    if (ws.panes.length ? !panes.length : !local()) continue
     workspaces.push({ ...ws, panes, layout: panes.length === ws.panes.length ? ws.layout : null })
   }
   const panes = workspaces.flatMap(w => w.panes)

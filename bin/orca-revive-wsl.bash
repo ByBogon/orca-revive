@@ -10,7 +10,8 @@ kernel=$(</proc/sys/kernel/osrelease)
 if [[ $1 == --probe || $1 == --update ]]; then
   set -eo pipefail
   export PATH=/usr/bin:/bin
-  home=${3:-$HOME}
+  home=$3
+  if [[ $home == - ]]; then home=$HOME; fi
   [[ $home == /* && $home != / && -d $home && $(realpath -e -- "$home") == "$home" ]]
   case "$2" in
     bash) rc=$home/.bashrc ;;
@@ -22,8 +23,8 @@ if [[ $1 == --probe || $1 == --update ]]; then
   [[ ! -e $rc || ( -f $rc && -O $rc && -r $rc && -w $rc ) ]]
   if [[ $1 == --probe ]]; then
     node=$(wslpath -u "$4")
-    [[ -x $node && -n ${WSL_INTEROP-} ]]
     if [[ $5 == install ]]; then
+      [[ -x $node && -n ${WSL_INTEROP-} ]]
       type -P "$2" >/dev/null
       type -P stty >/dev/null
       "$node" -e 'process.exit(process.platform === "win32" ? 0 : 1)'

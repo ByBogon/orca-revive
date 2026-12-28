@@ -20,6 +20,7 @@ test('WSL profiles are reversible, isolated by shell and preserve installation i
     assert.equal(editWslProfile(installed, block), installed)
     assert.equal(editWslProfile(installed, null), source)
     assert.equal(editWslProfile('', null), '')
+    assert.throws(() => editWslProfile('# >>> orca-revive >>>\n# <<< orca-revive <<<', block))
     for (const bad of [installed + installed, installed.slice(0, -6), source + '\u0000', installed.replace('wsl-v1', 'wsl-v2')]) {
       assert.throws(() => editWslProfile(bad, null))
     }

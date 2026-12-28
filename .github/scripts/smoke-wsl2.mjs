@@ -225,6 +225,12 @@ try {
       const snapshot = loadLatestSnapshot(paths)
       assert.equal(snapshot.workspaces[0].panes[0].wsl.distro, distro)
       assert.equal(snapshot.workspaces[0].panes[0].leafId, 'leaf')
+      if (shell === 'bash') {
+        const { permittedSnapshot } = await import('../../src/core/exclusions.ts')
+        assert.equal(permittedSnapshot(snapshot, [join(root, 'config')]).summary.paneCount, 1)
+        assert.equal(permittedSnapshot(snapshot, [join(root, 'work')]).summary.paneCount, 0)
+        assert.equal(permittedSnapshot(snapshot, [join(root, 'work', '작업 폴더')]).summary.paneCount, 0)
+      }
     })
     assert.equal(loadPaneHookRecords(paths).get(terminal.handle)?.state, 'idle', 'After leaving the shell')
     boot()

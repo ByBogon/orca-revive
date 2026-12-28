@@ -143,7 +143,14 @@ export function claimStartup(
         locationProbe(runtime)(ws, pane, term).state !== 'same') return null
     const bootId = guest ? 'wsl-v1:' + digest(request.bootId, pane.wsl!.distro.toLowerCase(), guest.boot) : request.bootId
     const hooks = loadPaneHookRecords(paths)
-    if (guest && hooks.get(term.handle)?.wsl?.boot !== guest.boot) hooks.delete(term.handle)
+    if (guest && pane.wsl) {
+      // Terminating a distro leaves the Windows daemon (and its hook files)
+      // alive. Retire only observations known to predate this guest boot.
+      for (const [handle, hook] of hooks) {
+        if (hook.wsl && hook.wsl.distro.toLowerCase() === pane.wsl.distro.toLowerCase() &&
+            hook.wsl.boot !== guest.boot) hooks.delete(handle)
+      }
+    }
     if (currentPaneHook(term, runtime, hooks)?.state === 'running' || indexActivity(runtime, config, hooks)(pane)) return null
     const journal = loadJournal(paths)
     if (journal.pending) return null
