@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "revive",
   "name": "Revive",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Save and revive terminal CLI programs, split layouts, named spaces, worktree clones, and exact AI coding agent conversations across reboots and daemon restarts.",
   "license": "Apache-2.0",
   "author": {

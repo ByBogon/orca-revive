@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-28
 
 ### Recovery
 
@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
 ### Compatibility
 
 - Check local host, shell and working directory support before launch. Windows automatic recovery and hook installation remain disabled. PowerShell 7 has an experimental manual input helper.
-- Read existing schema 1 state without conversion. Defaults and requested Orca permissions are unchanged. See the [guide](docs/GUIDE.md) for the new controls.
+- Read existing schema 1 state without conversion. Defaults and requested Orca permissions are unchanged. See the [guide](https://github.com/ByBogon/orca-revive/blob/v0.5.0/docs/GUIDE.md) for the new controls.
 
 ## [0.4.0] - 2026-12-28
 
