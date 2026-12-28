@@ -256,6 +256,7 @@ export default defineCheck({
           },
           install: {
             ...BASE_INSTALL,
+            binPath: 'D:\\Revive Project\\bin\\orca-revive.mjs',
             shells: [{ shell: 'pwsh', state: 'missing', rcPath: 'Documents/PowerShell/Microsoft.PowerShell_profile.ps1' }],
             support: { offlineSnapshots: true, installHook: true, inspectProcesses: false, sendShellCommand: false,
               powerShellStartup: true, reason: 'Windows uses the PowerShell 7 hook at the first prompt.' }

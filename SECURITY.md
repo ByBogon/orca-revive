@@ -74,6 +74,14 @@ The optional snapshot index stores file identity digests and summary metadata wi
 
 Recovery requires a verified local host, matching working directory and a fresh target check. A branch change requires individual review. A stage draft stays in panel memory. Rechecking an uncertain launch never sends input or changes a pending operation.
 
+### Windows and WSL2
+
+Install a guest hook only in a trusted WSL2 distribution. Windows interop lets guest programs run Windows applications with your account's permissions. `install --wsl` and `uninstall --wsl` explicitly start the named distribution, including previews. The CLI verifies WSL2 and the selected user's profile path. It refuses symlinked, non-UTF-8 or ambiguous profile blocks and checks the previous contents before replacement. Keep the guest profile, Windows helper paths and state directory protected.
+
+The hook sends the typed line over stdin to Windows Node.js for parsing. It also passes the distribution, Linux UID, shell, installation ID, guest boot data, terminal identifiers, working directory, exit status and supported profile selectors. Ordinary command arguments may contain sensitive information. Agent prompt text is discarded. Only enable programs and projects you trust. PATH resolution and project scripts run with the guest user's permissions. An interrupted handoff can leave an unverified claim. Inspect the pane before taking manual action.
+
+The worker checks the same workspace, tab and leaf and verifies the distro for managed WSL hosts using the local Orca environment list. SSH, unverified hosts and WSL1 are excluded. Saved WSL commands run only through the matching guest hook. Removal leaves existing snapshots and journal entries in place.
+
 ### Windows PowerShell startup
 
 At the first empty prompt in a local Orca PowerShell 7 pane, the optional hook asks the active worker to verify the current host, pane, workspace, program policy and journal. Revive writes short-lived request and reply files under `pwsh/` in the state directory. They contain opaque identifiers, timestamps and digests. Both processes derive the launch from the local snapshot. A reply cannot supply a command. Protect the state directory and profile from other writers.

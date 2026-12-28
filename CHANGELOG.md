@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Add opt-in WSL2 startup recovery for Bash, Zsh and Fish through Windows Node.js. Match the saved distribution, Linux user, installed hook and Orca pane before launching a program.
+- Exercise guest profile installation, interactive capture, changed PTYs, literal arguments, duplicate prevention and removal in a disposable WSL2 distribution on Windows Server 2025.
 - Add opt-in Windows automatic recovery for local PowerShell 7 panes. Setup installs a removable profile hook. The worker checks the pane, running sessions and effective settings before a single launch at the first empty prompt.
 - Test PowerShell capture, recovery across a terminal-host restart, pending input, duplicate prevention and profile removal on Windows with Node.js 22.15 and 24.
 

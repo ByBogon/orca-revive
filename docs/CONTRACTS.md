@@ -12,7 +12,7 @@
   - `operation.lock`
   - `spaces/<slug>.json`
   - `panes/<sanitized-handle>.json`
-  - `pwsh/<nonce>.ready` and `pwsh/<nonce>.reply` for one pending PowerShell first prompt
+  - `pwsh/<nonce>.ready` and `pwsh/<nonce>.reply` for a pending Windows PowerShell 7 or WSL2 first prompt
   - `observed-sessions.json`
   - `migrated.json`
 
@@ -29,6 +29,13 @@ On native Windows the PID file is under `%APPDATA%\orca\daemon` unless `ORCA_USE
 - A new terminal host may assign a new handle and PTY. The first prompt matches one saved workspace, tab and leaf. The worker checks the current handle, PTY, live agents, connection, branch and directories using a fresh local layout. It applies the merged Orca and file settings after the settle delay.
 - The waiting hook and worker independently reconstruct the same launch. A random request expires after 12 seconds. The reply contains a digest bound to that request, snapshot, destination, generation and launch. Requests and replies carry no executable arguments or working directories. The profile receives its own verified argument array through the CLI's stdout.
 - The worker records a single unverified launch under the operation lock before replying. Pane, PTY, stable location and launch claims prevent a duplicate. Pending or acknowledged interruptions never authorize retries. Windows uses no generic boot timer or terminal text dispatch.
+
+## WSL2 startup
+
+- Windows CLI `install|uninstall --wsl <distro> --shell bash|zsh|fish` owns a separate profile block for each selected guest. The hook passes a bounded NUL-separated record on stdin to Windows Node.js. The worker uses the existing Windows first-prompt handoff. The panel offers the command in Setup.
+- Optional `wsl` metadata on a schema 1 pane or hook records distribution, numeric Linux UID, shell, installation ID and a digest of the VM boot UUID plus PID 1 start ticks. The request binds the installation and boot with digests. The response identifies exactly one matching local launch. Ordinary commands use a canonical display string and a separate argument array. Agent launches require a verified selector.
+- Some WSL panes expose only `ORCA_TERMINAL_HANDLE`. The worker joins a unique handle to the live CLI layout, checks every supplied identifier and requires the saved workspace, tab and leaf. For a managed host, only `environment list` records with `orcadDeployment.kind = wsl` establish the distribution. A missing or conflicting host record blocks the handoff.
+- PowerShell, generic shell dispatch and worktree copies cannot launch a WSL payload. The guest resolves the approved executable and changes directory before passing individual arguments to it. The worker never transports executable text in a ready or reply file.
 
 ## Whitelisted Process Environment Hints
 

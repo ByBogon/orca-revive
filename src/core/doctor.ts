@@ -52,7 +52,7 @@ export function runDiagnostics(paths: RevivePaths, options: {
   else if (shells.some((s) => s.state === 'unreadable' || s.state === 'update_needed') ||
       !shells.some((s) => s.state === 'installed')) {
     add('hooks', 'warning', hooks, support.powerShellStartup
-      ? 'Install the PowerShell 7 hook in Setup, then open a new local Orca terminal.'
+      ? 'Use Setup for PowerShell 7. For WSL2, preview the guest hook separately with install --wsl Ubuntu --shell bash --dry-run.'
       : 'Hooks are optional. Review orca-revive install --dry-run for your shell.')
   } else add('hooks', 'ok', hooks)
 

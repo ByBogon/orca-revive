@@ -1717,6 +1717,13 @@ export default function Panel() {
                 <Text size="xs">{status.install.shells[0]?.rcPath}</Text>
               </Callout>
             ) : null}
+            {status.install.support?.powerShellStartup ? (
+              <Callout tone="neutral" title="WSL2 startup">
+                <Text size="sm">Preview one guest hook in Windows PowerShell. Replace Ubuntu with your distribution and choose bash, zsh or fish.</Text>
+                <Code block>{`node '${(status.install.binPath || '.\\bin\\orca-revive.mjs').replaceAll("'", "''")}' install --wsl Ubuntu --shell bash --dry-run`}</Code>
+                <Text size="xs">Remove --dry-run to install. Enable Auto restore, allow the program and save it while running in a new Orca WSL2 pane. Recovery waits for the same guest shell to open.</Text>
+              </Callout>
+            ) : null}
             {status.install.support && !status.install.support.installHook ? (
               <Callout tone="warning" title="Offline snapshots available">
                 <Text size="sm">{status.install.support.reason}</Text>

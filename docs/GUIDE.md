@@ -176,6 +176,32 @@ node .\bin\orca-revive.mjs uninstall --shell pwsh
 
 Use **Setup → Run diagnostics** to check the CLI and profile. If Orca starts PowerShell with `-NoProfile` or your policy prevents the profile from loading, automatic recovery stays inactive.
 
+## WSL2 automatic recovery
+
+Use Windows Orca with Revive enabled, the local Orca CLI, Windows Node.js 22.15+ and a trusted WSL2 distribution with Windows interop enabled. The guest needs `/bin/bash` and the selected interactive shell. It uses the Windows copy of Node.js and the same Revive configuration, state and journal as the plugin.
+
+1. In Windows PowerShell run `wsl.exe --list --verbose`. Pick an installed distribution showing version `2`. Check that `wsl.exe -d Ubuntu --exec /bin/bash -c 'echo "$WSL_DISTRO_NAME"'` prints its name. Replace `Ubuntu` below with that name.
+2. In **Revive → Setup → WSL2 startup**, copy the command into Windows PowerShell. Choose one of `bash`, `zsh` or `fish`. From a trusted checkout, the equivalent commands are
+
+   ```powershell
+   node .\bin\orca-revive.mjs install --wsl Ubuntu --shell bash --dry-run
+   node .\bin\orca-revive.mjs install --wsl Ubuntu --shell bash
+   ```
+
+   The preview starts the named distribution to verify the kernel, default Linux user, shell, interop and profile path. Installation asks before updating one marked block in `.bashrc`, `.zshrc` or `.config/fish/config.fish`. If a Linux Revive hook is already installed in this profile, remove it with the guest CLI before switching. Keep the Windows installation and Node.js paths available. Rerun installation after moving either. Repeat for other shells or distributions.
+3. Enable **Auto restore** and set **Allowed programs** to specific trusted guest executables such as `npm`. A value explicitly set in `config.toml` overrides the corresponding Orca setting. Agent sessions also require agent recovery, fallback mode, an allowed launcher and an exact session ID.
+4. Open a **new** WSL2 pane in Orca, run a simple external program such as `npm run dev` and select **Save now** while it runs. Optionally enable **Auto save**. After a terminal-host or guest restart, let Orca reopen the same workspace, tab and split in the same distribution. Leave the first prompt empty. Revive waits up to 12 seconds for the worker and checks the original working directory inside the guest before running the program.
+
+The hook runs inside the guest. Revive does not start a stopped distribution in the background or type a command into an existing prompt. It accepts a local Orca pane using a Windows drive mounted at `/mnt/<drive>`, a matching WSL UNC path or an Orca WSL host with verified distribution metadata. An unverified runtime, SSH, WSL1, missing terminal handle, changed branch or conflicting pane skips recovery. Bash uses the existing preexec integration when present. With a standalone Bash hook use Bash 5.1+ with history enabled and no competing DEBUG trap. Pipelines, redirections, command substitutions, aliases and shell functions are outside the supported command format.
+
+When `exclude_roots` is configured, Revive checks the workspace and current directory in Windows before saving a command. Unverifiable paths are skipped. Offline previews can check mounted drives directly. They hide guest-only directories when applying exclusions would require opening a WSL share.
+
+To remove the selected hook, run this in Windows PowerShell with the same CLI path and user, then reopen the shell.
+
+```powershell
+node .\bin\orca-revive.mjs uninstall --wsl Ubuntu --shell bash
+```
+
 ## PowerShell 7 manual input
 
 This experimental helper uses PSReadLine in the current session only. It leaves your profile untouched. Start in the saved working directory. From a trusted local checkout, load the generated function using an absolute path to the CLI.

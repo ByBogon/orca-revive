@@ -740,14 +740,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         changed() {
           void computeStatus(orca).then(status => {
             if (!disposed) return emitChanged(orca, status)
-          }).catch(() => orca.log('PowerShell startup status refresh skipped.'))
+          }).catch(() => orca.log('Windows startup status refresh skipped.'))
         },
         idle: () => autosave?.flush(),
-        error: () => orca.log('Could not verify a PowerShell startup. Check Revive Setup.')
+        error: () => orca.log('Could not verify Windows shell startup. Check Revive Setup.')
       })
       activeDisposables.push(powerShell)
     } catch {
-      orca.log('PowerShell startup unavailable. Check the Revive state directory.')
+      orca.log('Windows shell startup unavailable. Check the Revive state directory.')
     }
   }
   const initialRuntime = fixture ? null : await readRuntimeFromHost(orca).catch(() => null)
@@ -765,7 +765,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const { config } = await loadEffectiveConfig(orca)
       autosave?.configure(config)
       const journal = loadJournal(paths)
-      // The PowerShell reader owns startup on Windows. A timer cannot verify an idle prompt.
+      // The PowerShell or WSL2 hook owns startup. A timer cannot verify an idle prompt.
       if (process.platform !== 'win32' && config.auto_restore && !journal.pending && loadLatestSnapshot(paths)) {
         bootPending = true
         const settleMs = Math.max(0, config.settle_ms)
