@@ -56,7 +56,7 @@ const host = {
     }
   }
 }
-const home = '/tmp/revive-' + process.pid
+const home = '/var/tmp/revive-' + process.pid
 let sequence = 0
 function boot() {
   sequence++
@@ -110,7 +110,7 @@ const command = `revive-task 'hello world' '한글' "can't" ''`
 const gate = join(root, 'release')
 const trace = join(root, 'result')
 let running
-async function interactive(shell, stage, onRunning) {
+async function interactive(shell, stage, onRunning, argsExpected = expected, typed = command) {
   console.log('Opening', shell, stage)
   rmSync(gate, { force: true })
   rmSync(trace, { force: true })
@@ -133,15 +133,16 @@ async function interactive(shell, stage, onRunning) {
     if (stage === 'capture') {
       await until(() => log.includes('READY_ORCA'), 'initial prompt')
       log = ''
-      child.stdin.write(command + '\r')
+      child.stdin.write(typed + '\r')
     }
+    if (stage === 'typing') child.stdin.write('echo KEEP_USER_INPUT')
     // Fish redraws its prompt for each word while the PTY is still typing.
     await until(() => log.includes('REVIVE_RUNNING') || (stage !== 'capture' && log.includes('READY_ORCA')), 'program or prompt')
     if (onRunning) {
       assert.match(log, /REVIVE_RUNNING/, 'Expected a running program')
       assert.ok(existsSync(trace))
       const [cwd, ...args] = readFileSync(trace, 'utf8').split('\0')
-      assert.deepEqual(args, [...expected, ''])
+      assert.deepEqual(args, [...argsExpected, ''])
       await onRunning(cwd)
       log = ''
       writeFileSync(gate, 'ok')
@@ -151,6 +152,10 @@ async function interactive(shell, stage, onRunning) {
       assert.equal(loadPaneHookRecords(resolvePaths()).get(terminal.handle)?.state, 'idle', 'After command completion')
     } else {
       assert.equal(existsSync(trace), false, 'Unexpected launch')
+      if (stage === 'typing') {
+        child.stdin.write('\r')
+        await until(() => /\nKEEP_USER_INPUT\r?\n/.test(log), 'intact typed line')
+      }
     }
     child.stdin.write('exit 0\r')
     assert.equal(await closed, 0)
@@ -230,9 +235,41 @@ try {
     await interactive(shell, 'wrong-pane')
     terminal.leafId = 'leaf'
     layout()
+    settings.allowedPrograms = 'other'
+    await interactive(shell, 'denied')
+    settings.allowedPrograms = 'revive-task'
+    const status = await handlers.get('revive.status')()
+    assert.equal(status.readiness.counts.candidate, 1, JSON.stringify(status.readiness))
+    if (shell === 'bash') await interactive(shell, 'typing')
     await interactive(shell, 'restore', async cwd => assert.equal(cwd, savedCwd))
     await interactive(shell, 'duplicate')
     assert.ok(Object.keys(loadJournal(paths).claims).some(key => key.startsWith('wsl-v1:')))
+    if (shell === 'bash') {
+      // The only codex on this PATH is our harmless fixture in this disposable guest.
+      bash('cp "$1/bin/revive-task" "$1/bin/codex"', home)
+      settings.allowedPrograms = 'codex'
+      const selector = ['resume', 'thread-1234']
+      const agentArgs = [...selector, 'private-text']
+      await interactive(shell, 'capture', async () => {
+        await handlers.get('revive.save')()
+        const snapshot = loadLatestSnapshot(paths)
+        assert.equal(snapshot.workspaces[0].panes[0].agent.sessionId, selector[1])
+        assert.ok(!JSON.stringify(snapshot).includes('private-text'))
+        assert.ok(!JSON.stringify(loadPaneHookRecords(paths).get(terminal.handle)).includes('private-text'))
+      }, agentArgs, 'codex ' + agentArgs.join(' '))
+      const oldBoot = loadLatestSnapshot(paths).workspaces[0].panes[0].wsl.boot
+      const desktop = resolveDaemonGenerationId()
+      // Restart only the unique CI distro. Keep the Windows worker and terminal identifiers alive.
+      execFileSync(wsl, ['--terminate', distro], { timeout: 20000 })
+      await interactive(shell, 'guest-restart', async cwd => {
+        assert.equal(resolveDaemonGenerationId(), desktop)
+        assert.notEqual(loadPaneHookRecords(paths).get(terminal.handle).wsl.boot, oldBoot)
+        assert.equal(cwd, savedCwd)
+      }, selector)
+      await interactive(shell, 'duplicate')
+      settings.allowedPrograms = 'revive-task'
+      console.log('Verified guest-only restart, exact agent resume, prompt scrubbing and typed input')
+    }
     assert.equal(install(shell, 'uninstall', '--yes').action, 'remove')
     assert.equal(profile(), original)
     deactivate()
