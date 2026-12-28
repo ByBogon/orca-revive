@@ -110,7 +110,7 @@ function locateAttempt(paths: RevivePaths, input: Pick<RecheckInput, 'snapshotId
   const attempts: { boot: string; observation: LaunchObservation }[] = []
   for (const [boot, claims] of Object.entries(loadJournal(paths).claims)) {
     const observation = claims.launches?.[key]
-    if (observation?.snapshotId === input.snapshotId && (!observation.paneKey || observation.paneKey === input.paneKey)) {
+    if (observation?.snapshotId === input.snapshotId && !observation.superseded && (!observation.paneKey || observation.paneKey === input.paneKey)) {
       attempts.push({ boot, observation })
     }
   }

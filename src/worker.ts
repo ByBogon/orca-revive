@@ -29,6 +29,7 @@ import {
   loadJournal,
   loadLatestSnapshot,
   listSnapshotPage,
+  latestId,
   loadObservedSessions,
   loadPaneHookRecords,
   loadSnapshotBySelector,
@@ -156,8 +157,13 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
   if (roots.length && !runtime) return
   const permitted = observationFilter(runtime, roots)
   if (!permitted(entry)) return
-  const existingEntries = (await readObservedFromStorage(orca)).filter(permitted)
-  const pruned = pruneObservedSessionEntries([...existingEntries, entry], {
+  // A previous observation has no original cwd. A reused handle cannot
+  // establish that a cached session came from a permitted location.
+  const sessions = roots.length
+    ? runtime!.observedAgents.filter(permitted)
+    : [...await readObservedFromStorage(orca), entry]
+  if (roots.length && !sessions.some(s => s.terminalId === entry.terminalId && s.sessionId === entry.sessionId)) return
+  const pruned = pruneObservedSessionEntries(sessions, {
     maxEntries: MAX_OBSERVED_SESSIONS
   })
   const mapObj: Record<string, JsonValue> = {}
@@ -175,8 +181,8 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
   if (!fixture) {
     try {
       const paths = resolvePaths()
-      const disk = new Map([...loadObservedSessions(paths)].filter(([, item]) => permitted(item)))
-      disk.set(entry.terminalId, entry)
+      const disk = roots.length ? new Map(pruned.map(item => [item.terminalId, item])) : loadObservedSessions(paths)
+      if (!roots.length) disk.set(entry.terminalId, entry)
       saveObservedSessions(paths, disk, { maxEntries: MAX_OBSERVED_SESSIONS })
     } catch {
       // Ignore filesystem errors in restricted environments.
@@ -341,7 +347,8 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     const permitted = observationFilter(runtime, roots)
     const activeHandles =
       enrichedTerminals.length > 0 ? new Set(enrichedTerminals.map((t) => t.handle)) : undefined
-    const pruned = pruneObservedSessionEntries([...observedAgents, ...observedMap.values()].filter(permitted), {
+    const current = [...observedMap.values()].filter(permitted)
+    const pruned = pruneObservedSessionEntries(roots.length ? current : [...observedAgents, ...current], {
       activeHandles,
       maxEntries: MAX_OBSERVED_SESSIONS
     })
@@ -357,7 +364,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     }
     try {
       const paths = resolvePaths()
-      const disk = new Map([...loadObservedSessions(paths)].filter(([, item]) => permitted(item)))
+      const disk = roots.length ? new Map<string, ObservedAgentSession>() : loadObservedSessions(paths)
       for (const item of pruned) {
         const existing = disk.get(item.terminalId)
         if (!existing || item.updatedAt >= existing.updatedAt || (item.sessionId && !existing.sessionId)) {
@@ -542,11 +549,15 @@ function fixturePreview(
   }
 }
 
+let statusSequence = Date.now()
+
 async function computeStatus(
   orca: OrcaWorkerApi,
   snapshotId?: string,
   preloadedRuntime?: RuntimeStateSnapshot | null
 ): Promise<ReviveStatusResult> {
+  // Preserve request order across asynchronous workspace and host reads.
+  const sequence = ++statusSequence
   const fixture = await readFixture(orca)
   if (fixture) {
     if (snapshotId && fixture.snapshots) {
@@ -563,7 +574,7 @@ async function computeStatus(
   const runtime =
     preloadedRuntime !== undefined
       ? preloadedRuntime
-      : await readRuntimeFromHost(orca).catch(() => null)
+      : await readRuntimeFromHost(orca, true).catch(() => null)
   const status = await getReviveStatus({
     snapshotSelector: snapshotId,
     pageSize: 20,
@@ -575,6 +586,7 @@ async function computeStatus(
     configSource: source
   })
 
+  status.statusSequence = sequence
   status.config = { ...status.config, fileKeys, settingsKeys, ...(error ? { error } : {}) }
   const focusedWorkspaceId = await resolveFocusedWorkspaceId(orca)
   if (focusedWorkspaceId) {
@@ -642,9 +654,10 @@ function createAutosave(orca: OrcaWorkerApi, runtime: RuntimeStateSnapshot | nul
       if (disposed || !period) return
       configure(config)
       if (!config.auto_save || isLockHeld(paths) || loadJournal(paths).pending) return
+      const expectedLatestId = latestId(paths)
       const current = await readRuntimeFromHost(orca)
       if (disposed || !period) return
-      const res = await performSave({ paths, runtime: current, config, trigger, alreadyDebounced: true })
+      const res = await performSave({ paths, runtime: current, config, trigger, expectedLatestId, alreadyDebounced: true })
       if (!disposed && res.ok && res.filePath) {
         const status = await computeStatus(orca, undefined, current)
         if (!disposed) await emitChanged(orca, status)
@@ -1034,7 +1047,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const paths = resolvePaths()
       const { config } = await loadEffectiveConfig(orca)
-      const runtime = await readRuntimeFromHost(orca)
+      const runtime = await readRuntimeFromHost(orca, true)
       const snapshot = loadSnapshotBySelector(paths, input?.snapshotId)
       return previewRestore({
         snapshot,
@@ -1262,7 +1275,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const paths = resolvePaths()
       const { config } = await loadEffectiveConfig(orca)
-      const runtime = await readRuntimeFromHost(orca)
+      const runtime = await readRuntimeFromHost(orca, true)
       return performPreviewSpace({ paths, runtime, config, name })
     })
   )
@@ -1297,7 +1310,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const paths = resolvePaths()
       const { config } = await loadEffectiveConfig(orca)
-      const runtime = await readRuntimeFromHost(orca)
+      const runtime = await readRuntimeFromHost(orca, Boolean(dryRun))
       const executor = createWorkerExecutor(orca)
       const effectiveTargetId =
         targetWorktreeId || (!newWorktreeName ? ((await resolveFocusedWorkspaceId(orca)) ?? runtime.workspaces[0]?.id) : undefined)
@@ -1373,7 +1386,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const paths = resolvePaths()
       const { config } = await loadEffectiveConfig(orca)
-      const runtime = await readRuntimeFromHost(orca)
+      const runtime = await readRuntimeFromHost(orca, true)
       return performPlanClone({
         paths,
         runtime,

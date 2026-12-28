@@ -55,6 +55,7 @@ declare module 'node:fs' {
     mtimeMs: number
     ctimeMs: number
     ino: number
+    dev: number
     birthtimeMs: number
   }
   export function accessSync(path: string, mode?: number): void

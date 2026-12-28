@@ -86,3 +86,51 @@ test('excluded cwd removes private layout, title, hook, launch, history carry an
   writeFileSync(paths.configFile, 'exclude_roots = ["../invalid"]')
   assert.ok((await getReviveStatus({ paths, runtime })).config.error)
 })
+
+test('a filtered or missing process cannot fall back to a stale permitted hook or workspace', async () => {
+  const { peer, hidden } = folders()
+  const paths = resolvePaths()
+  const terminal = { worktreeId: 'work', worktreePath: peer, handle: 'pane', ptyId: 'pty', title: 'private title' }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, exclude_roots: [hidden], allowed_programs: ['npm'] }
+  const runtime: RuntimeStateSnapshot = {
+    runtimeId: 'boot', workspaces: [{ id: 'work', name: 'main', path: peer, hostId: 'local', branch: 'main',
+      kind: 'worktree', projectId: 'p', terminalCount: 1 }],
+    terminals: [terminal], visualLayouts: [], observedAgents: [], historySessions: [],
+    liveProcesses: [{ ...terminal, tty: 'a', shellPid: 1, shellPgid: 2, tpgid: 3,
+      isIdle: false, isStartup: false, executable: 'npm', cwd: peer, command: 'npm run allowed' }]
+  }
+  const first = await performSave({ paths, runtime, config, trigger: 'manual' })
+  assert.ok(first.ok)
+  assert.equal(first.snapshot.summary.commandPaneCount, 1)
+  // The process reader omits a foreground process that moved under a private subdirectory.
+  runtime.liveProcesses = []
+  runtime.observedAgents = [{ workspaceId: 'work', terminalId: 'pane', sessionId: 'private-session',
+    agent: 'claude', updatedAt: Date.now() }]
+  handleHookEvent({ paths, ...terminal, phase: 'end', runtimeId: 'boot', cwd: peer })
+  const hooks = loadPaneHookRecords(paths)
+  assert.ok(hooks.size > 0)
+  const next = await performSave({ paths, runtime, config, trigger: 'timer', force: true })
+  assert.ok(next.ok)
+  assert.equal(next.snapshot.summary.paneCount, 0)
+  assert.equal(readFileSync(next.filePath, 'utf8').includes('private'), false)
+  assert.equal(existsSync(paths.observedSessionsFile), false)
+  for (const hookRecords of [undefined, hooks]) {
+    const preview = previewRestore({ snapshot: first.snapshot, runtime, config, hookRecords, paneKeys: ['work::pane'] })
+    assert.equal(preview.rows.length, 0)
+  }
+})
+
+test('an existing directory alias using case or Unicode normalization follows filesystem identity', () => {
+  const { root } = folders()
+  const real = join(root, 'WORK-자료')
+  mkdirSync(join(real, 'child'), { recursive: true })
+  for (const alias of [join(root, 'work-자료'), real.normalize('NFD')]) {
+    if (existsSync(alias)) {
+      assert.equal(capturePolicy(root, join(alias, 'child'), [real]), 'exclude')
+      assert.equal(capturePolicy(root, join(real, 'child'), [alias]), 'exclude')
+    } else {
+      mkdirSync(alias)
+      assert.equal(capturePolicy(root, alias, [real]), 'allow')
+    }
+  }
+})

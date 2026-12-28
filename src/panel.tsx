@@ -70,7 +70,7 @@ const clonePlanAtom = atom<MigrationReport | null>('clonePlan', null)
 
 const PANE_COLUMNS: TableColumn[] = [
   { key: 'program', label: 'Program', width: 'sm' },
-  { key: 'cwd', label: 'Folder', width: 'auto', minWidth: 'sm' },
+  { key: 'cwd', label: 'Folder', width: 'auto', minWidth: 'sm', hideBelow: 'sm' },
   { key: 'decision', label: 'Decision', width: 'md' }
 ]
 
@@ -119,6 +119,7 @@ const recheckLabels = {
 
 async function checkAgain(row: Pane) {
   const snapshotId = read(statusAtom)?.latest?.id
+  const bootId = read(statusAtom)?.bootId
   if (!snapshotId || !row.observedAt || read(busyActionAtom)) return
   set(busyActionAtom, 'recheck:' + row.key)
   set(confirmAction, null)
@@ -128,7 +129,7 @@ async function checkAgain(row: Pane) {
       snapshotId, paneKey: row.key, observedAt: row.observedAt
     })
     const current = read(statusAtom)
-    if (current?.latest?.id !== snapshotId ||
+    if (current?.latest?.id !== snapshotId || current.bootId !== bootId ||
         current.panes.find(p => p.key === row.key)?.observedAt !== row.observedAt) return
     set(observations, { ...read(observations), [row.key]: { observedAt: row.observedAt, result } })
     const selected = read(selectedPanes)
@@ -138,6 +139,13 @@ async function checkAgain(row: Pane) {
   } finally {
     set(busyActionAtom, null)
   }
+}
+
+function liveState(row: Pane) {
+  const state = observation(row)?.state
+  if (state === 'confirmed' || state === 'elsewhere') return 'running'
+  if (state === 'stale') return 'unverified'
+  return state ?? row.recoveryState
 }
 
 function decisionLabel(row: Pane): string {
@@ -278,6 +286,17 @@ async function runStage(draft: StageDraft) {
   } finally { set(busyActionAtom, null) }
 }
 
+function confirmationLocation(row: Pane) {
+  return (
+    <Stack gap="xs">
+      <Text size="xs">{row.cwd}</Text>
+      {row.locationState === 'branch_changed'
+        ? <Text size="xs" tone="warning">{row.reason}</Text>
+        : row.location?.branch ? <Text size="xs">{row.location.branch}</Text> : null}
+    </Stack>
+  )
+}
+
 function stageCard(draft: StageDraft, status: ReviveStatusResult, blocked: boolean) {
   const stages = orderedStages(draft)
   const outstanding = waitingForReview(draft, status)
@@ -322,7 +341,7 @@ function stageCard(draft: StageDraft, status: ReviveStatusResult, blocked: boole
             {draft.reviewed.map(row => (
               <Stack key={row.key} gap="xs">
                 <Text size="sm">{row.workspaceName} · {row.targetHandle ?? 'New tab'}</Text>
-                <Text size="xs">{row.cwd} {row.location?.branch ?? ''}</Text>
+                {confirmationLocation(row)}
                 <Code block>{row.command}</Code>
               </Stack>
             ))}
@@ -344,6 +363,8 @@ function stageCard(draft: StageDraft, status: ReviveStatusResult, blocked: boole
 function applyStatus(next: ReviveStatusResult): void {
   const selection = read(selectedSnapshotId)
   const current = read(statusAtom)
+  if (current?.statusSequence !== undefined && next.statusSequence !== undefined &&
+      next.statusSequence < current.statusSequence) return
   if (selection && next.latest?.id !== selection) {
     if (next.nextCursor || next.snapshots.some((snapshot) => snapshot.id === selection)) {
       // A push always describes the newest snapshot. Ask for fresh decisions on the selected one.
@@ -355,7 +376,7 @@ function applyStatus(next: ReviveStatusResult): void {
   }
   set(statusRevision, read(statusRevision) + 1)
   set(loadingAtom, false)
-  const changed = current?.latest?.id !== next.latest?.id
+  const changed = current?.latest?.id !== next.latest?.id || current?.bootId !== next.bootId
   const draft = read(stageDraft)
   if (changed || current?.bootId !== next.bootId || next.recovery.pending || next.recovery.error || next.config.error) {
     set(stageDraft, null)
@@ -1038,14 +1059,18 @@ export default function Panel() {
   const confirmingRows = confirming === 'restore' ? missing : idle
   const bulk = eligible.filter((row) => !individual(row))
   const bulkSelected = bulk.every((row) => checked.includes(row))
-  const running = status.panes.filter((row) => row.recoveryState === 'running')
+  const running = status.panes.filter((row) => liveState(row) === 'running')
+  // Keep a just-checked row mounted so keyboard focus and its buttons survive
+  // rechecks. A subsequent host refresh can place it with the other running rows.
+  const settled = running.filter(row => row.recoveryState === 'running')
   const managed = status.panes.filter((row) => row.recoveryState === 'managed')
   const resting = status.panes.filter((row) => row.decision === 'nothing_to_relaunch')
   const attention = status.panes.filter((row) => !['running', 'managed'].includes(row.recoveryState ?? '') &&
     row.decision !== 'nothing_to_relaunch').sort((a, b) => priority(a) - priority(b))
-  const failed = attention.filter((row) => row.recoveryState === 'failed')
-  const queued = attention.filter((row) => row.recoveryState === 'queued')
-  const unverified = attention.filter(row => (observation(row)?.state ?? row.recoveryState) === 'unverified')
+  const failed = attention.filter(row => liveState(row) === 'failed')
+  const queued = attention.filter(row => liveState(row) === 'queued')
+  const unverified = attention.filter(row => liveState(row) === 'unverified')
+  const missingCount = attention.filter(row => liveState(row) !== 'running' && opensTab(row)).length
   const groups = new Map<string, Pane[]>()
   for (const row of attention) {
     if (!groups.has(row.worktreeId)) groups.set(row.worktreeId, [])
@@ -1207,7 +1232,7 @@ export default function Panel() {
                   <Stack gap="xs">
                     <Row gap="xs" wrap align="center">
                       <Badge tone={failed.length ? 'danger' : 'neutral'}>{failed.length} failed</Badge>
-                      <Badge tone={attention.some(opensTab) ? 'warning' : 'neutral'}>{attention.filter(opensTab).length} missing</Badge>
+                      <Badge tone={missingCount ? 'warning' : 'neutral'}>{missingCount} missing</Badge>
                       <Badge tone={running.length ? 'success' : 'neutral'}>{running.length} running</Badge>
                       {queued.length ? <Badge tone="warning">{queued.length} awaiting Enter</Badge> : null}
                       {unverified.length ? <Badge tone="warning">{unverified.length} unverified</Badge> : null}
@@ -1285,6 +1310,7 @@ export default function Panel() {
                   {confirmingRows.map((row) => (
                     <Stack key={row.key} gap="xs">
                       <Text size="xs">{row.workspaceName} · {row.targetHandle ?? row.handle}</Text>
+                      {confirmationLocation(row)}
                       {row.autoRestoreBlocked ? <Badge tone="warning">Manual retry</Badge> : null}
                       <Code block>{row.command}</Code>
                     </Stack>
@@ -1332,9 +1358,9 @@ export default function Panel() {
               </Row>
             )}
 
-            {running.length || managed.length || resting.length ? (
-              <Collapsible title={`No action needed (${running.length + managed.length + resting.length})`}>
-                {paneDetails([...running, ...managed, ...resting], isBusy)}
+            {settled.length || managed.length || resting.length ? (
+              <Collapsible title={`No action needed (${settled.length + managed.length + resting.length})`}>
+                {paneDetails([...settled, ...managed, ...resting], isBusy)}
               </Collapsible>
             ) : null}
 

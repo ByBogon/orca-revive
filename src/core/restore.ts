@@ -201,7 +201,8 @@ export function previewRestore(params: {
       const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
       const blockedByPrivacy = params.config.exclude_roots.length > 0 && (ws.hostId !== 'local' ||
         capture(ws.worktreePath, pane.cwd) !== 'allow' || capture(pane.worktreePath, pane.cwd) !== 'allow' ||
-        (target && capture(ws.worktreePath, target.cwd) !== 'allow'))
+        (live && (capture(ws.worktreePath, findLiveProcessForTerminal(live, params.runtime.liveProcesses)?.cwd) !== 'allow' ||
+          capture(ws.worktreePath, target?.cwd) !== 'allow')))
       if (blockedByPrivacy) continue
       const { state, location, reason: locationReason } = probe(ws, pane, live)
       const branchChanged = state === 'branch_changed'
@@ -282,8 +283,9 @@ export function previewRestore(params: {
         (!active.worktreeId || t.worktreeId === active.worktreeId) &&
         (!active.ptyId || !t.ptyId || t.ptyId === active.ptyId))?.handle : (last && params.runtime.terminals.find((t) =>
         t.handle === last.handle && (!last.ptyId || !t.ptyId || last.ptyId === t.ptyId))?.handle)
+      if (branchChanged && reason !== locationReason) reason = locationReason + ' ' + reason
       const row: PanePreviewRow = {
-        ...(last && last.snapshotId === params.snapshot.id && (!last.paneKey || last.paneKey === key)
+        ...(last && !last.superseded && last.snapshotId === params.snapshot.id && (!last.paneKey || last.paneKey === key)
           ? { observedAt: last.updatedAt } : {}),
         ...(location ? { location } : {}),
         locationState: state,
@@ -718,7 +720,7 @@ function copyKey(params: CopyOptions, ws: SavedWorkspaceRecord, ledger: Migratio
   return direct
 }
 
-function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
+function planCopy(params: CopyOptions, source: CopySource) {
   const { workspace: ws, space, only } = source
   assertCopyAllowed(ws, params.config.exclude_roots)
   let target = destination(params, source)
@@ -804,7 +806,7 @@ function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
     host: target?.hostId, targetBranch: target?.branch, boot: params.runtime.daemonGenerationId ?? params.runtime.runtimeId,
     name: params.newWorktreeName
   })).digest('hex')
-  return {
+  const report: MigrationReport = {
     planId,
     sourceWorktreeId: ws.worktreeId,
     targetWorktreeId: target?.id,
@@ -816,10 +818,11 @@ function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
     applied: null,
     totalToCreate: row.action === 'create' ? 1 : 0
   }
+  return { report, launches }
 }
 
 export function planClone(params: CloneOptions): MigrationReport {
-  return planCopy(params, { workspace: params.sourceWorkspace, only: params.only })
+  return planCopy(params, { workspace: params.sourceWorkspace, only: params.only }).report
 }
 
 type CopyExecution = CopyOptions & { executor: RestoreExecutor }
@@ -907,7 +910,7 @@ async function copyTerminals(
 }
 
 async function applyCopy(params: CopyExecution, source: CopySource, dryRun = false): Promise<MigrationReport> {
-  const plan = planCopy(params, source)
+  const { report: plan, launches: reviewed } = planCopy(params, source)
   if (plan.newWorktree && plan.totalToCreate && !params.executor.createWorkspace) {
     throw new Error('Creating a new worktree is not supported by this executor.')
   }
@@ -957,6 +960,10 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
       targetPath = created.path
     }
     const launches = copyLaunches(ws, execution, targetPath, targetId)
+    // Allocation can change live activity. Never upgrade a reviewed blank shell.
+    for (const [handle, planned] of reviewed) {
+      if (!planned.command) launches.set(handle, planned)
+    }
     const createdTerminals = await copyTerminals(execution, ws, targetId, launches, plan.warnings, row.selectedPanes)
     if (!space) {
       const ledger = loadMigrationLedger(paths)

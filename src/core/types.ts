@@ -251,6 +251,7 @@ export type RecheckResult = {
 }
 
 export type LaunchObservation = {
+  superseded?: boolean
   snapshotId?: string
   paneKey?: string
   state: 'queued' | 'unverified' | 'verified' | 'failed'
@@ -449,6 +450,7 @@ export type SnapshotListItem = {
 export type SnapshotPage = { items: SnapshotListItem[]; nextCursor: string | null }
 
 export type ReviveStatusResult = {
+  statusSequence?: number
   bootId?: string
   protection?: SnapshotProtection
   readiness?: ReadinessReport

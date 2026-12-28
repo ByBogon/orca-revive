@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from 'node:fs'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { ReviveSnapshot, SavedWorkspaceRecord } from './types'
 
 export type CapturePolicy = 'allow' | 'exclude' | 'unknown'
@@ -16,7 +16,20 @@ function directory(path: string) {
 // Cache only for the duration of one observation. A symlink can be retargeted between requests.
 export function captureFilter(roots: readonly string[]) {
   const cache = new Map<string, CapturePolicy>()
+  // Some filesystems accept alternate case or Unicode normalization without
+  // changing the spelling returned by realpath. Compare actual ancestors too.
+  const identities = new Map<string, string | undefined>()
+  function identity(path: string) {
+    if (!identities.has(path)) {
+      try {
+        const entry = statSync(path)
+        identities.set(path, entry.isDirectory() && entry.ino ? entry.dev + '/' + entry.ino : undefined)
+      } catch { identities.set(path, undefined) }
+    }
+    return identities.get(path)
+  }
   const resolved = roots.map(root => isAbsolute(root) ? directory(root) : undefined)
+  const rootIds = new Set(resolved.flatMap(path => path && identity(path) ? [identity(path)!] : []))
   function check(path?: string): CapturePolicy {
     if (!path || !isAbsolute(path)) return 'unknown'
     const hit = cache.get(path)
@@ -31,6 +44,14 @@ export function captureFilter(roots: readonly string[]) {
         break
       }
       if (!real || !canonical) result = 'unknown'
+    }
+    if (result !== 'exclude' && real) {
+      for (let at = real; ; at = dirname(at)) {
+        const id = identity(at)
+        if (!id) result = 'unknown'
+        else if (rootIds.has(id)) { result = 'exclude'; break }
+        if (dirname(at) === at) break
+      }
     }
     cache.set(path, result)
     return result

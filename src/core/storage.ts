@@ -347,7 +347,7 @@ export function saveSnapshot(
   return filePath
 }
 
-function latestId(paths: RevivePaths): string | null {
+export function latestId(paths: RevivePaths): string | null {
   const pointer = readJsonIfExists<{ id?: string }>(paths.latestFile)
   if (!pointer && !existsSync(paths.latestFile)) return null
   if (!pointer?.id || localSnapshotId(pointer.id) !== pointer.id) throw new Error('Invalid latest snapshot reference.')
@@ -588,6 +588,14 @@ export function beginMutation(
       status: 'planned',
       updatedAt: now
     }))
+  }
+  // Invalidate stale rechecks in the same write that establishes this
+  // attempt. Keep duplicate guards even if the host never replies.
+  if (snapshotId) {
+    const keys = new Set(targets.map(target => target.targetKey))
+    for (const launch of Object.values(journal.claims[runtimeId]?.launches ?? {})) {
+      if (launch.snapshotId === snapshotId && launch.paneKey && keys.has(launch.paneKey)) launch.superseded = true
+    }
   }
   journal.pending = pending
   atomicWriteJson(paths.journalFile, journal, true)

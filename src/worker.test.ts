@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1223,4 +1224,91 @@ test('worker pages retained metadata and loads the selected detail beyond the fi
     assert.equal(selected.snapshots[0].id, snapshotId)
     await assert.rejects(() => worker.request('revive.snapshots.page', { cursor: 'deleted' }), /history changed/i)
   } finally { await worker.deactivate() }
+})
+
+test('status and recovery previews cannot persist new host session observations', async () => {
+  let active = false
+  let observations = 0
+  const { host, paths } = ordinaryTerminalFixture('', {
+    'agents.list': () => {
+      if (active) observations++
+      return { agents: active ? [{ terminalId: 'term_rotated_1', title: 'Preview only',
+        agent: 'codex', sessionId: '01a2b255-5d8e-7a12-aa02-e12d9ce63ca7', state: 'working', stateStartedAt: Date.now() }] : [] }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    const initial = JSON.stringify(host.data().storage.observed_sessions)
+    const before = Array.from(loadObservedSessions(paths))
+    active = true
+    await worker.request('revive.preview', { snapshotId })
+    await worker.request('revive.status')
+    assert.ok(observations >= 2)
+    assert.deepEqual(Array.from(loadObservedSessions(paths)), before)
+    assert.equal(JSON.stringify(host.data().storage.observed_sessions), initial)
+  } finally { await worker.deactivate() }
+})
+
+test('the CLI and the worker explain the same retained pane with identical local settings', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\nauto_restore = false\n')
+  const bin = process.env.ORCA_BIN!
+  writeFileSync(bin, readFileSync(bin, 'utf8')
+    .replaceAll('"/ws/main"', JSON.stringify(process.env.HOME))
+    .replaceAll('"refs/heads/main"', '"main"')
+    .replace('"displayName":"main"', '"displayName":"main","hostId":"local"'))
+  const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    savePaneHookRecord(paths, { ...hook, state: 'idle' })
+    const ui = await worker.request('revive.status', { snapshotId })
+    const cli = JSON.parse(execFileSync(process.execPath, [join(process.cwd(), 'bin', 'orca-revive.mjs'),
+      '--orca-bin', bin, 'status', '--snapshot', snapshotId, '--json'], { encoding: 'utf8' })).result
+    assert.equal(ui.readiness?.rows[0].reasonCode, 'auto_off')
+    assert.deepEqual(cli.readiness, ui.readiness)
+    assert.equal(cli.panes[0].locationState, 'same')
+    assert.equal(cli.panes[0].decision, ui.panes[0].decision)
+    assert.equal(cli.panes[0].reason, ui.panes[0].reason)
+  } finally { await worker.deactivate() }
+})
+
+test('a stalled worker capture cannot overtake an explicit empty save with retention one', async () => {
+  let phase = 'initial'
+  let stalled = false
+  let release!: () => void
+  const gate = new Promise<void>(done => { release = done })
+  const watchdog = setTimeout(() => release(), 10000)
+  const { host, paths, context } = ordinaryTerminalFixture('auto_save = true\ndebounce_ms = 0\nretention = 1\n', {
+    'terminal.list': async () => {
+      const current = phase
+      if (current === 'sampling') {
+        stalled = true
+        await gate
+      }
+      // This second sample is only a barrier. Do not let it write another snapshot.
+      return { terminals: [{ id: 'term_rotated_1', title: 'Shell' }], truncated: current === 'probe' }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const change = () => worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: process.env.HOME!, branch: 'main' })
+  try {
+    phase = 'sampling'
+    await change()
+    await waitFor(() => stalled, () => JSON.stringify(worker.logs), 4000)
+    phase = 'probe'
+    const manual = await performSave({ paths, config: { ...DEFAULT_CONFIG, retention: 1 }, trigger: 'manual',
+      runtime: { runtimeId: 'cli', workspaces: [], terminals: [], visualLayouts: [], observedAgents: [], historySessions: [] } })
+    assert.ok(manual.ok)
+    assert.equal(manual.snapshot.summary.paneCount, 0)
+    const count = host.callsOf('terminal.list').length
+    release()
+    // A second event can be sampled only after the suspended save has completed.
+    await change()
+    await waitFor(() => host.callsOf('terminal.list').length > count, () => JSON.stringify(worker.logs), 4000)
+    assert.equal(listSnapshots(paths)[0].snapshot.id, manual.snapshot.id)
+    assert.equal(worker.posts.filter(p => p.event === 'revive.changed').length, 0)
+    await waitFor(() => worker.logs.some(line => String(line).includes('Incomplete terminal list')), () => JSON.stringify(worker.logs), 4000)
+  } finally { clearTimeout(watchdog); release(); await worker.deactivate() }
 })

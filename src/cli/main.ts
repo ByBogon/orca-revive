@@ -9,6 +9,7 @@ import {
   listSnapshots,
   loadJournal,
   loadPaneHookRecords,
+  latestId,
   loadSnapshotBySelector,
   RecoveryPendingError
 } from '../core/storage'
@@ -751,6 +752,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const { config } = loadConfigFile(paths.configFile)
     if (cmd === 'save' || cmd === 'autosave') {
       const trigger = cmd === 'save' ? 'manual' : 'autosave'
+      const expectedLatestId = trigger === 'autosave' ? latestId(paths) : undefined
       const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
       const runtime = await client.readRuntimeState()
       const res = await performSave({
@@ -758,6 +760,7 @@ export async function runCli(argv: string[]): Promise<number> {
         runtime,
         config,
         trigger,
+        expectedLatestId,
         force: getBool(flags, '--force')
       })
       if (!res.ok) {

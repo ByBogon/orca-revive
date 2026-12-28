@@ -604,3 +604,18 @@ test('doctor --share is read-only and has the same exit status on a damaged setu
   assert.ok(shared.report.checks.some((c: { id: string; level: string }) => c.id === 'orca' && c.level === 'error'))
   assert.equal(existsSync(process.env.ORCA_REVIVE_STATE_DIR!), false)
 })
+
+test('a failed workspace listing prevents CLI automatic saves from manufacturing an empty snapshot', () => {
+  const root = process.env.HOME!
+  const bin = createMockOrcaBin(root)
+  const run = (command: string) => execFileSync(process.execPath, [CLI_BIN, '--orca-bin', bin, '--json', command, ...(command === 'autosave' ? ['--force'] : [])],
+    { encoding: 'utf8' })
+  const first = JSON.parse(run('save')).result
+  writeFileSync(bin, readFileSync(bin, 'utf8').replace("const args = process.argv.slice(2);",
+    "const args = process.argv.slice(2); if (args[0] === 'worktree') process.exit(1);" +
+    "if (args[0] === 'terminal') { console.log(JSON.stringify({ result: { terminals: [], visualLayouts: [] } })); process.exit(0) }"))
+  assert.throws(() => run('autosave'))
+  const list = JSON.parse(run('list')).result.snapshots
+  assert.equal(list.length, 1)
+  assert.equal(list[0].id, first.snapshotId ?? first.snapshot?.id)
+})

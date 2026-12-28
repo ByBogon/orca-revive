@@ -989,3 +989,82 @@ test('a delayed historical status cannot overwrite an intervening push that remo
   assert.deepEqual(view.rowsOf({ label: 'Recovery decisions' }), ['ws::term_1'])
   assert.deepEqual(view.errors, [])
 })
+
+for (const theme of ['light', 'dark'] as const) {
+  test('recovery prioritizes program and decision at 320px in ' + theme, async () => {
+    const state = sampleStatus()
+    state.panes[0].cwd = '/project/' + '한글-long-path/'.repeat(15)
+    const host = mockHost({ requests: { 'revive.status': () => state } })
+    view = await mount(panel, { host, theme })
+    const table = { label: 'Recovery decisions' }
+    assert.deepEqual(view.columnsOf(table), ['program', 'cwd', 'decision'])
+    assert.deepEqual(view.columnsOf(table, { width: 320 }), ['program', 'decision'])
+    assert.deepEqual(view.refusals, [])
+  })
+}
+
+test('an earlier push cannot undo a later selected snapshot or enable a cleared pane', async () => {
+  const a = Object.assign(sampleStatus(), { statusSequence: 1 })
+  const first = a.snapshots[0]
+  const b = Object.assign(sampleStatus({
+    latest: { ...a.latest!, id: 'new' },
+    snapshots: [{ ...first, id: 'new' }, { ...first, id: 'chosen' }]
+  }), { statusSequence: 2 })
+  const chosen = { ...b, statusSequence: 3, latest: { ...b.latest!, id: 'chosen' } }
+  const host = mockHost({ requests: {
+    'revive.status': input => input?.snapshotId === 'chosen' ? chosen : b
+  } })
+  view = await mount(panel, { host })
+  await view.select({ label: 'Snapshot history' }, 'chosen')
+  await view.press({ text: 'Clear selection' })
+  await view.post('revive.changed', a)
+  assert.equal(view.find({ label: 'Snapshot history' })?.props.value, 'chosen')
+  assert.ok(view.find({ text: /0 of 2 eligible panes selected/ }))
+  assert.deepEqual(view.errors, [])
+})
+
+for (const staged of [false, true]) {
+  test('the ' + (staged ? 'staged' : 'individual') + ' confirmation repeats both branches and working folder', async () => {
+    const state = sampleStatus()
+    const row = state.panes[1]
+    state.panes.reverse()
+    Object.assign(row, { decision: 'manual_only', requiresSelection: true,
+      locationState: 'branch_changed', cwd: '/app/backend',
+      location: { hostId: 'local', path: '/app', branch: 'feature', bootId: 'boot' },
+      reason: 'Branch changed: main → feature. Select this pane individually.' })
+    const host = mockHost({ requests: {
+      'revive.status': () => state,
+      'revive.stages.plan': ({ snapshotId, stages }) => ({ snapshotId, stages, rows: state.panes })
+    } })
+    view = await mount(panel, { host })
+    if (!staged) await view.press({ text: 'Clear selection' })
+    await view.press({ text: 'Select ssh · term_2' })
+    if (staged) {
+      await view.press({ text: 'Run in stages' })
+      await view.press({ text: 'Review stage 1' })
+    } else {
+      await view.press({ text: 'Relaunch idle panes' })
+    }
+    assert.ok(view.find({ text: /main.*feature/ }))
+    assert.ok(view.find({ text: /\/app\/backend/ }))
+    assert.deepEqual(view.refusals, [])
+  })
+}
+
+for (const state of ['confirmed', 'failed'] as const) {
+  test('rechecking queued input updates all live counts to ' + state, async () => {
+    const status = sampleStatus()
+    Object.assign(status.panes[0], { decision: 'manual_only', recoveryState: 'queued', observedAt: 'now' })
+    const host = mockHost({ requests: {
+      'revive.status': () => status,
+      'revive.recovery.recheck': () => ({ state, reasonCode: 'test', focusHandle: 'term_1' })
+    } })
+    view = await mount(panel, { host })
+    assert.ok(view.find({ text: '1 awaiting Enter' }))
+    await view.press({ text: 'Check again' })
+    assert.equal(view.find({ text: '1 awaiting Enter' }), null)
+    assert.ok(view.find({ text: state === 'confirmed' ? '1 running' : '1 failed' }))
+    assert.ok(view.find({ text: 'Check again' }))
+    assert.deepEqual(view.errors, [])
+  })
+}

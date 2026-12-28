@@ -6,7 +6,7 @@ import { recheckLaunch } from './verification'
 import { commandClaim, launchClaim } from './matching'
 import { getReviveStatus, handleHookEvent, handleHookRehydrate, performAcknowledgeRecovery, performPinSnapshot, performReleaseProtection, performSave } from './engine'
 import { resolvePaths } from './paths'
-import { planClone, previewRestore, runRestore, type RestoreExecutor } from './restore'
+import { applyClone, planClone, previewRestore, runRestore, type RestoreExecutor } from './restore'
 import {
   beginMutation, deleteSnapshot, listSnapshots, loadJournal, loadLatestSnapshot,
   loadPaneHookRecords, markBootPaneClaimed, protectionReason, saveSnapshot
@@ -402,7 +402,9 @@ test('a branch change requires a fresh, individual decision even on the original
   const row = previewRestore(options).rows[0]
   assert.equal(row.decision, 'manual_only')
   assert.match(row.reason, /main.*feature/)
-  assert.equal(previewRestore({ ...options, paneKeys: [row.key] }).rows[0].decision, 'will_relaunch')
+  const individual = previewRestore({ ...options, paneKeys: [row.key] }).rows[0]
+  assert.equal(individual.decision, 'will_relaunch')
+  assert.match(individual.reason, /main.*feature/)
   assert.equal(previewRestore({ ...options, paneKeys: [row.key], onlyUnclaimedForBoot: true }).counts.willRelaunch, 0)
   changed.workspaces[0].branch = 'other'
   await assert.rejects(() => runRestore({ ...options, expectedTargets: [row], paneKeys: [row.key], executor }), /confirm again/)
@@ -590,4 +592,80 @@ test('a new branch cannot inherit the previous command during startup', async ()
   assert.ok(saved.ok)
   assert.equal(saved.snapshot.summary.commandPaneCount, 0)
   assert.equal((await getReviveStatus({ paths, config, runtime: state })).protection?.protectedId, 'saved')
+})
+
+test('hooks leave reused handles, conflicting PTYs and stale boots unclaimed', () => {
+  const paths = resolvePaths()
+  saveSnapshot(paths, snapshot(server), 5)
+  const live = { ...server, ptyId: 'pty-replacement' }
+  for (const item of [
+    { runtime: runtime({ terminals: [live] }), ptyId: '' },
+    { runtime: runtime({ terminals: [live] }), ptyId: live.ptyId },
+    { runtime: runtime({ daemonGenerationId: 'new-boot' }), ptyId: server.ptyId },
+    { runtime: runtime({ terminals: [] }), ptyId: 'missing' }
+  ]) {
+    assert.equal(handleHookRehydrate({ paths, config, runtimeId: 'boot', ...server, ...item }), null)
+    assert.deepEqual(loadJournal(paths).claims, {})
+  }
+})
+
+test('a newer attempt supersedes the old observation even when dispatch is interrupted', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 3)
+  markBootPaneClaimed(paths, 'boot', 'server', 'unverified', 'pty-A', launchClaim(server), saved.id, 'app::server')
+  const row = (await getReviveStatus({ paths, config, runtime: runtime() })).panes[0]
+  const input = { snapshotId: saved.id, paneKey: row.key, observedAt: row.observedAt! }
+  assert.ok(input.observedAt)
+  const result = await recheckLaunch(paths, input, config, async () => {
+    beginMutation(paths, 'rehydrate', 'boot', [
+      { targetKey: row.key, handle: 'server', worktreeId: 'app', command: server.command }
+    ], saved.id)
+    return runtime({ liveProcesses: [live] })
+  })
+  assert.equal(result.state, 'stale')
+  assert.equal(loadJournal(paths).pending?.state, 'in_progress')
+})
+
+test('creating a destination cannot upgrade a reviewed empty shell into an agent launch', async () => {
+  const paths = resolvePaths()
+  const base = runtime({ agentListIncomplete: true })
+  const sourceWorkspace = { ...snapshot(agent).workspaces[0], projectId: 'p' }
+  const params = { paths, config, sourceWorkspace, runtime: base, newWorktreeName: 'copy' }
+  const plan = planClone(params)
+  assert.match(plan.rows[0].notes.join(' '), /opens shell/)
+  const created = { ...base.workspaces[0], id: 'copy', path: '/copy', name: 'copy', branch: 'copy' }
+  const commands: (string | undefined)[] = []
+  await applyClone({ ...params, expectedPlanId: plan.planId, executor: {
+    ...noDispatch, async createWorkspace() { return { workspaceId: 'copy', workspacePath: '/copy' } },
+    async readRuntimeState() { return runtime({ workspaces: [...base.workspaces, created] }) },
+    async createTerminal(request) { commands.push(request.command); return { terminalId: 'new' } },
+    async resumeAgent() { commands.push('resume'); return { terminalId: 'new', started: true } }
+  } })
+  assert.deepEqual(commands, [undefined])
+})
+
+test('an older timer observation cannot replace a newer manual empty save', async () => {
+  const paths = resolvePaths()
+  const policy = { ...config, retention: 1 }
+  const older = runtime({ liveProcesses: [live], terminals: [server] })
+  const empty = await performSave({ paths, config: policy, runtime: runtime({ terminals: [] }), trigger: 'manual' })
+  assert.ok(empty.ok)
+  const stale = { paths, config: policy, runtime: older, trigger: 'timer' as const, expectedLatestId: null }
+  const result = await performSave(stale)
+  assert.ok(result.ok)
+  assert.equal(result.filePath, '')
+  assert.equal(loadLatestSnapshot(paths)?.id, empty.snapshot.id)
+  assert.equal(loadLatestSnapshot(paths)?.summary.commandPaneCount, 0)
+})
+
+test('a confirmed idle process takes precedence over a running hook on explicit save', async () => {
+  const paths = resolvePaths()
+  handleHookEvent({ paths, ...server, runtimeId: 'boot', phase: 'start' })
+  const process = { ...live, isIdle: true, executable: undefined, command: undefined, argv: undefined }
+  const result = await performSave({ paths, config, trigger: 'manual',
+    runtime: runtime({ terminals: [server], liveProcesses: [process] }) })
+  assert.ok(result.ok)
+  assert.equal(result.snapshot.summary.commandPaneCount, 0)
+  assert.equal(result.snapshot.workspaces[0].panes[0].command, undefined)
 })

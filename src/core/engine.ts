@@ -154,10 +154,12 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
         runOrcaJson(orcaBin, ['status']).catch(() => ({})),
         readTerminalLayouts(),
         runOrcaJson(orcaBin, ['agent', 'list']).catch(() => ({ agents: [], truncated: true })),
-        runOrcaJson(orcaBin, ['worktree', 'list']).catch(() => ({ worktrees: [] }))
+        runOrcaJson(orcaBin, ['worktree', 'list'])
       ])
 
-      if ('truncated' in worktreeRaw && worktreeRaw.truncated) throw new Error('Orca returned an incomplete workspace list.')
+      if (worktreeRaw.truncated || !Array.isArray(worktreeRaw.worktrees)) {
+        throw new Error('Orca returned an incomplete workspace list.')
+      }
       const metaObj = (statusRaw as { runtime?: { id?: string }; runtimeId?: string })
       const runtimeId =
         metaObj?.runtime?.id ??
@@ -173,10 +175,10 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
       }
 
       const wsMap = new Map<string, LiveWorkspaceSummary>()
-      const worktreesList = Array.isArray(worktreeRaw.worktrees) ? worktreeRaw.worktrees : []
+      const worktreesList = worktreeRaw.worktrees
       for (const wt of worktreesList as Array<Record<string, unknown>>) {
         const id = String(wt.id ?? wt.worktreeId ?? '')
-        if (!id) continue
+        if (!id || wsMap.has(id)) throw new Error('Orca returned an incomplete workspace list.')
         const path = String(wt.path ?? wt.worktreePath ?? '')
         wsMap.set(id, {
           id,
@@ -503,6 +505,7 @@ export async function performSave(params: {
   trigger: SnapshotTrigger
   force?: boolean
   alreadyDebounced?: boolean
+  expectedLatestId?: string | null
   nowMs?: number
 }): Promise<{ ok: true; snapshot: ReviveSnapshot; filePath: string } | { ok: false; busy: LockBusyResponse }> {
   const locked = await withOperationLock(params.paths, `save:${params.trigger}`, async () => {
@@ -511,6 +514,11 @@ export async function performSave(params: {
       throw new RecoveryPendingError(journal.pending)
     }
     const original = params.trigger === 'manual' ? null : loadLatestSnapshot(params.paths)
+    if (params.trigger !== 'manual' && params.expectedLatestId !== undefined &&
+        (original?.id ?? null) !== params.expectedLatestId) {
+      if (!original) throw new Error('Snapshot history changed while sampling. Skipping automatic save.')
+      return { snapshot: original, filePath: '' }
+    }
     const previous = original && permittedSnapshot(original, params.config.exclude_roots)
     const nowMs = params.nowMs ?? Date.now()
     if (
@@ -523,7 +531,7 @@ export async function performSave(params: {
       return { snapshot: previous, filePath: '' }
     }
     const hookRecords = loadPaneHookRecords(params.paths)
-    const persistedObserved = loadObservedSessions(params.paths)
+    const persistedObserved = params.config.exclude_roots.length ? new Map<string, ObservedAgentSession>() : loadObservedSessions(params.paths)
     const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
     const bootId = mergedRuntime.daemonGenerationId ?? mergedRuntime.runtimeId
     const boot = journal.claims[bootId]
@@ -613,7 +621,7 @@ export async function performSaveSpace(params: {
   worktreeSelector?: string
 }): Promise<NamedSpace> {
   const hookRecords = loadPaneHookRecords(params.paths)
-  const persistedObserved = loadObservedSessions(params.paths)
+  const persistedObserved = params.config.exclude_roots.length ? new Map<string, ObservedAgentSession>() : loadObservedSessions(params.paths)
   const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
   const target = resolveWorkspaceSelector(mergedRuntime, params.worktreeSelector)
   if (!target) {
@@ -720,7 +728,7 @@ type CloneOptions = CopyOptions & { sourceSelector?: string; only?: string[] }
 
 function captureCloneSource(params: CloneOptions) {
   const hookRecords = loadPaneHookRecords(params.paths)
-  const persistedObserved = loadObservedSessions(params.paths)
+  const persistedObserved = params.config.exclude_roots.length ? new Map<string, ObservedAgentSession>() : loadObservedSessions(params.paths)
   const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
   const target = resolveWorkspaceSelector(mergedRuntime, params.sourceSelector)
   if (!target) {
@@ -869,10 +877,7 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   const latest = loadLatestSnapshot(params.paths)
   const claim = (decision: string, launchKey?: string, savedKey?: string) =>
     markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, launchKey, latest?.id, savedKey)
-  if (!latest) {
-    claim('no-snapshot')
-    return null
-  }
+  if (!latest) return null
   const allPanes = latest.workspaces.flatMap((ws) => ws.panes)
   const panes = allPanes
     .filter((pane) => !params.worktreeId || pane.worktreeId === params.worktreeId)
@@ -881,21 +886,17 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   const byHandle = panes.filter((pane) => pane.handle === params.handle)
   const candidates = byPty.length ? byPty : byHandle.length ? byHandle :
     panes.filter((pane) => pane.tabId && pane.leafId && `${pane.tabId}:${pane.leafId}` === params.paneKey)
-  if (candidates.length > 1) {
-    claim('ambiguous')
-    return null
-  }
+  if (candidates.length !== 1) return null
   const matched = candidates[0]
-  if (!matched) {
-    claim('no-saved-pane')
-    return null
-  }
   const saved = latest.workspaces.find(w => w.worktreeId === matched.worktreeId)
   const runtime = params.runtime
   if (!saved || !runtime || capturePolicy(saved.worktreePath, matched.cwd, params.config.exclude_roots) !== 'allow' ||
       capturePolicy(saved.worktreePath, params.cwd, params.config.exclude_roots) !== 'allow') return null
-  const terminal = runtime.terminals.find(t => t.handle === params.handle && t.worktreeId === saved.worktreeId)
-  if (!terminal || (params.ptyId && terminal.ptyId && params.ptyId !== terminal.ptyId) ||
+  const current = runtime.terminals.filter(t => t.handle === params.handle && t.worktreeId === saved.worktreeId)
+  if (current.length !== 1 || (runtime.daemonGenerationId && runtime.daemonGenerationId !== params.runtimeId)) return null
+  const terminal = current[0]
+  const identities = new Set([matched.ptyId, params.ptyId, terminal.ptyId].filter(Boolean))
+  if (identities.size > 1 || (matched.ptyId && !terminal.ptyId && !params.ptyId) ||
       locationProbe(runtime)(saved, matched, terminal).state !== 'same') return null
   const acknowledged = acknowledgedPaneKeys(journal, latest.id)
   const key = launchClaim(matched)

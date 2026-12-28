@@ -471,7 +471,9 @@ export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly st
     const hook = currentPaneHook(t, runtime, hooks)
     const policies = local ? [
       check(ws.path, t.worktreePath),
-      check(ws.path, process?.cwd || hook?.cwd),
+      // Missing process data can mean an excluded foreground process. A
+      // previous hook never proves where the pane is now.
+      check(ws.path, process?.cwd),
       ...(hook?.cwd ? [check(ws.path, hook.cwd)] : [])
     ] : ['unknown']
     if (policies.every(v => v === 'allow')) {
@@ -490,7 +492,7 @@ export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly st
   return { excluded, unknown, runtime: {
     ...runtime, workspaces, terminals,
     visualLayouts: runtime.visualLayouts.filter(layout => ids.has(layout.worktreeId) && !changed.has(layout.worktreeId)),
-    observedAgents: runtime.observedAgents.filter(a => a.workspaceId && handles.get(a.terminalId) === a.workspaceId),
+    observedAgents: runtime.observedAgents.filter(a => !a.cached && a.workspaceId && handles.get(a.terminalId) === a.workspaceId),
     historySessions: runtime.historySessions.filter(s => s.workspaceId && ids.has(s.workspaceId) && !changed.has(s.workspaceId))
   } }
 }
@@ -562,6 +564,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       const term = sortedTerminals[i]
       let hook = currentPaneHook(term, input.runtime, hookRecords)
       const liveProc = findLiveProcessForTerminal(term, input.runtime.liveProcesses)
+      if (!isAuto && hook?.state === 'running' && liveProc?.isIdle && !liveProc.isStartup) hook = null
       if (hook?.state === 'running' && liveProc && !liveProc.isIdle && !liveProc.isStartup) {
         const foregroundAgent = agentCommand(liveProc.command, liveProc.argv, input.config.agent_launchers)
         const oldProcess = liveProc.foregroundStartedAtMs &&
