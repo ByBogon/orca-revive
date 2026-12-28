@@ -872,3 +872,67 @@ test('Setup previews the shareable JSON locally only when requested', async () =
   assert.ok(view.find({ text: /nodeMajor/ }))
   assert.deepEqual(view.errors, [])
 })
+
+for (const outcome of ['verified', 'unverified', 'failed'] as const) {
+  test('staged recovery waits for a new decision after ' + outcome, async () => {
+    const status = sampleStatus()
+    const sent: string[] = []
+    const host = mockHost({ requests: {
+      'revive.status': () => status,
+      'revive.stages.plan': ({ snapshotId, stages }) => ({
+        snapshotId, stages, rows: status.panes.filter(row => stages.some(s => s.paneKeys.includes(row.key)))
+      }),
+      'revive.restore': ({ paneKeys, mode, snapshotId }) => {
+        sent.push(...paneKeys!)
+        return { status, result: {
+          mode, snapshotId: snapshotId!, generation: 'g', executed: outcome === 'failed' ? 0 : 1,
+          verified: outcome === 'verified' ? 1 : 0, failed: outcome === 'failed' ? 1 : 0,
+          unverified: outcome === 'unverified' ? 1 : 0, skipped: 0,
+          outcomes: [{ targetKey: paneKeys![0], worktreeId: 'ws', status: outcome === 'failed' ? 'failed' : 'sent',
+            verification: outcome, updatedAt: '2026-12-28T00:00:00.000Z' }]
+        } }
+      }
+    } })
+    view = await mount(panel, { host })
+    await view.press({ text: 'Run in stages' })
+    await view.press({ text: 'Review stage 1' })
+    assert.equal(sent.length, 0)
+    assert.ok(view.find({ text: /claude --resume sess-123456/ }))
+    await view.press({ text: 'Confirm stage 1' })
+    assert.deepEqual(sent, ['ws::term_1'])
+    assert.equal(view.find({ text: 'Confirm stage 2' }), null)
+    if (outcome === 'failed') {
+      assert.equal(view.find({ text: 'Review stage 2' }), null)
+    } else {
+      if (outcome === 'unverified') {
+        assert.equal(view.find({ text: 'Review stage 2' }), null)
+        await view.press({ text: 'Exclude unverified' })
+      }
+      await view.press({ text: 'Review stage 2' })
+      assert.deepEqual(sent, ['ws::term_1'])
+      await view.press({ text: 'Cancel stages' })
+      assert.equal(view.find({ text: 'Confirm stage 2' }), null)
+    }
+    assert.deepEqual(sent, ['ws::term_1'])
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  })
+}
+
+test('stage drafts do not cross tabs, boots or snapshots', async () => {
+  const status = sampleStatus()
+  status.bootId = 'boot'
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  await view.press({ text: 'Run in stages' })
+  await view.select({ type: 'Tabs' }, 'setup')
+  await view.select({ type: 'Tabs' }, 'restore')
+  assert.equal(view.find({ text: 'Review stage 1' }), null)
+  await view.press({ text: 'Run in stages' })
+  await view.post('revive.changed', { ...status, bootId: 'other' })
+  assert.equal(view.find({ text: 'Review stage 1' }), null)
+  await view.press({ text: 'Run in stages' })
+  await view.post('revive.changed', { ...status, latest: { ...status.latest!, id: 'different' } })
+  assert.equal(view.find({ text: 'Review stage 1' }), null)
+  assert.deepEqual(view.errors, [])
+})

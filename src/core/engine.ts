@@ -484,6 +484,7 @@ export async function getReviveStatus(params: {
     })),
     workspaces: visible.runtime.workspaces,
     runtimeId: params.runtime?.runtimeId ?? null,
+    bootId: emptyRuntime.daemonGenerationId ?? emptyRuntime.runtimeId,
     lockBusy: isLockHeld(params.paths)
   }
 }

@@ -1179,3 +1179,23 @@ test('worker diagnostic summary uses the installed manifest and omits free text'
     assert.ok(report.checks.every(c => Object.keys(c).length === 2))
   } finally { await worker.deactivate() }
 })
+
+test('worker stage planning is read-only, validates a fresh target and does not double-book a pane', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\n')
+  const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    savePaneHookRecord(paths, { ...hook, state: 'idle' })
+    const row = (await worker.request('revive.preview', { snapshotId })).rows[0]
+    const stage = { id: 'first', paneKeys: [row.key], mode: 'rehydrate' as const }
+    const plan = await worker.request('revive.stages.plan', { snapshotId, stages: [stage] })
+    assert.equal(plan.rows[0].targetHandle, hook.handle)
+    await assert.rejects(() => worker.request('revive.stages.plan', { snapshotId, stages: [stage, { ...stage, id: 'second' }] }), /once/)
+    context.terminals.splice(0)
+    await assert.rejects(() => worker.request('revive.stages.plan', { snapshotId, stages: [stage] }), /changed/)
+    assert.equal(host.callsOf('terminal.sendText').length + host.callsOf('terminal.create').length, 0)
+    assert.equal(loadJournal(paths).pending, null)
+  } finally { await worker.deactivate() }
+})

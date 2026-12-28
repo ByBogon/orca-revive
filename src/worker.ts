@@ -31,11 +31,13 @@ import {
   loadObservedSessions,
   loadPaneHookRecords,
   loadSnapshotBySelector,
+  retainedSnapshot,
   MAX_OBSERVED_SESSIONS,
   pruneObservedSessionEntries,
   saveObservedSessions
 } from './core/storage'
 import { localSupport } from './core/platform'
+import { planStages } from './core/stages'
 import { recheckLaunch } from './core/verification'
 import { DEFAULT_CONFIG, inspectConfigFile, loadConfigFile } from './core/toml'
 import type {
@@ -1030,6 +1032,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         hookRecords: loadPaneHookRecords(paths),
         worktreeFilter: input?.worktreeFilter
       })
+    })
+  )
+
+  activeDisposables.push(
+    orca.panels.handle('revive.stages.plan', async ({ snapshotId, stages }) => {
+      if (await readFixture(orca)) {
+        const status = await computeStatus(orca, snapshotId)
+        if (status.latest?.id !== snapshotId || status.recovery.pending) throw new Error('Refresh recovery before planning.')
+        return planStages(snapshotId, stages, status.panes)
+      }
+      const paths = resolvePaths()
+      const { config } = await loadEffectiveConfig(orca)
+      const runtime = await readRuntimeFromHost(orca, true)
+      const journal = loadJournal(paths)
+      if (journal.pending) throw new Error('Review pending recovery before planning.')
+      const snapshot = retainedSnapshot(paths, snapshotId)
+      if (!snapshot) throw new Error('Snapshot changed. Refresh recovery before planning.')
+      const preview = previewRestore({
+        snapshot, runtime, config, journal, paneKeys: stages.flatMap(s => s.paneKeys), mode: 'rehydrate',
+        hookRecords: loadPaneHookRecords(paths)
+      })
+      return planStages(snapshotId, stages, preview.rows)
     })
   )
 

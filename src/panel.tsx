@@ -29,7 +29,7 @@ import {
   type TableRow,
   type Tone
 } from 'orca'
-import type { DiagnosticReport, RecheckResult, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
+import type { DiagnosticReport, RecheckResult, RecoveryStage, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
 
 const historyOpen = atom('historyOpen', false)
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
@@ -174,6 +174,173 @@ function selectPanes(keys: string[] | null): void {
   set(selectedPanes, keys)
 }
 
+type StageEntry = { key: string; slot: number; mode: RestoreAction; label: string }
+type StageDraft = {
+  snapshotId: string
+  entries: StageEntry[]
+  number: number
+  waiting: string[]
+  reviewed?: Pane[]
+}
+const stageDraft = atom<StageDraft | null>('stageDraft', null)
+
+function startStages(status: ReviveStatusResult, rows: Pane[]) {
+  if (!status.latest || !rows.length) return
+  set(confirmAction, null)
+  set(errorAtom, null)
+  set(noticeAtom, null)
+  set(stageDraft, {
+    snapshotId: status.latest.id, number: 1, waiting: [],
+    entries: rows.map((r, i): StageEntry => ({
+      key: r.key, slot: Math.min(i + 1, rows.length > 5 ? 4 : 5),
+      mode: opensTab(r) ? 'restore' : 'rehydrate',
+      label: `${r.workspaceName} · ${r.tabTitle ?? r.handle} · ${r.program}`
+    }))
+  })
+}
+
+function orderedStages(draft: StageDraft): RecoveryStage[] {
+  const groups = new Map<string, RecoveryStage>()
+  for (const entry of draft.entries) {
+    const id = entry.slot + '-' + entry.mode
+    if (!groups.has(id)) groups.set(id, { id, paneKeys: [], mode: entry.mode })
+    groups.get(id)!.paneKeys.push(entry.key)
+  }
+  return [...groups.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+function waitingForReview(draft: StageDraft, status: ReviveStatusResult) {
+  return draft.waiting.filter(key => {
+    const row = status.panes.find(p => p.key === key)
+    const state = row && observation(row)?.state
+    return state !== 'confirmed' && state !== 'elsewhere'
+  })
+}
+
+function confirmTargets(rows: Pane[]) {
+  return rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection, location }) => ({
+    key, command, ...(location ? { location } : {}), ...(requiresSelection ? { requiresSelection } : {}),
+    ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
+  }))
+}
+
+async function reviewStage(draft: StageDraft) {
+  const status = read(statusAtom)
+  if (!status || status.latest?.id !== draft.snapshotId || read(busyActionAtom) ||
+      waitingForReview(draft, status).length || status.recovery.pending) return
+  const stages = orderedStages(draft)
+  set(busyActionAtom, 'stage-review')
+  set(errorAtom, null)
+  const revision = read(statusRevision)
+  try {
+    const plan = await plugin.request('revive.stages.plan', { snapshotId: draft.snapshotId, stages })
+    if (!read(stageDraft) || plan.snapshotId !== draft.snapshotId || read(statusRevision) !== revision) return
+    const reviewed = plan.rows.filter(row => stages[0].paneKeys.includes(row.key))
+    if (reviewed.length !== stages[0].paneKeys.length) throw new Error('Refresh recovery and select the stage again.')
+    set(stageDraft, { ...draft, waiting: [], reviewed })
+  } catch (err) {
+    set(stageDraft, null)
+    await refreshStatus()
+    set(errorAtom, errorMessage(err))
+  } finally { set(busyActionAtom, null) }
+}
+
+async function runStage(draft: StageDraft) {
+  const status = read(statusAtom)
+  const rows = draft.reviewed
+  if (!rows?.length || !status || status.latest?.id !== draft.snapshotId || status.recovery.pending ||
+      status.recovery.error || status.config.error || status.lockBusy || read(busyActionAtom) || read(loadingAtom)) return
+  const stage = orderedStages(draft)[0]
+  set(busyActionAtom, 'stage-run')
+  set(errorAtom, null)
+  try {
+    const { status: after, result } = await plugin.request('revive.restore', {
+      snapshotId: draft.snapshotId, mode: stage.mode, paneKeys: stage.paneKeys, expectedTargets: confirmTargets(rows)
+    })
+    applyStatus(after)
+    const remaining = draft.entries.filter(entry => !stage.paneKeys.includes(entry.key))
+    const stop = Boolean(result.failed || after.recovery.pending || !remaining.length || !read(stageDraft))
+    const waiting = result.outcomes.filter(o => o.verification === 'unverified').map(o => o.targetKey)
+    // No automatic transition to execution. Even fully verified stages need a fresh review.
+    set(stageDraft, stop ? null : {
+      snapshotId: draft.snapshotId, entries: remaining, number: draft.number + 1,
+      waiting: result.unverified && !waiting.length ? stage.paneKeys : waiting
+    })
+    selectPanes(stop ? [] : remaining.map(entry => entry.key))
+    set(noticeAtom, {
+      tone: result.failed || result.unverified ? 'warning' : 'success',
+      text: `Stage ${draft.number} · ${result.verified} verified · ${result.unverified} unverified · ${result.failed} failed · ${result.skipped} skipped`
+    })
+  } catch (err) {
+    set(stageDraft, null)
+    await refreshStatus()
+    set(errorAtom, errorMessage(err))
+  } finally { set(busyActionAtom, null) }
+}
+
+function stageCard(draft: StageDraft, status: ReviveStatusResult, blocked: boolean) {
+  const stages = orderedStages(draft)
+  const outstanding = waitingForReview(draft, status)
+  const count = draft.number - 1 + stages.length
+  const busy = Boolean(read(busyActionAtom))
+  const options = [1, 2, 3, 4, 5].map(n => ({ label: 'Group ' + n, value: String(n) }))
+  return (
+    <Card title="Run in stages" description="Review each group before starting it. Existing panes and new tabs run separately.">
+      <Stack gap="sm">
+        <Text size="sm">{`Stage ${draft.number} of ${count} · ${stages[0].mode === 'restore' ? 'New tabs' : 'Existing panes'}`}</Text>
+        {draft.number === 1 && !draft.reviewed ? (
+          <Stack gap="xs">
+            {draft.entries.map(entry => (
+              <Select key={entry.key} label={entry.label} options={options} value={String(entry.slot)} disabled={busy}
+                onChange={value => set(stageDraft, {
+                  ...draft, entries: draft.entries.map(e => e.key === entry.key ? { ...e, slot: Number(value) } : e)
+                })}/>
+            ))}
+          </Stack>
+        ) : null}
+        {count > 5 ? <Text size="xs">Combine groups to keep the plan within five stages.</Text> : null}
+        {outstanding.length ? (
+          <Stack gap="xs">
+            <Text size="sm">Check the previous launch or explicitly exclude it before continuing.</Text>
+            {outstanding.map(key => {
+              const row = status.panes.find(p => p.key === key)
+              return (
+                <Row key={key} wrap gap="xs" align="center">
+                  <Text size="xs">{row?.tabTitle ?? row?.handle ?? key}</Text>
+                  {row?.observedAt ? <Button size="xs" disabled={busy} onPress={() => void checkAgain(row)}>Check again</Button> : null}
+                  {row && focusTarget(row) ? <Button size="xs" disabled={busy} onPress={() => void handleFocusPane(key)}>Focus pane</Button> : null}
+                </Row>
+              )
+            })}
+            <Button size="xs" variant="outline" disabled={busy} onPress={() => set(stageDraft, { ...draft, waiting: [] })}>
+              Exclude unverified
+            </Button>
+          </Stack>
+        ) : draft.reviewed ? (
+          <Stack gap="xs">
+            <Text size="xs">{`Snapshot ${draft.snapshotId}`}</Text>
+            {draft.reviewed.map(row => (
+              <Stack key={row.key} gap="xs">
+                <Text size="sm">{row.workspaceName} · {row.targetHandle ?? 'New tab'}</Text>
+                <Text size="xs">{row.cwd} {row.location?.branch ?? ''}</Text>
+                <Code block>{row.command}</Code>
+              </Stack>
+            ))}
+            <Button size="sm" tone="accent" disabled={blocked} onPress={() => void runStage(draft)}>
+              {`Confirm stage ${draft.number}`}
+            </Button>
+          </Stack>
+        ) : (
+          <Button size="sm" variant="outline" disabled={blocked || count > 5} onPress={() => void reviewStage(draft)}>
+            {`Review stage ${draft.number}`}
+          </Button>
+        )}
+        <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(stageDraft, null)}>Cancel stages</Button>
+      </Stack>
+    </Card>
+  )
+}
+
 function applyStatus(next: ReviveStatusResult): void {
   const selection = read(selectedSnapshotId)
   const current = read(statusAtom)
@@ -189,6 +356,13 @@ function applyStatus(next: ReviveStatusResult): void {
   set(statusRevision, read(statusRevision) + 1)
   set(loadingAtom, false)
   const changed = current?.latest?.id !== next.latest?.id
+  const draft = read(stageDraft)
+  if (changed || current?.bootId !== next.bootId || next.recovery.pending || next.recovery.error || next.config.error) {
+    set(stageDraft, null)
+  } else if (draft?.reviewed && JSON.stringify(current?.panes) !== JSON.stringify(next.panes)) {
+    const { reviewed: _oldReview, ...remaining } = draft
+    set(stageDraft, remaining)
+  }
   if (changed || next.latest?.pinned) set(snapshotDeleteConfirmAtom, null)
   if (changed || current?.protection?.protectedId !== next.protection?.protectedId) set(releaseConfirm, '')
   if (changed || !next.snapshots.some((s) => s.id === read(compareFrom))) {
@@ -504,9 +678,7 @@ async function handleRestore(mode: RestoreAction): Promise<void> {
     const res = await plugin.request('revive.restore', {
       mode, snapshotId: status.latest.id,
       paneKeys: rows.map((row) => row.key),
-      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection, location }) => ({
-        key, command, ...(location ? { location } : {}), ...(requiresSelection ? { requiresSelection } : {}), ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
-      }))
+      expectedTargets: confirmTargets(rows)
     })
     // Individual choices authorize one attempt, even if the next observation is still uncertain.
     if (rows.some(individual)) selectPanes(selectedRows(status).filter((row) => !rows.includes(row)).map((row) => row.key))
@@ -800,6 +972,7 @@ export default function Panel() {
   const error = read(errorAtom)
   const tab = read(activeTab)
   const confirming = read(confirmAction)
+  const draft = read(stageDraft)
   const isBusy = loading || busy !== null
 
   if (!status && loading) {
@@ -989,7 +1162,13 @@ export default function Panel() {
       <Tabs
         label="Revive sections"
         value={tab}
-        onChange={(value) => set(activeTab, value)}
+        onChange={(value) => {
+          if (value !== 'restore') {
+            set(stageDraft, null)
+            set(confirmAction, null)
+          }
+          set(activeTab, value)
+        }}
       >
         <Tab value="restore" label="Restore" icon="refresh">
           <Stack gap="sm">
@@ -1022,6 +1201,7 @@ export default function Panel() {
                 disabled={isBusy}
                 onChange={(value) => {
                   set(snapshotDeleteConfirmAtom, null)
+                  set(stageDraft, null)
                   selectPanes(null)
                   set(selectedSnapshotId, value === status.snapshots[0]?.id ? '' : value)
                   void refreshStatus()
@@ -1029,7 +1209,7 @@ export default function Panel() {
               />
             ) : null}
 
-            {attention.length ? (
+            {draft ? stageCard(draft, status, blocked) : attention.length ? (
               <Stack gap="sm">
                 {eligible.length ? (
                   <Row justify="between" align="center" wrap>
@@ -1060,7 +1240,7 @@ export default function Panel() {
               <EmptyState title="No panes in snapshot" description="Save a snapshot to preview recovery." icon="terminal" />
             ) : null}
 
-            {confirming ? (
+            {draft ? null : confirming ? (
               <Callout tone="warning" title={confirming === 'restore' ? 'Confirm restore' : 'Confirm relaunch'} icon="warning">
                 <Stack gap="xs">
                   <Text size="xs" muted>{`Snapshot ${currentSnapshotId}`}</Text>
@@ -1094,6 +1274,9 @@ export default function Panel() {
               </Callout>
             ) : (
               <Row gap="xs" justify="end" wrap>
+                {checked.length > 1 ? (
+                  <Button size="sm" variant="outline" disabled={blocked} onPress={() => startStages(status, checked)}>Run in stages</Button>
+                ) : null}
                 <Button size="sm" variant="outline" disabled={blocked} onPress={() => void handleSaveNow()}>
                   {busy === 'save' ? 'Saving...' : 'Save now'}
                 </Button>

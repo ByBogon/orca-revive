@@ -188,6 +188,9 @@ export type PanePreviewRow = {
   targetPtyId?: string
 }
 
+export type RecoveryStage = { id: string; paneKeys: string[]; mode: 'rehydrate' | 'restore' }
+export type StagePlan = { snapshotId: string; stages: RecoveryStage[]; rows: PanePreviewRow[] }
+
 export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId' | 'requiresSelection' | 'location'>
 
 export type RestorePreviewResult = {
@@ -434,6 +437,7 @@ export type ReadinessReport = {
 export type SnapshotProtection = { protectedId: string; protectionReason: 'empty' | 'large_drop'; warning?: string }
 
 export type ReviveStatusResult = {
+  bootId?: string
   protection?: SnapshotProtection
   readiness?: ReadinessReport
   snapshotWarning?: string

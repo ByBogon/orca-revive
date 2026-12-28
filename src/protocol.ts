@@ -11,6 +11,8 @@ import type {
   ReadinessReport,
   RecheckInput,
   RecheckResult,
+  RecoveryStage,
+  StagePlan,
   ReviveStatusResult,
   SupportSummary,
   SupportedShell
@@ -28,6 +30,8 @@ export type {
   ReadinessReport,
   RecheckInput,
   RecheckResult,
+  RecoveryStage,
+  StagePlan,
   ReviveStatusResult,
   SupportSummary,
   SupportedShell
@@ -73,6 +77,10 @@ declare module 'orca' {
     'revive.preview': {
       input: { snapshotId?: string; mode?: RestoreMode; worktreeFilter?: string; paneKeys?: string[] } | undefined
       output: RestorePreviewResult
+    }
+    'revive.stages.plan': {
+      input: { snapshotId: string; stages: RecoveryStage[] }
+      output: StagePlan
     }
     'revive.restore': {
       input: {
