@@ -22,7 +22,9 @@ Orca's community catalog indexes **tagged releases (`vX.Y.Z`)**, not branch head
 | Breaking CLI, config, or contract changes | Yes | Major (`v1.0.0`) |
 | CI workflows (`.github/**`), tests (`*.test.*`, `*.check.ts`), Dependabot updates, or repo docs (`README.md`, `AGENTS.md`, `docs/**`) only | No — leave on `main` and batch with the next runtime release | None |
 
-Run `npm run release:check` to inspect which files changed since the latest SemVer tag and whether any of them affect Orca's `contentHash`.
+Run `npm run release:check` to see which runtime files changed since the latest SemVer tag. This classification guides the decision to ship a release.
+
+Orca computes `contentHash` from the committed plugin tree, including repository documentation and CI files. Run `orca plugin release-entry . --json` at the tagged commit to record or verify its hash. A later documentation commit on `main` can produce a different hash while the installed release stays unchanged.
 
 ## 3. Immutable Tag Lock (`releases.lock.json`, First-Seen Wins)
 
