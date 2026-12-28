@@ -42,10 +42,15 @@ const messages = {
 
 export type WslCode = keyof typeof messages
 export type WslOutcome = { code: WslCode; at: number; message: string }
-export type OnSkip = (reason: WslCode) => void
+export type SkipCode = Exclude<WslCode, 'authorized' | 'completed' | 'failed'>
+export type OnSkip = (reason: SkipCode) => void
 
 export function outcomeCode(value: unknown): value is WslCode {
   return typeof value === 'string' && Object.hasOwn(messages, value)
+}
+
+export function skipCode(value: unknown): value is SkipCode {
+  return outcomeCode(value) && value !== 'authorized' && value !== 'completed' && value !== 'failed'
 }
 
 export function outcomeLevel(code: WslCode) {

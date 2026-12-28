@@ -12,6 +12,7 @@ import {
 } from './storage'
 import type { RevivePaths } from './paths'
 import { guestDirectory, isWslTerminal, validWsl, wslLaunch, wslScope } from './wsl'
+import type { OnSkip, SkipCode } from './wsl-outcome'
 import type { ReviveConfig, ReviveSnapshot, RuntimeStateSnapshot, WslContext } from './types'
 
 export const PROMPT_LIFETIME_MS = 12_000
@@ -72,27 +73,43 @@ export function prepareStartup(paths: RevivePaths, prompt: PowerShellPrompt, con
 
 // WSLENV may forward only the terminal handle. The worker must independently
 // resolve the stable workspace/tab/leaf and select exactly one proposed proof.
-export function prepareWslStartup(paths: RevivePaths, prompt: PowerShellPrompt, config: ReviveConfig) {
+export function prepareWslStartup(paths: RevivePaths, prompt: PowerShellPrompt, config: ReviveConfig, onSkip?: OnSkip) {
+  function skip(code: SkipCode): never[] { onSkip?.(code); return [] }
   const { bootId, handle, worktreeId, paneKey, ptyId, cwd, wsl } = prompt
   if (!validWsl(wsl) || !handle || !guestDirectory(cwd) ||
-      (!bootId.startsWith('daemon-v1:') && bootId !== 'orca-worker')) return []
+      (!bootId.startsWith('daemon-v1:') && bootId !== 'orca-worker')) return skip('host')
   const snapshot = loadLatestSnapshot(paths)
-  if (!snapshot || loadJournal(paths).pending) return []
+  if (loadJournal(paths).pending) return skip('pending')
+  if (!snapshot) return skip('no_snapshot')
   const scope = wslScope(wsl)
+  // A handle-only prompt may have several candidates. Report a rejection
+  // only when the last candidate is eliminated at that gate.
+  const guests = snapshot.workspaces.flatMap(ws => ws.panes.flatMap(pane => pane.wsl ? [{ ws, pane }] : []))
+  if (!guests.length) return skip('no_command')
+  const installed = guests.filter(({ pane }) => wslScope(pane.wsl!) === scope)
+  if (!installed.length) return skip('wrong_install')
+  const targets = installed.filter(({ pane }) => pane.tabId && pane.leafId &&
+    (!paneKey || paneKey === pane.tabId + ':' + pane.leafId))
+  if (!targets.length) return skip('wrong_pane')
+  const eligible = targets.filter(({ pane }) =>
+    snapshot.runtimeId !== bootId || wsl.boot !== pane.wsl!.boot || pane.retainedFromPrevious)
+  if (!eligible.length) return skip('same_boot')
+  const allowed = eligible.filter(({ ws, pane }) =>
+    wslPolicy(wsl, ws.worktreePath, cwd, config.exclude_roots) === 'allow' &&
+    wslPolicy(wsl, ws.worktreePath, pane.cwd, config.exclude_roots) === 'allow')
+  if (!allowed.length) return skip('excluded')
   const request: StartupRequest = {
     createdAtMs: Date.now(), nonce: randomBytes(16).toString('hex'), snapshotId: snapshot.id, bootId,
     address: address(handle, worktreeId, paneKey, ptyId), withPty: Boolean(ptyId),
     wsl: { scope, boot: wsl.boot, withWorkspace: Boolean(worktreeId), withPane: Boolean(paneKey) }
   }
-  return snapshot.workspaces.flatMap(ws => ws.panes.flatMap(pane => {
-    if (!pane.wsl || wslScope(pane.wsl) !== scope || !pane.tabId || !pane.leafId ||
-        (paneKey && paneKey !== pane.tabId + ':' + pane.leafId) ||
-        (snapshot.runtimeId === bootId && wsl.boot === pane.wsl.boot && !pane.retainedFromPrevious) ||
-        wslPolicy(wsl, ws.worktreePath, cwd, config.exclude_roots) !== 'allow' ||
-        wslPolicy(wsl, ws.worktreePath, pane.cwd, config.exclude_roots) !== 'allow') return []
+  const plans = allowed.flatMap(({ ws, pane }) => {
     const launch = wslLaunch(pane, config)
     return launch ? [{ request, launch, proof: proof(request, ws.worktreeId + '::' + pane.handle, launch) }] : []
-  }))
+  })
+  if (plans.length) return plans
+  if (allowed.some(({ pane }) => pane.autoRestoreBlocked)) return skip('acknowledged')
+  return skip(allowed.every(({ pane }) => pane.isIdleShell && !pane.agent) ? 'no_command' : 'unsafe')
 }
 
 export function currentRequest(request: StartupRequest, now = Date.now()): boolean {
@@ -108,39 +125,53 @@ export function currentRequest(request: StartupRequest, now = Date.now()): boole
 // The shell owns the first read. The worker authorizes one launch for that read
 // without sending a line of text to an arbitrary Windows terminal.
 export function claimStartup(
-  paths: RevivePaths, request: StartupRequest, config: ReviveConfig, runtime: RuntimeStateSnapshot
+  paths: RevivePaths, request: StartupRequest, config: ReviveConfig, runtime: RuntimeStateSnapshot, onSkip?: OnSkip
 ): string | null {
-  if (!currentRequest(request) || !config.auto_restore || !config.allowed_programs.length ||
-      runtime.daemonGenerationId !== request.bootId || runtime.agentListIncomplete || runtime.runtimeId === 'offline') return null
+  function skip(code: SkipCode) { onSkip?.(code); return null }
+  if (!currentRequest(request)) return skip('expired')
+  if (!config.auto_restore) return skip('disabled')
+  if (!config.allowed_programs.length) return skip('denied')
+  if (runtime.agentListIncomplete || runtime.runtimeId === 'offline') return skip('offline')
+  if (runtime.daemonGenerationId !== request.bootId) return skip('changed')
   const guest = request.wsl
   const matches = runtime.terminals.filter(term => term.tabId && term.leafId &&
     address(term.handle, guest ? (guest.withWorkspace ? term.rawWorktreeId || term.worktreeId : '') : term.worktreeId,
       guest && !guest.withPane ? '' : term.tabId + ':' + term.leafId, request.withPty ? term.ptyId : undefined) === request.address)
-  if (matches.length !== 1) return null
+  if (matches.length !== 1) return skip('wrong_pane')
   const term = matches[0]
-  if (!term.connected || !term.writable || term.orphaned || term.agentIdentity ||
-      (!guest && (term.executionHostId !== 'local' || !localFolder(term.worktreePath))) ||
-      !term.ptyId || !term.tabId || !term.leafId ||
+  if (!term.connected || !term.writable || term.orphaned) return skip('disconnected')
+  if (!guest && (term.executionHostId !== 'local' || !localFolder(term.worktreePath))) return skip('host')
+  if (!term.ptyId || !term.tabId || !term.leafId ||
       runtime.terminals.some(t => t !== term && (t.handle === term.handle || t.ptyId === term.ptyId ||
         t.worktreeId === term.worktreeId && t.tabId === term.tabId && t.leafId === term.leafId)) ||
-      runtime.observedAgents.some(a => !a.cached && a.terminalId === term.handle && a.state !== 'done') ||
-      runtime.workspaces.filter(w => w.id === term.worktreeId).length !== 1) return null
+      runtime.workspaces.filter(w => w.id === term.worktreeId).length !== 1) return skip('wrong_pane')
+  if (term.agentIdentity || runtime.observedAgents.some(a =>
+    !a.cached && a.terminalId === term.handle && a.state !== 'done')) return skip('busy')
   const proc = findLiveProcessForTerminal(term, runtime.liveProcesses)
-  if (proc && !proc.isIdle) return null
+  if (proc && !proc.isIdle) return skip('busy')
   const paneKey = term.tabId + ':' + term.leafId
   const lock = withOperationLockSync(paths, 'windows-startup', () => {
     const snapshot = loadLatestSnapshot(paths)
-    if (!snapshot || snapshot.id !== request.snapshotId) return null
+    if (!snapshot || snapshot.id !== request.snapshotId) return skip('changed')
     const saved = savedTarget(snapshot, term.worktreeId, paneKey, Boolean(guest))
-    if (!saved) return null
+    if (!saved) return skip('wrong_pane')
     const { ws, pane, key } = saved
-    if (guest ? (!pane.wsl || guest.scope !== wslScope(pane.wsl) || !isWslTerminal(term, pane.wsl) ||
-        wslPolicy(pane.wsl, ws.worktreePath, pane.cwd, config.exclude_roots) !== 'allow')
-      : (!localFolder(ws.worktreePath) || capturePolicy(ws.worktreePath, pane.cwd, config.exclude_roots) !== 'allow')) return null
+    if (guest) {
+      if (!pane.wsl || guest.scope !== wslScope(pane.wsl)) return skip('wrong_install')
+      if (!isWslTerminal(term, pane.wsl)) return skip('host')
+      if (wslPolicy(pane.wsl, ws.worktreePath, pane.cwd, config.exclude_roots) !== 'allow') return skip('excluded')
+    } else if (!localFolder(ws.worktreePath) || capturePolicy(ws.worktreePath, pane.cwd, config.exclude_roots) !== 'allow') {
+      return skip('excluded')
+    }
+    if (snapshot.runtimeId === request.bootId && !pane.retainedFromPrevious && guest?.boot === pane.wsl?.boot) return skip('same_boot')
+    if (pane.autoRestoreBlocked) return skip('acknowledged')
+    const policy = evaluatePolicy(pane, config)
+    if (policy.reasonCode === 'not_allowed') return skip('denied')
+    if (pane.agent && (!config.resume_agents || config.agent_restore_mode !== 'fallback')) return skip('agent_mode')
+    if (!policy.allowed) return skip(policy.reasonCode === 'idle' ? 'no_command' : 'unsafe')
     const launch = guest ? wslLaunch(pane, config) : powerShellLaunch(pane, config)
-    if (!launch || (snapshot.runtimeId === request.bootId && !pane.retainedFromPrevious && guest?.boot === pane.wsl?.boot) ||
-        !evaluatePolicy(pane, config).allowed || (pane.agent && config.agent_restore_mode !== 'fallback') ||
-        locationProbe(runtime)(ws, pane, term).state !== 'same') return null
+    if (!launch) return skip('unsafe')
+    if (locationProbe(runtime)(ws, pane, term).state !== 'same') return skip('location')
     const bootId = guest ? 'wsl-v1:' + digest(request.bootId, pane.wsl!.distro.toLowerCase(), guest.boot) : request.bootId
     const hooks = loadPaneHookRecords(paths)
     if (guest && pane.wsl) {
@@ -151,19 +182,21 @@ export function claimStartup(
             hook.wsl.boot !== guest.boot) hooks.delete(handle)
       }
     }
-    if (currentPaneHook(term, runtime, hooks)?.state === 'running' || indexActivity(runtime, config, hooks)(pane)) return null
+    if (currentPaneHook(term, runtime, hooks)?.state === 'running') return skip('busy')
+    if (indexActivity(runtime, config, hooks)(pane)) return skip('running')
     const journal = loadJournal(paths)
-    if (journal.pending) return null
+    if (journal.pending) return skip('pending')
     const acknowledged = acknowledgedPaneKeys(journal, snapshot.id)
     const identity = launchClaim(pane)
-    if (!identity || acknowledged.has(key) ||
-        blockedLaunches(snapshot.workspaces.flatMap(w => w.panes), acknowledged).has(identity)) return null
+    if (!identity) return skip('unsafe')
+    if (acknowledged.has(key) ||
+        blockedLaunches(snapshot.workspaces.flatMap(w => w.panes), acknowledged).has(identity)) return skip('acknowledged')
     const claims = journal.claims[bootId]?.panes
     const stable = 'prompt:' + digest(term.worktreeId, paneKey)
-    if (claims?.[term.handle] || claims?.[term.ptyId!] || claims?.[stable] || claims?.[identity] ||
-        !currentRequest(request)) return null
+    if (claims?.[term.handle] || claims?.[term.ptyId!] || claims?.[stable] || claims?.[identity]) return skip('duplicate')
+    if (!currentRequest(request)) return skip('expired')
     markBootPaneClaimed(paths, bootId, term.handle, 'unverified', term.ptyId, identity, snapshot.id, key, stable)
     return proof(request, key, launch)
   })
-  return lock.locked ? lock.value : null
+  return lock.locked ? lock.value : skip('locked')
 }

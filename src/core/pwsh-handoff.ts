@@ -5,7 +5,8 @@ import {
   claimStartup, currentRequest, prepareStartup, prepareWslStartup, PROMPT_LIFETIME_MS, type PowerShellPrompt, type StartupRequest
 } from './pwsh-startup'
 import { atomicWriteJson, ensureDir, loadJournal, loadLatestSnapshot, readJsonIfExists } from './storage'
-import { loadConfigFile } from './toml'
+import { inspectConfigFile } from './toml'
+import { skipCode, type OnSkip, type SkipCode } from './wsl-outcome'
 import type { ReviveConfig, RuntimeStateSnapshot } from './types'
 
 function remove(path: string): void {
@@ -24,11 +25,15 @@ function pause(ms: number) {
   return new Promise<void>(resolve => setTimeout(resolve, ms))
 }
 
-export async function requestPowerShellStartup(paths: RevivePaths, prompt: PowerShellPrompt, timeout = PROMPT_LIFETIME_MS) {
-  const { config, fileKeys } = loadConfigFile(paths.configFile)
-  if ((fileKeys.includes('auto_restore') && !config.auto_restore) ||
-      (fileKeys.includes('allowed_programs') && !config.allowed_programs.length)) return null
-  const plans = prompt.wsl ? prepareWslStartup(paths, prompt, config) : [prepareStartup(paths, prompt, config)]
+export async function requestPowerShellStartup(
+  paths: RevivePaths, prompt: PowerShellPrompt, timeout = PROMPT_LIFETIME_MS, onSkip?: OnSkip
+) {
+  function skip(code: SkipCode) { onSkip?.(code); return null }
+  const { config, fileKeys, error } = inspectConfigFile(paths.configFile)
+  if (error) return skip('invalid_config')
+  if (fileKeys.includes('auto_restore') && !config.auto_restore) return skip('disabled')
+  if (fileKeys.includes('allowed_programs') && !config.allowed_programs.length) return skip('denied')
+  const plans = prompt.wsl ? prepareWslStartup(paths, prompt, config, onSkip) : [prepareStartup(paths, prompt, config)]
   const plan = plans[0]
   if (!plan) return null
   const dir = join(paths.stateDir, 'pwsh')
@@ -39,15 +44,16 @@ export async function requestPowerShellStartup(paths: RevivePaths, prompt: Power
     atomicWriteJson(ready, plan.request)
     while (Date.now() < deadline && currentRequest(plan.request)) {
       if (existsSync(reply)) {
-        const answer = readSmall<{ proof?: string }>(reply)
+        const answer = readSmall<{ proof?: string; reason?: unknown }>(reply)
         const matching = plans.filter(candidate => candidate && answer?.proof === candidate.proof)
-        if (matching.length !== 1 || loadJournal(paths).pending ||
-            loadLatestSnapshot(paths)?.id !== plan.request.snapshotId) return null
+        if (matching.length !== 1) return skip(skipCode(answer?.reason) ? answer.reason : 'worker')
+        if (loadJournal(paths).pending) return skip('pending')
+        if (loadLatestSnapshot(paths)?.id !== plan.request.snapshotId) return skip('changed')
         return matching[0]!.launch
       }
       await pause(65)
     }
-    return null
+    return skip('expired')
   } finally {
     remove(ready)
     remove(reply)
@@ -105,8 +111,9 @@ export function listenForPowerShell(paths: RevivePaths, host: PowerShellHost) {
       let changed = false
       for (const request of batch) {
         if (closed || !currentRequest(request) || !existsSync(join(dir, request.nonce + '.ready'))) continue
-        const proof = runtime && latest ? claimStartup(paths, request, latest, runtime) : null
-        atomicWriteJson(join(dir, request.nonce + '.reply'), { proof })
+        let reason: SkipCode = !settings.auto_restore ? 'disabled' : !settings.allowed_programs.length ? 'denied' : 'expired'
+        const proof = runtime && latest ? claimStartup(paths, request, latest, runtime, code => { reason = code }) : null
+        atomicWriteJson(join(dir, request.nonce + '.reply'), request.wsl && !proof ? { proof, reason } : { proof })
         if (proof) changed = true
       }
       if (changed) host.changed?.()
@@ -114,7 +121,9 @@ export function listenForPowerShell(paths: RevivePaths, host: PowerShellHost) {
       for (const item of batch) {
         const reply = join(dir, item.nonce + '.reply')
         if (closed || existsSync(reply) || !existsSync(join(dir, item.nonce + '.ready'))) continue
-        try { atomicWriteJson(reply, { proof: null }) } catch { /* The waiting hook has a deadline. */ }
+        try {
+          atomicWriteJson(reply, item.wsl ? { proof: null, reason: 'offline' } : { proof: null })
+        } catch { /* The waiting hook has a deadline. */ }
       }
       if (!closed) host.error?.()
     } finally {

@@ -363,7 +363,7 @@ export async function runCli(argv: string[]): Promise<number> {
   try {
     if (cmd === 'doctor') {
       const { runDiagnostics, shareDiagnostics } = await import('../core/doctor')
-      const result = runDiagnostics(paths, { orcaBin: explicitOrcaBin })
+      const result = await runDiagnostics(paths, { orcaBin: explicitOrcaBin })
       if (getBool(flags, '--share')) {
         const summary = shareDiagnostics(paths, result, VERSION)
         if (asJson) emitJson({ result: summary })

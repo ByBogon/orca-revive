@@ -6,6 +6,27 @@ import type { RecoveryReport } from './types'
 
 isolateTestHome()
 
+test('Windows diagnostics distinguish stopped guests from startup skips and share only levels', async () => {
+  const { wslDiagnostics } = await import('./doctor')
+  const { resolvePaths } = await import('./paths')
+  const { recordWslOutcome } = await import('./wsl-outcome')
+  const paths = resolvePaths()
+  const guest = { distro: 'PrivateDistro', uid: '1000', shell: 'zsh' as const, installId: '9'.repeat(32), boot: 'e'.repeat(32) }
+  const stopped = [{ name: guest.distro, running: false, isDefault: true }]
+  assert.equal(wslDiagnostics(paths, stopped)[0].level, 'warning')
+  assert.equal(wslDiagnostics(paths, stopped).length, 1)
+  recordWslOutcome(paths, guest, 'denied')
+  const checks = wslDiagnostics(paths, [{ ...stopped[0], running: true }])
+  assert.equal(checks[0].level, 'ok')
+  assert.ok(checks[1].message.includes('Allowed programs'))
+  assert.ok(!JSON.stringify(checks).includes(guest.distro))
+  const share = buildSupportSummary({ checks, counts: { ok: 1, warning: 1, error: 0 } }, localSupport(), '1.2.3')
+  assert.deepEqual(share.checks, [{ id: 'wsl', level: 'ok' }, { id: 'wsl-startup', level: 'warning' }])
+  assert.equal(wslDiagnostics(paths, null)[0].level, 'warning')
+  recordWslOutcome(paths, guest, 'completed')
+  assert.equal(wslDiagnostics(paths, stopped)[1].level, 'ok')
+})
+
 test('only allowlisted scalar values leave the local diagnostic report', () => {
   const marker = 'EXAMPLE-SENSITIVE-TEXT'
   const attempt: RecoveryReport = { mode: 'rehydrate', generation: marker, startedAt: marker, finishedAt: marker,

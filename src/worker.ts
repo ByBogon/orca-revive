@@ -886,7 +886,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return buildSupportSummary({ checks: [], counts: { ok: 0, warning: 0, error: 0 } }, localSupport(), version)
       }
       const paths = resolvePaths()
-      const report = runDiagnostics(paths, { effective: await loadEffectiveConfig(orca, true) })
+      const report = await runDiagnostics(paths, { effective: await loadEffectiveConfig(orca, true) })
       return shareDiagnostics(paths, report, version)
     })
   )

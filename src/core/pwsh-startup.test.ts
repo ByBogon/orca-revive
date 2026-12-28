@@ -34,6 +34,41 @@ function fixture(change: Partial<SavedPaneRecord> = {}, cwd = process.env.HOME!,
 
 const wsl = { distro: 'Ubuntu', uid: '1000', installId: '7'.repeat(32), boot: 'a'.repeat(32), shell: 'zsh' as const }
 
+test('WSL prompt diagnostics distinguish local gates, worker declines and duplicate protection', async () => {
+  const { listenForPowerShell, requestPowerShellStartup } = await import('./pwsh-handoff')
+  const { paths, prompt, term, runtime, config } = fixture({ wsl, cwd: '/mnt/c/dev' }, 'C:\\dev')
+  const input = { ...prompt, cwd: '/mnt/c/dev', wsl }
+  const reasons: string[] = []
+  const note = (code: string) => { reasons.push(code) }
+  const ask = () => requestPowerShellStartup(paths, input, 3000, note)
+  assert.equal(await requestPowerShellStartup(paths, { ...input, wsl: { ...wsl, uid: '999' } }, 100, note), null)
+  assert.deepEqual(reasons, ['wrong_install'])
+  assert.equal(await requestPowerShellStartup(paths, input, 100, note), null)
+  assert.equal(reasons.pop(), 'expired')
+  const service = listenForPowerShell(paths, { config: async () => config, read: async () => runtime })
+  try {
+    config.auto_restore = false
+    assert.equal(await ask(), null)
+    assert.equal(reasons.pop(), 'disabled')
+    config.auto_restore = true
+    config.allowed_programs = ['other']
+    assert.equal(await ask(), null)
+    assert.equal(reasons.pop(), 'denied')
+    config.allowed_programs = ['npm']
+    runtime.terminals = [{ ...term, writable: false }]
+    assert.equal(await ask(), null)
+    assert.equal(reasons.pop(), 'disconnected')
+    runtime.terminals = [term]
+    runtime.workspaces[0].branch = 'changed'
+    assert.equal(await ask(), null)
+    assert.equal(reasons.pop(), 'location')
+    runtime.workspaces[0].branch = 'main'
+    assert.deepEqual((await ask())?.argv, ['npm', 'run', 'dev'])
+    assert.equal(await ask(), null)
+    assert.equal(reasons.pop(), 'duplicate')
+  } finally { service.dispose() }
+})
+
 test('WSL snapshots capture only their own verified shell and scrub agent prompt text', async () => {
   const { buildSnapshotFromInputs } = await import('./capture')
   const { handleHookEvent } = await import('./engine')

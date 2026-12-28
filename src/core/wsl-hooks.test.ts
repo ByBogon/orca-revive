@@ -42,4 +42,19 @@ test('WSL bridge validates the kernel, profile and terminal before accepting lit
     assert.equal(parseWslInput(copy.join('\0'), 'start'), null)
   }
   assert.equal(parseWslInput(fields.join('\0'), 'prompt'), null)
+  const withCode = (code: string, phase: string) => {
+    const data = fields.slice(0, 17)
+    data[11] = code
+    return parseWslInput([...data, ''].join('\0'), phase)
+  }
+  assert.equal(withCode('typing', 'skip')?.reason, 'typing')
+  assert.equal(withCode('executable', 'skip')?.reason, 'executable')
+  assert.equal(withCode('0', 'finished')?.exitCode, 0)
+  assert.equal(withCode('1', 'finished')?.exitCode, 1)
+  for (const value of ['arbitrary input', '123', 'completed', 'denied', '__proto__', '']) {
+    assert.equal(withCode(value, 'skip'), null)
+  }
+  assert.equal(withCode('typing', 'finished'), null)
+  assert.equal(withCode('typing', 'prompt'), null)
+  assert.equal(parseWslInput(fields.join('\0'), 'skip'), null)
 })

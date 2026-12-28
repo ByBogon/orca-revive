@@ -5,6 +5,8 @@ import { inspectHookStatus } from './hooks'
 import { resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
 import { inspectLatestSnapshot, isLockHeld, listNamedSpaces, listSnapshots, loadJournal, loadMigrationLedger } from './storage'
 import { loadConfigFile } from './toml'
+import { lastWslOutcome, outcomeLevel } from './wsl-outcome'
+import { listWslDistros, type WslSetup } from './wsl-setup'
 import type { DiagnosticCheck, DiagnosticReport, PlatformSupport, RecoveryReport, ReviveConfig, SupportSummary } from './types'
 
 function checkStateDirectory(path: string): boolean {
@@ -20,10 +22,30 @@ function countRecords(path: string): number {
   return existsSync(path) ? readdirSync(path).filter((file) => file.endsWith('.json')).length : 0
 }
 
-export function runDiagnostics(paths: RevivePaths, options: {
+// Doctor never starts a guest or reads guest profiles. The Setup card is
+// responsible for the selected guest's interop and per-shell checks.
+export function wslDiagnostics(paths: RevivePaths, distros: WslSetup['distros'] | null): DiagnosticCheck[] {
+  const last = lastWslOutcome(paths)
+  const checks: DiagnosticCheck[] = []
+  if (distros?.length) {
+    const running = distros.filter(d => d.running).length
+    checks.push({ id: 'wsl', level: running ? 'ok' : 'warning',
+      message: `WSL2 distributions running: ${running} of ${distros.length}.`,
+      hint: running ? 'Check the guest connection and installed shells in Setup.' : 'Use Start and inspect in Setup to check a guest.' })
+  } else {
+    checks.push({ id: 'wsl', level: last ? 'warning' : 'ok',
+      message: distros ? 'No supported WSL2 distribution found.' : 'Optional WSL2 support is unavailable.',
+      hint: 'For guest recovery, check wsl.exe --list --verbose.' })
+  }
+  if (last) checks.push({ id: 'wsl-startup', level: outcomeLevel(last.code),
+    message: `Last WSL2 startup (${new Date(last.at).toISOString()}): ${last.message}` })
+  return checks
+}
+
+export async function runDiagnostics(paths: RevivePaths, options: {
   orcaBin?: string
   effective?: { config: ReviveConfig; error?: string }
-} = {}): DiagnosticReport {
+} = {}): Promise<DiagnosticReport> {
   const checks: DiagnosticCheck[] = []
   const counts: DiagnosticReport['counts'] = { ok: 0, warning: 0, error: 0 }
   function add(id: string, level: DiagnosticCheck['level'], message: string, hint?: string) {
@@ -52,9 +74,13 @@ export function runDiagnostics(paths: RevivePaths, options: {
   else if (shells.some((s) => s.state === 'unreadable' || s.state === 'update_needed') ||
       !shells.some((s) => s.state === 'installed')) {
     add('hooks', 'warning', hooks, support.powerShellStartup
-      ? 'Use Setup for PowerShell 7. For WSL2, preview the guest hook separately with install --wsl Ubuntu --shell bash --dry-run.'
+      ? 'Use Setup for PowerShell 7 or select a WSL2 distribution and guest shell.'
       : 'Hooks are optional. Review orca-revive install --dry-run for your shell.')
   } else add('hooks', 'ok', hooks)
+  if (process.platform === 'win32') {
+    const distros = await listWslDistros().catch(() => null)
+    for (const check of wslDiagnostics(paths, distros)) add(check.id, check.level, check.message, check.hint)
+  }
 
   try {
     const loaded = options.effective ?? loadConfigFile(paths.configFile)
@@ -128,7 +154,8 @@ export function runDiagnostics(paths: RevivePaths, options: {
 }
 
 const sharedChecks = new Set([
-  'node', 'orca', 'platform', 'cli', 'hooks', 'config', 'state', 'lock', 'journal', 'snapshots', 'spaces', 'clones'
+  'node', 'orca', 'platform', 'cli', 'hooks', 'config', 'state', 'lock', 'journal', 'snapshots', 'spaces', 'clones',
+  'wsl', 'wsl-startup'
 ])
 
 // Explicit allowlist. A future field added to a local report must stay local by default.

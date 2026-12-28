@@ -127,6 +127,10 @@ bridge() {
     if (( $# )); then printf '%s\0' "$@"; fi
   } | "$node" "$cli" --config-dir "$config" --state-dir "$state" wsl-hook --wsl-user-data "$data" --phase "$mode"
 }
+skip_prompt() {
+  bridge skip "$1" >/dev/null 2>&1 || :
+  exit 0
+}
 case "$phase" in
   start)
     IFS= read -r -d '' line || exit 0
@@ -134,24 +138,27 @@ case "$phase" in
     ;;
   end) bridge end "${1:-0}" ;;
   prompt)
-    empty_prompt || exit 0
-    reply=$(bridge prompt '') || exit 0
+    [[ -t 0 && -t 1 ]] || skip_prompt no_tty
+    empty_prompt || skip_prompt typing
+    reply=$(bridge prompt '') || skip_prompt worker
+    [[ -n $reply ]] || exit 0
     mapfile -t plan <<< "$reply"
-    [[ ${#plan[@]} -ge 6 && ${plan[0]} == revive-wsl-v1 && ${plan[-1]} == end ]] || exit 0
+    [[ ${#plan[@]} -ge 6 && ${plan[0]} == revive-wsl-v1 && ${plan[-1]} == end ]] || skip_prompt worker
     unset 'plan[-1]'
-    builtin cd -P -- "${plan[1]}" && [[ $PWD == "${plan[1]}" ]] || exit 0
+    builtin cd -P -- "${plan[1]}" && [[ $PWD == "${plan[1]}" ]] || skip_prompt cwd
     case ${plan[2]} in
       -) ;;
       CLAUDE_CONFIG_DIR|CODEX_HOME|OPENCODE_CONFIG_DIR|MIMOCODE_CONFIG_DIR|PI_CODING_AGENT_DIR)
         export "${plan[2]}=${plan[3]}" ;;
       *) exit 0 ;;
     esac
-    exe=$(type -P -- "${plan[4]}") || exit 0
-    [[ $exe == /* && -f $exe && -x $exe ]] && empty_prompt || exit 0
+    exe=$(type -P -- "${plan[4]}") || skip_prompt executable
+    [[ $exe == /* && -f $exe && -x $exe ]] || skip_prompt executable
+    empty_prompt || skip_prompt typing
     bridge launch '' "${plan[@]:4}" >/dev/null || exit 0
-    if ! empty_prompt; then bridge end 0; exit 0; fi
+    if ! empty_prompt; then bridge end 0; skip_prompt typing; fi
     "$exe" "${plan[@]:5}"
-    bridge end "$?"
+    bridge finished "$?"
     ;;
 esac
 exit 0

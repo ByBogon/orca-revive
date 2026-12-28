@@ -190,9 +190,11 @@ try {
     home, join(root, 'guest-task'))
   const { resolvePaths, resolveDaemonGenerationId } = await import('../../src/core/paths.ts')
   const { loadPaneHookRecords, loadLatestSnapshot, loadJournal } = await import('../../src/core/storage.ts')
+  const { lastWslOutcome } = await import('../../src/core/wsl-outcome.ts')
   const { default: activate, deactivate: stop } = await import('../../src/worker.ts')
   deactivate = stop
   const paths = resolvePaths()
+  const expectStartup = code => assert.equal(lastWslOutcome(paths)?.code, code, 'Expected WSL2 outcome ' + code)
   writeFileSync(paths.configFile, 'settle_ms = 100\n')
   for (const shell of ['bash', 'zsh', 'fish']) {
     console.log('Testing', shell, 'on', process.version)
@@ -215,6 +217,8 @@ try {
       console.log('Cold inventory:', offline.connection, offline.distros.length)
       assert.equal(offline.connection, 'stopped', JSON.stringify(offline))
       assert.deepEqual(offline.shells, [])
+      const diagnostic = await handlers.get('revive.doctor')()
+      assert.ok(diagnostic.checks.some(c => c.id === 'wsl'))
       assert.equal((await scan({ distro })).connection, 'stopped')
       await assert.rejects(() => scan({ distro: 'Not-Registered', start: true }))
     }
@@ -238,6 +242,20 @@ try {
     assert.equal(installed.shells.find(s => s.shell === shell).state, 'installed')
     assert.equal(installed.shells.filter(s => s.state === 'installed').length, 1)
     await assert.rejects(() => edit(request), /changed/)
+    if (shell === 'bash') {
+      // Force an outdated managed block while preserving its installation ID.
+      const initial = profile()
+      const older = initial.replace('  export ORCA_REVIVE_WSL_OWNER=', '  # previous version\n  export ORCA_REVIVE_WSL_OWNER=')
+      assert.notEqual(initial, older)
+      writeFileSync('profile', older)
+      bash('cp "$(wslpath -u "$1")" "$2"', join(root, 'profile'), rc)
+      const outdated = (await scan({ distro })).shells.find(s => s.shell === shell)
+      assert.equal(outdated.state, 'update')
+      const updated = await edit({ ...request, revision: outdated.revision })
+      assert.equal(updated.shells.find(s => s.shell === shell).state, 'installed')
+      assert.equal(profile(), initial)
+      console.log('Verified profile update, installation identity and stopped guest diagnostics')
+    }
     assert.equal(install(shell, 'install', '--yes').action, 'unchanged')
     console.log('Verified live WSL2 discovery, panel hook install and stale change refusal for', shell)
     let savedCwd
@@ -263,20 +281,42 @@ try {
     assert.equal(loadPaneHookRecords(paths).get(terminal.handle)?.state, 'idle', 'After leaving the shell')
     boot()
     await interactive(shell, 'disabled')
+    expectStartup('disabled')
     settings.autoRestore = true
     terminal.leafId = 'other'
     layout()
     await interactive(shell, 'wrong-pane')
+    expectStartup('wrong_pane')
     terminal.leafId = 'leaf'
     layout()
     settings.allowedPrograms = 'other'
     await interactive(shell, 'denied')
+    expectStartup('denied')
+    if (shell === 'bash') {
+      const report = await handlers.get('revive.doctor')()
+      assert.equal(report.checks.find(c => c.id === 'wsl').level, 'ok')
+      assert.match(report.checks.find(c => c.id === 'wsl-startup').message, /Allowed programs/)
+      const shared = await handlers.get('revive.doctor.share')()
+      assert.deepEqual(shared.checks.find(c => c.id === 'wsl-startup'), { id: 'wsl-startup', level: 'warning' })
+      assert.ok(!JSON.stringify(shared).includes(distro))
+      assert.ok(!JSON.stringify(shared).includes('Allowed programs'))
+      const local = JSON.parse(execFileSync(process.execPath, [cli, 'doctor', '--json'], { encoding: 'utf8', timeout: 20000 }))
+      assert.match(local.result.checks.find(c => c.id === 'wsl-startup').message, /Allowed programs/)
+    }
     settings.allowedPrograms = 'revive-task'
     const status = await handlers.get('revive.status')()
     assert.equal(status.readiness.counts.candidate, 1, JSON.stringify(status.readiness))
-    if (shell === 'bash') await interactive(shell, 'typing')
-    await interactive(shell, 'restore', async cwd => assert.equal(cwd, savedCwd))
+    if (shell === 'bash') {
+      await interactive(shell, 'typing')
+      expectStartup('typing')
+    }
+    await interactive(shell, 'restore', async cwd => {
+      assert.equal(cwd, savedCwd)
+      expectStartup('authorized')
+    })
+    expectStartup('completed')
     await interactive(shell, 'duplicate')
+    expectStartup('duplicate')
     assert.ok(Object.keys(loadJournal(paths).claims).some(key => key.startsWith('wsl-v1:')))
     if (shell === 'bash') {
       // The only codex on this PATH is our harmless fixture in this disposable guest.
@@ -300,11 +340,15 @@ try {
         assert.notEqual(loadPaneHookRecords(paths).get(terminal.handle).wsl.boot, oldBoot)
         assert.equal(cwd, savedCwd)
       }, selector)
+      expectStartup('completed')
       await interactive(shell, 'duplicate')
+      expectStartup('duplicate')
       settings.allowedPrograms = 'revive-task'
       console.log('Verified guest-only restart, exact agent resume, prompt scrubbing and typed input')
     }
     const live = await scan({ distro })
+    assert.equal(live.shells.find(s => s.shell === shell).last?.code, 'duplicate')
+    console.log('Verified WSL2 startup diagnostics for', shell, 'including skip reasons, authorization, completion and duplicate prevention')
     const revision = live.shells.find(s => s.shell === shell).revision
     const removed = await edit({ distro, shell, action: 'uninstall', revision })
     assert.equal(removed.shells.find(s => s.shell === shell).state, 'missing')
