@@ -69,6 +69,57 @@ function boot(n) {
 function run(...args) {
   return JSON.parse(execFileSync(process.execPath, [cli, '--json', ...args], { encoding: 'utf8', timeout: 20000 })).result
 }
+function paneEnv() {
+  return { ...process.env, ORCA_TERMINAL_HANDLE: terminal.handle, ORCA_PTY_ID: terminal.ptyId,
+    ORCA_PANE_KEY: 'tab_1:leaf_1', ORCA_WORKTREE_ID: 'work' }
+}
+
+// Exercise the real console input guard and let the PowerShell host execute
+// the first read itself. The original reader exits on the next empty prompt.
+async function consoleStartup() {
+  const startup = join(root, 'console-startup.ps1')
+  const trace = join(root, 'console-trace.txt')
+  writeFileSync(startup, String.raw`
+    $ErrorActionPreference = 'Stop'
+    try {
+      Import-Module PSReadLine
+      Set-PSReadLineOption -HistorySaveStyle SaveNothing
+      if ([Console]::IsInputRedirected) { throw 'Expected a native Windows console' }
+      function global:PSConsoleHostReadLine { return 'exit 0' }
+      . $env:ORCA_REVIVE_PWSH_PROFILE
+      if (!(Test-OrcaReviveEmpty)) { throw 'First prompt was unavailable' }
+      $global:fixtureReader = $function:PSConsoleHostReadLine
+      function global:PSConsoleHostReadLine {
+        $line = $global:fixtureReader.Invoke()
+        [IO.File]::AppendAllText($env:TEST_TRACE, [string]$line + [Environment]::NewLine)
+        return $line
+      }
+    } catch {
+      [IO.File]::WriteAllText($env:TEST_TRACE, $_.Exception.Message)
+      exit 1
+    }
+  `)
+  const parent = String.raw`
+    $ErrorActionPreference = 'Stop'
+    $options = '-NoLogo -NoProfile -NoExit -File "' + $env:TEST_STARTUP + '"'
+    $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList $options -PassThru
+    if (!$child.WaitForExit(25000)) {
+      $child.Kill($true)
+      throw 'The console fixture timed out'
+    }
+    exit $child.ExitCode
+  `
+  try {
+    await promisify(execFile)('pwsh.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', parent], {
+      cwd: workspace, timeout: 35000, env: { ...paneEnv(), TEST_STARTUP: startup, TEST_TRACE: trace }
+    })
+  } catch (err) {
+    throw new Error('PowerShell console failed: ' + (existsSync(trace) ? readFileSync(trace, 'utf8') : err.stderr || err.message))
+  }
+  assert.deepEqual(readFileSync(trace, 'utf8').trimEnd().split(/\r?\n/), [' Invoke-OrcaReviveOnce', 'exit 0'])
+  console.log('Native Windows console executed the first PowerShell 7 prompt with PSReadLine')
+}
+
 async function shell(stage, cwd = workspace, extra = {}) {
   const script = String.raw`
     $ErrorActionPreference = 'Stop'
@@ -111,8 +162,7 @@ async function shell(stage, cwd = workspace, extra = {}) {
   `
   try {
     const { stderr } = await promisify(execFile)('pwsh.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-      cwd, timeout: 30000, env: { ...process.env, ORCA_TERMINAL_HANDLE: terminal.handle, ORCA_PTY_ID: terminal.ptyId,
-        ORCA_PANE_KEY: 'tab_1:leaf_1', ORCA_WORKTREE_ID: 'work', TEST_STAGE: stage,
+      cwd, timeout: 30000, env: { ...paneEnv(), TEST_STAGE: stage,
         TEST_LINE: stage === 'capture' ? command : 'Write-Output unchanged', ...extra }
     })
     assert.equal(stderr.trim(), '')
@@ -194,6 +244,11 @@ try {
   await shell('typing')
   assert.ok(loadJournal(paths).claims[resolveDaemonGenerationId()]?.panes[terminal.handle])
   assert.deepEqual(readFileSync(marker, 'utf8').trim().split('\n').map(s => JSON.parse(s)), [record.argv.slice(2)])
+  boot(4)
+  await consoleStartup()
+  assert.equal(loadPaneHookRecords(paths).get(terminal.handle)?.state, 'idle')
+  assert.deepEqual(readFileSync(marker, 'utf8').trim().split('\n').map(s => JSON.parse(s)),
+    [record.argv.slice(2), record.argv.slice(2)])
   assert.equal(loadJournal(paths).pending, null)
   assert.equal(calls.some(c => ['terminal.sendText', 'agent.resume', 'terminal.create'].includes(c)), false)
   assert.deepEqual(errors, [])
