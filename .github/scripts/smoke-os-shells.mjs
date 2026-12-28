@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Cross-OS (Linux/macOS), multi-Node (22.15+/24), and real shell parser smoke test.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -90,9 +90,11 @@ try {
       console.log(`Skipping ${sh.name} syntax check (not installed on ${process.platform})`)
       continue
     }
-    const initCheck = spawnSync(bin, sh.flags, { input: initScript, encoding: 'utf8', env: isolatedEnv })
+    const initFile = join(work, 'init.' + sh.name)
+    writeFileSync(initFile, initScript, 'utf8')
+    const initCheck = spawnSync(bin, [...sh.flags, initFile], { encoding: 'utf8', env: isolatedEnv })
     assert(initCheck.status === 0, `${sh.name} init syntax error: ${initCheck.stderr}`)
-    const rcCheck = spawnSync(bin, sh.flags, { input: rcContent, encoding: 'utf8', env: isolatedEnv })
+    const rcCheck = spawnSync(bin, [...sh.flags, sh.rcPath], { encoding: 'utf8', env: isolatedEnv })
     assert(rcCheck.status === 0, `${sh.name} rc block syntax error: ${rcCheck.stderr}`)
     checkedShells.push(sh.name)
   }
