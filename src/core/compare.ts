@@ -1,5 +1,5 @@
 import { matchTerminals } from './matching'
-import { inspectLatestSnapshot, listSnapshots, localSnapshotId, retainedSnapshot } from './storage'
+import { inspectLatestSnapshot, inspectProtection, listSnapshots, localSnapshotId, retainedSnapshot } from './storage'
 import type { RevivePaths } from './paths'
 import type {
   ReviveSnapshot, SavedPaneRecord, SavedWorkspaceRecord, SnapshotChange, SnapshotComparison, VisualLayoutNode
@@ -94,6 +94,10 @@ export function compareRetained(paths: RevivePaths, fromId?: string, toId?: stri
   const from = fromId ? read(fromId) : items?.[1]?.snapshot
   if (!from || !to) throw new Error('Save at least two snapshots before comparing.')
   const comparison = compareSnapshots(from, to)
+  const protection = inspectProtection(paths)
+  if (protection && from.id === protection.protectedId) {
+    comparison.warnings.push('The previous snapshot is protected. Comparing it does not change the automatic restore target.')
+  }
   const warning = items && inspectLatestSnapshot(paths, items).warning
   if (warning) comparison.warnings.push(warning)
   return comparison

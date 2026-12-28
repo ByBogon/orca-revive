@@ -32,6 +32,8 @@ import {
   deleteNamedSpace,
   deleteSnapshot,
   inspectLatestSnapshot,
+  inspectProtection,
+  releaseProtection,
   isLockHeld,
   listNamedSpaces,
   listSnapshots,
@@ -417,6 +419,7 @@ export async function getReviveStatus(params: {
   })
 
   return {
+    protection: inspectProtection(params.paths),
     ...(latest ? { readiness: assessReadiness(latest, loaded.config, {
       scope: params.snapshotSelector && latest.id !== inspected.snapshot?.id ? 'selected' : 'latest',
       supported: localSupport(params.env).sendShellCommand,
@@ -546,7 +549,7 @@ export async function performSave(params: {
         previous.runtimeId === snapshot.runtimeId && restorableState(previous) === restorableState(snapshot)) {
       return { snapshot: previous, filePath: '' }
     }
-    const filePath = saveSnapshot(params.paths, snapshot, params.config.retention)
+    const filePath = saveSnapshot(params.paths, snapshot, params.config.retention, previous)
     const activeHandles = new Set(mergedRuntime.terminals.map((t) => t.handle))
     prunePaneHookRecords(params.paths, { activeHandles, nowMs })
     if (persistedObserved.size > 0) {
@@ -753,6 +756,12 @@ export async function performApplyClone(params: CloneOptions & { executor: Resto
 
 export function performAcknowledgeRecovery(paths: RevivePaths, generation: string) {
   const lock = withOperationLockSync(paths, 'recovery-acknowledge', () => acknowledgeRecovery(paths, generation))
+  if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
+  return lock.value
+}
+
+export function performReleaseProtection(paths: RevivePaths, selector: string) {
+  const lock = withOperationLockSync(paths, 'snapshot-release', () => releaseProtection(paths, selector))
   if (!lock.locked) throw new Error('Another Revive operation is in progress. Try again after it finishes.')
   return lock.value
 }

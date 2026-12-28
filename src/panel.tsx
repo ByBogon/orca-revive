@@ -50,6 +50,7 @@ const busyActionAtom = atom<string | null>('busyAction', null)
 const noticeAtom = atom<{ tone: Tone; text: string } | null>('notice', null)
 const errorAtom = atom<string | null>('error', null)
 const confirmAction = atom<RestoreAction | null>('confirmAction', null)
+const releaseConfirm = atom('releaseConfirm', '')
 const snapshotDeleteConfirmAtom = atom<string | null>('snapshotDeleteConfirm', null)
 
 // Spaces tab state
@@ -187,6 +188,7 @@ function applyStatus(next: ReviveStatusResult): void {
   set(loadingAtom, false)
   const changed = current?.latest?.id !== next.latest?.id
   if (changed || next.latest?.pinned) set(snapshotDeleteConfirmAtom, null)
+  if (changed || current?.protection?.protectedId !== next.protection?.protectedId) set(releaseConfirm, '')
   if (changed || !next.snapshots.some((s) => s.id === read(compareFrom))) {
     set(compareFrom, '')
     set(comparison, null)
@@ -387,6 +389,55 @@ async function handlePinSnapshot(snapshotId: string, pinned: boolean): Promise<v
   } finally {
     set(busyActionAtom, null)
   }
+}
+
+async function releaseBaseline(snapshotId: string) {
+  if (read(busyActionAtom) || read(releaseConfirm) !== snapshotId) return
+  set(busyActionAtom, 'release')
+  set(errorAtom, null)
+  set(releaseConfirm, '')
+  try {
+    const res = await plugin.request('revive.snapshot.release', { snapshotId })
+    applyStatus(res.status)
+    set(noticeAtom, { tone: 'success', text: 'Protection released. Retention applies on the next save.' })
+  } catch (err) {
+    set(errorAtom, errorMessage(err))
+  } finally { set(busyActionAtom, null) }
+}
+
+function protectionCard(status: ReviveStatusResult, busy: boolean) {
+  if (!status.protection) return null
+  const { protectedId, protectionReason, warning } = status.protection
+  const id = status.latest?.id
+  const diff = read(comparison)
+  const comparing = diff && diff.fromId === protectedId && diff.toId === id
+  return (
+    <Card title="Previous snapshot protected" description={warning ?? (protectionReason === 'empty'
+      ? 'A workspace lost all its saved tasks. The previous snapshot is kept for review.'
+      : 'A workspace lost at least half its tasks. The previous snapshot is kept for review.')}>
+      <Stack gap="xs">
+        <Text size="xs">{protectedId}</Text>
+        {comparing ? <Text size="sm">{`${diff.counts.removed} removed · ${diff.counts.changed} changed · ${diff.counts.added} added`}</Text> : null}
+        <Row gap="xs" wrap align="center">
+          {!warning && id && id !== protectedId ? (
+            <>
+              <Button size="xs" variant="outline" disabled={busy} onPress={() => void handleCompare(protectedId, id)}>Compare protected</Button>
+              <Button size="xs" variant="outline" disabled={busy} onPress={() => void handlePinSnapshot(protectedId, true)}>Pin protected</Button>
+            </>
+          ) : null}
+          {read(releaseConfirm) === protectedId ? (
+            <>
+              <Text size="xs">Allow pruning on the next save?</Text>
+              <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(releaseConfirm, '')}>Cancel</Button>
+              <Button size="xs" variant="outline" disabled={busy} onPress={() => void releaseBaseline(protectedId)}>Confirm release</Button>
+            </>
+          ) : (
+            <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(releaseConfirm, protectedId)}>Release protection</Button>
+          )}
+        </Row>
+      </Stack>
+    </Card>
+  )
 }
 
 async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
@@ -804,7 +855,7 @@ export default function Panel() {
 
   const snapshotOptions = status.snapshots.map((s, index) => ({
     value: s.id,
-    label: `${s.pinned ? 'Pinned · ' : ''}${index === 0 ? (status.snapshotWarning ? 'Last valid · ' : 'Latest · ') : ''}${s.createdAt.slice(0, 19).replace('T', ' ')}Z · ${s.id.slice(-6)} (${s.commandPaneCount}/${s.paneCount} cmd)`
+    label: `${s.pinned ? 'Pinned · ' : status.protection?.protectedId === s.id ? 'Protected · ' : ''}${index === 0 ? (status.snapshotWarning ? 'Last valid · ' : 'Latest · ') : ''}${s.createdAt.slice(0, 19).replace('T', ' ')}Z · ${s.id.slice(-6)} (${s.commandPaneCount}/${s.paneCount} cmd)`
   }))
 
   const currentSnapshotId = status.latest?.id ?? ''
@@ -936,6 +987,7 @@ export default function Panel() {
                 </Card>
               </Stack>
             ) : null}
+            {protectionCard(status, isBusy || status.lockBusy)}
             {snapshotOptions.length > 1 ? (
               <Select
                 label="Snapshot history"
@@ -1109,7 +1161,9 @@ export default function Panel() {
                     >
                       {status.latest.pinned ? 'Unpin snapshot' : 'Pin snapshot'}
                     </Button>
-                    {status.latest.pinned ? (
+                    {status.protection?.protectedId === currentSnapshotId ? (
+                      <Badge tone="accent">Protected</Badge>
+                    ) : status.latest.pinned ? (
                       <Badge tone="accent">Pinned</Badge>
                     ) : read(snapshotDeleteConfirmAtom) === currentSnapshotId ? (
                       <>

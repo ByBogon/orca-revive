@@ -412,7 +412,10 @@ export type ReadinessReport = {
   counts: Record<ReadinessState, number>
 }
 
+export type SnapshotProtection = { protectedId: string; protectionReason: 'empty' | 'large_drop'; warning?: string }
+
 export type ReviveStatusResult = {
+  protection?: SnapshotProtection
   readiness?: ReadinessReport
   snapshotWarning?: string
   latest: {

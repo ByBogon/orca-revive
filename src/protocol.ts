@@ -55,6 +55,10 @@ declare module 'orca' {
       input: { fromId: string; toId: string }
       output: SnapshotComparison
     }
+    'revive.snapshot.release': {
+      input: { snapshotId: string }
+      output: { status: ReviveStatusResult; released: string }
+    }
     'revive.snapshot.pin': {
       input: { snapshotId: string; pinned: boolean }
       output: { snapshotId: string; pinned: boolean; status: ReviveStatusResult }

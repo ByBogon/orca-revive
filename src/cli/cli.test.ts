@@ -549,3 +549,19 @@ test('CLI can review history and recheck exactly one identified attempt without 
   cli('save')
   assert.equal(cli('status', '--snapshot', id).readiness.scope, 'selected')
 })
+
+test('protection is separate from pinning and must be explicitly released by ID', () => {
+  const cli = isolatedReviewCli()
+  const previous = cli('save').snapshot.id
+  const latest = cli('save').snapshot.id
+  const pointer = join(process.env.ORCA_REVIVE_STATE_DIR!, 'latest.json')
+  writeFileSync(pointer, JSON.stringify({ ...JSON.parse(readFileSync(pointer, 'utf8')),
+    protectedId: previous, protectionReason: 'empty' }))
+  assert.equal(cli('status').protection.protectedId, previous)
+  assert.equal(cli('delete', previous, '--dry-run').wouldDelete, false)
+  assert.equal(cli('diff', previous, latest).fromId, previous)
+  assert.throws(() => cli('snapshot', 'release', previous))
+  assert.equal(cli('snapshot', 'release', previous, '--yes').released, previous)
+  assert.equal(cli('status').protection, undefined)
+  assert.equal(cli('list').snapshots.length, 2)
+})

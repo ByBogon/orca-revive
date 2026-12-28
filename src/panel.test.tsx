@@ -807,3 +807,31 @@ test('Check again preserves its row and focuses the actual observation without r
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('protected comparison leaves the selected snapshot intact and release waits for confirmation', async () => {
+  const current = sampleStatus()
+  current.protection = { protectedId: 'prior', protectionReason: 'empty' }
+  current.snapshots.push({ ...current.snapshots[0], id: 'prior' })
+  let releases = 0
+  const host = mockHost({ requests: {
+    'revive.status': () => current,
+    'revive.snapshot.diff': ({ fromId, toId }) => {
+      assert.equal(fromId, 'prior')
+      assert.equal(toId, current.latest!.id)
+      return { fromId, toId, counts: { added: 0, removed: 2, changed: 0, unchanged: 0 }, workspaces: [], panes: [], warnings: [] }
+    },
+    'revive.snapshot.release': ({ snapshotId }) => {
+      releases++
+      return { released: snapshotId, status: { ...current, protection: undefined } }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: 'Compare protected' })
+  assert.ok(view.find({ text: /2 removed/ }))
+  await view.press({ text: 'Release protection' })
+  assert.equal(releases, 0)
+  await view.press({ text: 'Confirm release' })
+  assert.equal(releases, 1)
+  assert.equal(view.find({ text: 'Release protection' }), null)
+  assert.deepEqual(view.errors, [])
+})

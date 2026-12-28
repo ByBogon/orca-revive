@@ -1,3 +1,4 @@
+import { isRecognizedAgentExecutable, isValidSessionId } from './agents'
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
@@ -24,6 +25,7 @@ import type {
   PaneHookRecord,
   PendingRecovery,
   RecoveryJournal,
+  SnapshotProtection,
   RestoreMode,
   ReviveSnapshot,
   SavedWorkspaceRecord,
@@ -270,17 +272,74 @@ function validateSnapshot(snap: ReviveSnapshot | null, expectedId?: string): Rev
   return snap
 }
 
-function writeLatest(paths: RevivePaths, { filePath, snapshot }: SnapshotFile) {
+export function protectionReason(previous: ReviveSnapshot, next: ReviveSnapshot): SnapshotProtection['protectionReason'] | null {
+  if (next.trigger === 'manual') return null
+  const count = (workspace: ReviveSnapshot['workspaces'][number]) => workspace.panes.filter(pane =>
+    pane.agent ? isValidSessionId(pane.agent.sessionId) : !pane.isIdleShell && pane.command && pane.executable &&
+      !isRecognizedAgentExecutable(pane.executable)).length
+  const counts = new Map(next.workspaces.map(ws => [ws.worktreeId, count(ws)]))
+  let drop = false
+  for (const ws of previous.workspaces) {
+    const prior = count(ws)
+    const current = counts.get(ws.worktreeId)
+    if (!prior || current === undefined) continue
+    if (!current) return 'empty'
+    if (prior >= 4 && current * 2 <= prior) drop = true
+  }
+  return drop ? 'large_drop' : null
+}
+
+function protectedPointer(paths: RevivePaths): SnapshotProtection | undefined {
+  try {
+    const pointer = readJsonIfExists<Partial<SnapshotProtection> & { id?: string }>(paths.latestFile)
+    if (!pointer?.protectedId || typeof pointer.protectedId !== 'string' || pointer.id === pointer.protectedId ||
+        !['empty', 'large_drop'].includes(pointer.protectionReason ?? '') ||
+        localSnapshotId(pointer.protectedId) !== pointer.protectedId) return
+    return { protectedId: pointer.protectedId, protectionReason: pointer.protectionReason! }
+  } catch { return }
+}
+
+export function inspectProtection(paths: RevivePaths): SnapshotProtection | undefined {
+  const protection = protectedPointer(paths)
+  if (!protection) return
+  try {
+    if (retainedSnapshot(paths, protection.protectedId)) return protection
+  } catch { /* Keep the reference visible even when its snapshot cannot be opened. */ }
+  return { ...protection, warning: 'Protected snapshot is missing or damaged. Review the history and release protection.' }
+}
+
+function writeLatest(paths: RevivePaths, { filePath, snapshot }: SnapshotFile, protection?: SnapshotProtection) {
   atomicWriteJson(paths.latestFile, {
-    id: snapshot.id, filePath, createdAt: snapshot.createdAt, createdAtMs: snapshot.createdAtMs
+    id: snapshot.id, filePath, createdAt: snapshot.createdAt, createdAtMs: snapshot.createdAtMs, ...protection
   })
 }
 
-export function saveSnapshot(paths: RevivePaths, snapshot: ReviveSnapshot, retention: number): string {
+export function releaseProtection(paths: RevivePaths, selector: string) {
+  const protection = protectedPointer(paths)
+  if (!protection || protection.protectedId !== localSnapshotId(selector)) {
+    throw new Error('Protected snapshot changed. Refresh the history before releasing it.')
+  }
+  const snapshot = loadLatestSnapshot(paths)
+  if (!snapshot) throw new Error('Latest snapshot missing.')
+  writeLatest(paths, { snapshot, filePath: join(paths.snapshotsDir, snapshot.id + '.json') })
+  return { released: protection.protectedId }
+}
+
+export function saveSnapshot(
+  paths: RevivePaths, snapshot: ReviveSnapshot, retention: number, prior?: ReviveSnapshot | null
+): string {
   validateSnapshot(snapshot, localSnapshotId(snapshot.id))
+  let protection = protectedPointer(paths)
+  if (!protection && snapshot.trigger !== 'manual') {
+    const previous = prior === undefined ? loadLatestSnapshot(paths) : prior
+    if (previous && previous.id !== snapshot.id && !previous.pinned) {
+      const reason = protectionReason(previous, snapshot)
+      if (reason) protection = { protectedId: previous.id, protectionReason: reason }
+    }
+  }
   const filePath = join(paths.snapshotsDir, snapshot.id + '.json')
   atomicWriteJson(filePath, snapshot)
-  writeLatest(paths, { filePath, snapshot })
+  writeLatest(paths, { filePath, snapshot }, protection)
   pruneSnapshots(paths, Math.max(1, retention))
   return filePath
 }
@@ -354,7 +413,8 @@ export function loadSnapshotBySelector(paths: RevivePaths, selector?: string): R
 }
 
 export function pruneSnapshots(paths: RevivePaths, retention: number): number {
-  const unpinned = listSnapshots(paths).filter(({ snapshot }) => !snapshot.pinned)
+  const protectedId = protectedPointer(paths)?.protectedId
+  const unpinned = listSnapshots(paths).filter(({ snapshot }) => !snapshot.pinned && snapshot.id !== protectedId)
   let removed = 0
   for (const item of unpinned.slice(Math.max(1, retention))) {
     try {
@@ -374,26 +434,35 @@ export function setSnapshotPinned(paths: RevivePaths, selector: string, pinned: 
   if (Boolean(snapshot.pinned) !== pinned) {
     atomicWriteJson(join(paths.snapshotsDir, snapshot.id + '.json'), { ...snapshot, pinned })
   }
+  if (pinned && protectedPointer(paths)?.protectedId === snapshot.id) releaseProtection(paths, snapshot.id)
   return { snapshotId: snapshot.id, pinned }
 }
 
 export function inspectSnapshotDeletion(paths: RevivePaths, selector: string) {
   const id = localSnapshotId(selector)
   const snapshot = retainedSnapshot(paths, id)
-  return { id, dryRun: true, deleted: false, pinned: Boolean(snapshot?.pinned), wouldDelete: Boolean(snapshot && !snapshot.pinned) }
+  const protection = protectedPointer(paths)
+  const protectedSnapshot = protection?.protectedId === id
+  const lastNormal = Boolean(protection && latestId(paths) === id &&
+    !listSnapshots(paths).some(item => item.snapshot.id !== id && item.snapshot.id !== protection.protectedId))
+  return { id, dryRun: true, deleted: false, pinned: Boolean(snapshot?.pinned),
+    ...(protectedSnapshot || lastNormal ? { protected: true } : {}),
+    wouldDelete: Boolean(snapshot && !snapshot.pinned && !protectedSnapshot && !lastNormal) }
 }
 
 export function deleteSnapshot(
   paths: RevivePaths, selector: string
 ): { deleted: boolean; deletedId: string | null; nextLatestId: string | null } {
-  const { id, wouldDelete, pinned } = inspectSnapshotDeletion(paths, selector)
+  const { id, wouldDelete, pinned, protected: blocked } = inspectSnapshotDeletion(paths, selector)
+  if (blocked) throw new Error('Release protection before deleting the protected snapshot or the last regular snapshot.')
   if (pinned) throw new Error('Unpin the snapshot before deleting it.')
   const current = inspectLatestSnapshot(paths)
   if (!wouldDelete) return { deleted: false, deletedId: null, nextLatestId: current.snapshot?.id ?? null }
   unlinkSync(join(paths.snapshotsDir, id + '.json'))
-  const next = listSnapshots(paths)[0]
+  const protection = protectedPointer(paths)
+  const next = listSnapshots(paths).find(item => item.snapshot.id !== protection?.protectedId)
   if (!current.warning && current.snapshot?.id === id) {
-    if (next) writeLatest(paths, next)
+    if (next) writeLatest(paths, next, protection)
     else if (existsSync(paths.latestFile)) unlinkSync(paths.latestFile)
   }
   return { deleted: true, deletedId: id, nextLatestId: next?.snapshot.id ?? null }

@@ -1,4 +1,4 @@
-import { observedHost } from './location'
+import { checkLocation, observedHost } from './location'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
@@ -468,8 +468,13 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
   const previousPanes = isAuto ? input.previousSnapshot?.workspaces.flatMap((ws) => ws.panes) ?? [] : []
   const previousByTerminal = new Map<LiveTerminalRecord, SavedPaneRecord>()
   if (previousPanes.length) {
+    const prior = new Map(input.previousSnapshot?.workspaces.map(w => [w.worktreeId, w]))
     for (const [pane, match] of matchTerminals(previousPanes, input.runtime.terminals)) {
-      if (match.terminal) previousByTerminal.set(match.terminal, pane)
+      const saved = prior.get(pane.worktreeId)
+      const live = wsMetaById.get(pane.worktreeId)
+      // Never relabel an old command with a new branch while a startup shell is idle.
+      if (saved && match.terminal && (!match.terminal.executionHostId || match.terminal.executionHostId === saved.hostId) &&
+          checkLocation(saved, live, pane, 'present') === 'same') previousByTerminal.set(match.terminal, pane)
     }
   }
   const interrupted = blockedLaunches(previousPanes, input.acknowledgedPreviousKeys)

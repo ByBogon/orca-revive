@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { resolveDaemonGenerationId, resolvePaths, resolveReviveBinary } from '../core/paths'
 import {
   inspectSnapshotDeletion,
+  inspectProtection,
   listNamedSpaces,
   loadNamedSpace,
   listSnapshots,
@@ -55,6 +56,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['doctor', [0, []]], ['status', [0, ['--snapshot']]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
   ['preview', [0, RESTORE_FLAGS]], ['restore', [0, [...RESTORE_FLAGS, '--yes', '--dry-run']]],
   ['diff', [0, [], 2]], ['snapshot diff', [0, [], 2]],
+  ['snapshot release', [1, ['--yes']]],
   ['pin', [1, []]], ['unpin', [1, []]], ['snapshot pin', [1, []]], ['snapshot unpin', [1, []]],
   ['delete', [1, ['--dry-run']]], ['snapshot delete', [1, ['--dry-run']]],
   ['space list', [0, []]], ['space save', [1, ['--worktree']]], ['space preview', [1, []]],
@@ -188,7 +190,8 @@ Commands:
                                           Relaunch idle panes and/or rebuild missing tabs/panes
   list                                    List retained snapshots
   diff [from-id] [to-id]                  Compare the last two snapshots or specific retained IDs
-  pin|unpin <snapshot-id>                 Protect a snapshot from automatic pruning and deletion
+  pin|unpin <snapshot-id>                 Keep a snapshot outside normal retention
+  snapshot release <snapshot-id> --yes    Release automatic protection without deleting a file
   delete <snapshot-id> [--dry-run]        Delete a retained snapshot by ID (alias: snapshot delete)
 
   space save <name> [--worktree <sel>]    Save a workspace layout & commands as a named space
@@ -273,6 +276,10 @@ function printStatusHuman(status: ReviveStatusResult): void {
     )
   } else {
     process.stdout.write('No snapshot yet. Run `orca-revive save` or enable auto_save.\n')
+  }
+  if (status.protection) {
+    const p = status.protection
+    process.stdout.write(`Protected snapshot ${p.protectedId} (${p.protectionReason}). ${p.warning ?? 'Compare or pin it before releasing.'}\n`)
   }
   if (status.readiness) {
     const { candidate, manual, managed, blocked } = status.readiness.counts
@@ -523,9 +530,11 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'list') {
+      const protectedId = inspectProtection(paths)?.protectedId
       const items = listSnapshots(paths).map(({ filePath, snapshot }) => ({
         id: snapshot.id,
         pinned: Boolean(snapshot.pinned),
+        ...(snapshot.id === protectedId ? { protected: true } : {}),
         filePath,
         createdAt: snapshot.createdAt,
         trigger: snapshot.trigger,
@@ -538,7 +547,7 @@ export async function runCli(argv: string[]): Promise<number> {
       } else {
         for (const item of items) {
           process.stdout.write(
-            `${item.id}\t${item.createdAt}\t${item.trigger}\t${item.summary.commandPaneCount}/${item.summary.paneCount} cmd${item.pinned ? ' [pinned]' : ''}\n`
+            `${item.id}\t${item.createdAt}\t${item.trigger}\t${item.summary.commandPaneCount}/${item.summary.paneCount} cmd${item.pinned ? ' [pinned]' : item.protected ? ' [protected]' : ''}\n`
           )
         }
       }
@@ -564,6 +573,15 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0
     }
 
+    if (cmd === 'snapshot' && sub === 'release') {
+      if (!getBool(flags, '--yes')) throw new Error('Confirm release with --yes. Retention applies on the next save.')
+      const { performReleaseProtection } = await import('../core/engine')
+      const result = performReleaseProtection(paths, positionals[2])
+      if (asJson) emitJson({ result })
+      else process.stdout.write(`Released protection for ${result.released}. Retention applies on the next save.\n`)
+      return 0
+    }
+
     if (cmd === 'pin' || cmd === 'unpin' || (cmd === 'snapshot' && (sub === 'pin' || sub === 'unpin'))) {
       const pinned = cmd === 'pin' || (cmd === 'snapshot' && sub === 'pin')
       const { performPinSnapshot } = await import('../core/engine')
@@ -579,6 +597,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (getBool(flags, '--dry-run')) {
         const preview = inspectSnapshotDeletion(paths, targetId)
         if (asJson) emitJson({ result: preview })
+        else if (preview.protected) process.stdout.write('Release protection first.\n')
         else if (preview.pinned) process.stdout.write('Snapshot is pinned. Unpin it before deleting.\n')
         else process.stdout.write(`${preview.wouldDelete ? 'Would delete' : 'No matching'} snapshot ${preview.id}.\n`)
         return 0

@@ -1,11 +1,16 @@
+import { readFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { isolateTestHome } from '../../tests/isolated-home'
 import { recheckLaunch } from './verification'
 import { commandClaim, launchClaim } from './matching'
-import { getReviveStatus, handleHookEvent, handleHookRehydrate, performAcknowledgeRecovery, performSave } from './engine'
+import { getReviveStatus, handleHookEvent, handleHookRehydrate, performAcknowledgeRecovery, performPinSnapshot, performReleaseProtection, performSave } from './engine'
 import { resolvePaths } from './paths'
 import { planClone, previewRestore, runRestore, type RestoreExecutor } from './restore'
-import { beginMutation, loadJournal, loadPaneHookRecords, markBootPaneClaimed, saveSnapshot } from './storage'
+import {
+  beginMutation, deleteSnapshot, listSnapshots, loadJournal, loadLatestSnapshot,
+  loadPaneHookRecords, markBootPaneClaimed, protectionReason, saveSnapshot
+} from './storage'
 import { DEFAULT_CONFIG } from './toml'
 import type { DetectedLiveProcess, ReviveConfig, ReviveSnapshot, RuntimeStateSnapshot, SavedPaneRecord } from './types'
 
@@ -515,4 +520,74 @@ test('recheck cannot promote a queued input or accept a different snapshot or in
     return runtime({ liveProcesses: [live] })
   })
   assert.equal(stale.state, 'stale')
+})
+
+function scheduledSnapshot(count: number, id: string, trigger: ReviveSnapshot['trigger'] = 'timer') {
+  const panes = Array.from({ length: count }, (_, i) => ({
+    ...server, handle: 'term_' + i, ptyId: 'pty_' + i, command: 'npm run app-' + i, argv: ['npm', 'run', 'app-' + i]
+  }))
+  return { ...snapshot(...panes), id, trigger }
+}
+
+test('large drops compare each workspace, protecting a single prior snapshot without changing the automatic target', async () => {
+  const paths = resolvePaths()
+  const prior = scheduledSnapshot(4, 'prior', 'manual')
+  const empty = scheduledSnapshot(0, 'empty')
+  assert.equal(protectionReason(prior, scheduledSnapshot(2, 'half')), 'large_drop')
+  assert.equal(protectionReason(prior, scheduledSnapshot(3, 'three')), null)
+  assert.equal(protectionReason(scheduledSnapshot(1, 'one'), empty), 'empty')
+  assert.equal(protectionReason(empty, empty), null)
+  assert.equal(protectionReason(prior, { ...empty, trigger: 'manual' }), null)
+  assert.equal(protectionReason(prior, { ...empty, workspaces: [] }), null)
+  saveSnapshot(paths, prior, 1)
+  const result = await performSave({ paths, config: { ...config, retention: 1 }, trigger: 'timer', force: true,
+    runtime: runtime({ terminals: [] }) })
+  assert.ok(result.ok)
+  const latest = loadLatestSnapshot(paths)!
+  assert.equal(latest.id, result.snapshot.id)
+  assert.equal(latest.summary.commandPaneCount, 0)
+  assert.equal(JSON.parse(readFileSync(paths.latestFile, 'utf8')).protectedId, prior.id)
+  const status = await getReviveStatus({ paths, config, runtime: runtime() })
+  assert.equal(status.protection?.protectedId, prior.id)
+  assert.equal(status.protection?.protectionReason, 'empty')
+  assert.equal(status.snapshots.length, 2)
+  let sent = 0
+  await runRestore({ paths, runtime: runtime(), snapshot: latest, mode: 'restore', config,
+    executor: { ...noDispatch, async sendText() { sent++ }, async createTerminal() { sent++; return { terminalId: 'new' } } } })
+  assert.equal(sent, 0)
+  assert.throws(() => deleteSnapshot(paths, prior.id), /protection/i)
+  assert.throws(() => deleteSnapshot(paths, latest.id), /protected/i)
+  assert.throws(() => performReleaseProtection(paths, latest.id), /changed/)
+  performReleaseProtection(paths, prior.id)
+  assert.equal(listSnapshots(paths).length, 2)
+  saveSnapshot(paths, { ...empty, id: 'later' }, 1)
+  assert.equal(listSnapshots(paths).length, 1)
+})
+
+test('continuous losses preserve the first baseline, pinning converts it, missing baselines warn', async () => {
+  const paths = resolvePaths()
+  for (const [count, id] of [[4, 'a'], [2, 'b'], [0, 'c']] as const) saveSnapshot(paths, scheduledSnapshot(count, id), 1)
+  const status = () => getReviveStatus({ paths, config, runtime: runtime() })
+  assert.equal((await status()).protection?.protectedId, 'a')
+  performPinSnapshot(paths, 'a', true)
+  assert.equal((await status()).protection, undefined)
+  saveSnapshot(paths, scheduledSnapshot(2, 'd'), 1)
+  saveSnapshot(paths, scheduledSnapshot(0, 'e'), 1)
+  assert.equal(listSnapshots(paths).length, 3)
+  assert.equal((await status()).protection?.protectedId, 'd')
+  unlinkSync(join(paths.snapshotsDir, 'd.json'))
+  assert.ok((await status()).protection?.warning)
+  assert.equal(loadLatestSnapshot(paths)?.id, 'e')
+  assert.equal(listSnapshots(paths).find(s => s.snapshot.id === 'a')?.snapshot.pinned, true)
+})
+
+test('a new branch cannot inherit the previous command during startup', async () => {
+  const paths = resolvePaths()
+  saveSnapshot(paths, snapshot(server), 1)
+  const state = runtime({ terminals: [server], liveProcesses: [{ ...live, isIdle: true, command: undefined, executable: undefined }] })
+  state.workspaces[0].branch = 'another'
+  const saved = await performSave({ paths, runtime: state, config, trigger: 'timer', force: true })
+  assert.ok(saved.ok)
+  assert.equal(saved.snapshot.summary.commandPaneCount, 0)
+  assert.equal((await getReviveStatus({ paths, config, runtime: state })).protection?.protectedId, 'saved')
 })

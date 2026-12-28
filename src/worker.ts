@@ -13,6 +13,7 @@ import {
   performDeleteSpace,
   performOpenSpace,
   performPinSnapshot,
+  performReleaseProtection,
   performPlanClone,
   performPreviewSpace,
   performRestore,
@@ -891,12 +892,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
+    orca.panels.handle('revive.snapshot.release', async ({ snapshotId }) => {
+      const fixture = await readFixture(orca)
+      if (fixture) {
+        if (fixture.status.protection?.protectedId !== snapshotId) throw new Error('Protected snapshot changed.')
+        delete fixture.status.protection
+      } else performReleaseProtection(resolvePaths(), snapshotId)
+      const status = await computeStatus(orca)
+      await emitChanged(orca, status)
+      return { status, released: snapshotId }
+    })
+  )
+
+  activeDisposables.push(
     orca.panels.handle('revive.snapshot.pin', async ({ snapshotId, pinned }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const item = fixture.status.snapshots.find((s) => s.id === snapshotId)
         if (!item) throw new Error('Snapshot not found.')
         item.pinned = pinned
+        if (pinned && fixture.status.protection?.protectedId === snapshotId) delete fixture.status.protection
         const snapshot = fixture.snapshots?.find((s) => s.id === snapshotId)
         if (snapshot) snapshot.pinned = pinned
         if (fixture.status.latest?.id === snapshotId) fixture.status.latest.pinned = pinned
