@@ -80,6 +80,7 @@ function makeFixture() {
           source: 'file',
           auto_save: true,
           auto_restore: false,
+          restore_commands: true,
           resume_agents: true,
           match_program_basename: true,
           retention: 10,
@@ -834,8 +835,30 @@ test('auto-save skips incomplete terminal listings and recovers on a later event
   }
 })
 
+test('turning command replay off invalidates a confirmed preview without sending or reserving it', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["*"]\n')
+  const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    savePaneHookRecord(paths, { ...hook, state: 'idle' })
+    const preview = () => worker.request('revive.preview', { snapshotId })
+    assert.equal((await preview()).counts.willRelaunch, 0)
+    writeFileSync(paths.configFile, 'allowed_programs = ["npm"]\nrestore_commands = true\n')
+    const ready = await preview()
+    assert.equal(ready.counts.willRelaunch, 1)
+    writeFileSync(paths.configFile, 'allowed_programs = ["npm"]\nrestore_commands = false\n')
+    await assert.rejects(() => worker.request('revive.restore', {
+      mode: 'rehydrate', snapshotId, paneKeys: [ready.rows[0].key], expectedTargets: ready.rows
+    }), /changed/)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(loadJournal(paths).pending, null)
+  } finally { await worker.deactivate() }
+})
+
 test('worker uses live CLI connection flags and the same hooks for history, preview and execution', async () => {
-  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\n')
+  const { host, context, paths } = ordinaryTerminalFixture('restore_commands = true\nallowed_programs = ["npm"]\n')
   const id = context.terminals[0].id
   const hook = { handle: id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
   savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
@@ -1006,7 +1029,7 @@ test('only absent configuration keys inherit settings and an invalid file disabl
     'auto_save = false', 'retention = 10', 'resume_agents = true', 'match_program_basename = false'
   ].join('\n'))
   const host = mockHost({
-    settings: { autoSave: true, retention: 7, allowedPrograms: 'top', autoRestore: true,
+    settings: { autoSave: true, retention: 7, allowedPrograms: 'top', autoRestore: true, restoreCommands: true,
       resumeAgents: false, matchProgramBasename: true, agentRestoreMode: 'manual' },
     results: {
       'workspace.list': { workspaces: [], truncated: false },
@@ -1022,7 +1045,11 @@ test('only absent configuration keys inherit settings and an invalid file disabl
     assert.equal(config.retention, 10)
     assert.equal(config.match_program_basename, false)
     assert.equal(config.auto_restore, true)
+    assert.equal(config.restore_commands, true)
+    assert.ok(config.settingsKeys?.includes('restore_commands'))
     assert.deepEqual(config.allowed_programs, ['top'])
+    writeFileSync(paths.configFile, 'restore_commands = false\n')
+    assert.equal((await worker.request('revive.status')).config.restore_commands, false)
     writeFileSync(paths.configFile, 'resume_agents = true\nagent_restore_mode = "fallback"\n')
     assert.equal((await worker.request('revive.status')).config.agent_restore_mode, 'fallback')
     writeFileSync(paths.configFile, 'resume_agents = false\nagent_restore_mode = "manual"\n')
@@ -1031,6 +1058,7 @@ test('only absent configuration keys inherit settings and an invalid file disabl
     const invalid = await worker.request('revive.status')
     assert.equal(invalid.config.auto_save, false)
     assert.equal(invalid.config.auto_restore, false)
+    assert.equal(invalid.config.restore_commands, false)
     assert.deepEqual(invalid.config.allowed_programs, [])
     await assert.rejects(() => worker.request('revive.save'), /config|boolean/i)
   } finally {
@@ -1125,7 +1153,7 @@ test('a live Orca session without a terminal prevents a second resume without be
 })
 
 test('worker recheck has no terminal or journal mutation capability', async () => {
-  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\ntimeout_ms = 100\n', { 'terminal.sendText': { accepted: true } })
+  const { host, context, paths } = ordinaryTerminalFixture('restore_commands = true\nallowed_programs = ["npm"]\ntimeout_ms = 100\n', { 'terminal.sendText': { accepted: true } })
   const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
   savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
   const worker = await mountWorker(main, { host })
@@ -1182,7 +1210,7 @@ test('worker diagnostic summary uses the installed manifest and omits free text'
 })
 
 test('worker stage planning is read-only, validates a fresh target and does not double-book a pane', async () => {
-  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\n')
+  const { host, context, paths } = ordinaryTerminalFixture('restore_commands = true\nallowed_programs = ["npm"]\n')
   const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
   savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
   const worker = await mountWorker(main, { host })
@@ -1251,7 +1279,7 @@ test('status and recovery previews cannot persist new host session observations'
 })
 
 test('the CLI and the worker explain the same retained pane with identical local settings', async () => {
-  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\nauto_restore = false\n')
+  const { host, context, paths } = ordinaryTerminalFixture('restore_commands = true\nallowed_programs = ["npm"]\nauto_restore = false\n')
   const bin = process.env.ORCA_BIN!
   writeFileSync(bin, readFileSync(bin, 'utf8')
     .replaceAll('"/ws/main"', JSON.stringify(process.env.HOME))

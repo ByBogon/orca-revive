@@ -21,7 +21,7 @@ function fixture(change: Partial<SavedPaneRecord> = {}, cwd = process.env.HOME!,
       hostId, branch: 'main', name: 'project', panes: [pane] }],
     summary: { paneCount: 1, commandPaneCount: 1, agentPaneCount: pane.agent ? 1 : 0, workspaceCount: 1 } }
   saveSnapshot(paths, snapshot, 10)
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm', 'codex'], settle_ms: 0 }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm', 'codex'], settle_ms: 0 }
   const term = { handle: 'new', ptyId: 'new-pty', worktreeId: 'w', worktreePath: cwd, tabId: 'tab', leafId: 'leaf',
     connected: true, writable: true, executionHostId: hostId }
   const bootId = 'daemon-v1:current'
@@ -33,6 +33,21 @@ function fixture(change: Partial<SavedPaneRecord> = {}, cwd = process.env.HOME!,
 }
 
 const wsl = { distro: 'Ubuntu', uid: '1000', installId: '7'.repeat(32), boot: 'a'.repeat(32), shell: 'zsh' as const }
+
+for (const guest of [false, true]) {
+  test((guest ? 'WSL2' : 'PowerShell') + ' refuses command startup without explicit consent before claiming a pane', async () => {
+    const { prepareStartup, prepareWslStartup, claimStartup } = await import('./pwsh-startup')
+    const { paths, prompt, runtime, config } = guest ? fixture({ wsl, cwd: '/mnt/c/dev' }, 'C:\\dev') : fixture()
+    const plan = guest ? prepareWslStartup(paths, { ...prompt, wsl, cwd: '/mnt/c/dev' }, DEFAULT_CONFIG)[0]
+      : prepareStartup(paths, prompt, DEFAULT_CONFIG)!
+    const reasons: string[] = []
+    const old = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['*'] }
+    assert.equal(claimStartup(paths, plan.request, old, runtime, code => reasons.push(code)), null)
+    assert.deepEqual(reasons, ['commands_disabled'])
+    assert.equal(Object.keys(loadJournal(paths).claims).length, 0)
+    assert.equal(claimStartup(paths, plan.request, { ...config, restore_commands: true }, runtime), plan.proof)
+  })
+}
 
 test('WSL prompt diagnostics distinguish local gates, worker declines and duplicate protection', async () => {
   const { listenForPowerShell, requestPowerShellStartup } = await import('./pwsh-handoff')

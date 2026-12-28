@@ -6,7 +6,7 @@ import type { ReviveSnapshot, SavedPaneRecord } from './types'
 
 isolateTestHome()
 
-const cfg = { ...DEFAULT_CONFIG, auto_restore: true, agent_restore_mode: 'orca' as const, allowed_programs: ['npm', 'codex'] }
+const cfg = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, agent_restore_mode: 'orca' as const, allowed_programs: ['npm', 'codex'] }
 const panes: SavedPaneRecord[] = ['api', 'web', 'review', 'chat', 'gone', 'idle'].map((handle, paneIndex) => ({
   handle, paneIndex, worktreeId: 'w', worktreePath: '/work', cwd: '/work', capturedAt: '', isIdleShell: handle === 'idle',
   executable: 'npm', command: 'npm run ' + handle, argv: ['npm', 'run', handle]
@@ -23,6 +23,18 @@ const facts: ReadinessFacts = {
     location: p.handle === 'gone' ? 'missing' : p.handle === 'review' ? 'branch_changed' : 'same', available: true
   }]))
 }
+
+test('disabled CLI replay blocks startup independently of exact agent recovery and the allowlist', () => {
+  const legacy = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm', 'codex'] }
+  const report = assessReadiness(snapshot, legacy, facts)
+  assert.equal(report.rows[0].reasonCode, 'commands_disabled')
+  assert.equal(report.rows[0].state, 'blocked')
+  assert.equal(report.rows[3].state, 'candidate')
+  assert.equal(assessReadiness(snapshot, { ...legacy, restore_commands: true, allowed_programs: ['codex'] }, facts)
+    .rows[0].reasonCode, 'not_allowed')
+  assert.equal(assessReadiness(snapshot, { ...legacy, restore_commands: true, auto_restore: false }, facts)
+    .rows[0].reasonCode, 'auto_off')
+})
 
 test('next-start projection uses only restart facts, never live process state or raw commands', () => {
   const report = assessReadiness(snapshot, cfg, facts)

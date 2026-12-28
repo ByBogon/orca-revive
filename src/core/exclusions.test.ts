@@ -44,7 +44,7 @@ test('excluded cwd removes private layout, title, hook, launch, history carry an
   const { hidden, child, peer } = folders()
   const paths = resolvePaths()
   const marker = 'PRIVATE-MARKER'
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, exclude_roots: [hidden], allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, exclude_roots: [hidden], restore_commands: true, allowed_programs: ['npm'] }
   const terminal = { worktreeId: 'work', worktreePath: peer, handle: 'private', title: marker }
   const runtime: RuntimeStateSnapshot = {
     runtimeId: 'boot', workspaces: [{ id: 'work', name: 'main', path: peer, hostId: 'local', branch: 'main',
@@ -91,7 +91,7 @@ test('a filtered or missing process cannot fall back to a stale permitted hook o
   const { peer, hidden } = folders()
   const paths = resolvePaths()
   const terminal = { worktreeId: 'work', worktreePath: peer, handle: 'pane', ptyId: 'pty', title: 'private title' }
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, exclude_roots: [hidden], allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, exclude_roots: [hidden], restore_commands: true, allowed_programs: ['npm'] }
   const runtime: RuntimeStateSnapshot = {
     runtimeId: 'boot', workspaces: [{ id: 'work', name: 'main', path: peer, hostId: 'local', branch: 'main',
       kind: 'worktree', projectId: 'p', terminalCount: 1 }],

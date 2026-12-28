@@ -353,6 +353,7 @@ export function configSummary(
     auto_save: config.auto_save,
     interval_seconds: config.interval_seconds,
     auto_restore: config.auto_restore,
+    restore_commands: config.restore_commands,
     resume_agents: config.resume_agents,
     agent_restore_mode: agentRestoreMode(config),
     match_program_basename: config.match_program_basename,
@@ -922,6 +923,8 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     panes.filter((pane) => pane.tabId && pane.leafId && `${pane.tabId}:${pane.leafId}` === params.paneKey)
   if (candidates.length !== 1) return null
   const matched = candidates[0]
+  // Do not reserve a skipped command or interfere with agent acknowledgements.
+  if (!matched.agent && params.config.restore_commands !== true) return null
   const saved = latest.workspaces.find(w => w.worktreeId === matched.worktreeId)
   const runtime = params.runtime
   if (!saved || !runtime || capturePolicy(saved.worktreePath, matched.cwd, params.config.exclude_roots) !== 'allow' ||

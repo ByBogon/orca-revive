@@ -113,14 +113,21 @@
       {
         "key": "autoRestore",
         "title": "Auto restore",
-        "description": "Attempt a safe once-per-boot relaunch for idle panes after a daemon restart or reboot.",
+        "description": "Recover eligible idle panes once per boot. Ordinary commands also require Restore CLI commands.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "restoreCommands",
+        "title": "Restore CLI commands",
+        "description": "Let Revive rerun saved non-agent commands, including during copies. These can change files or run project scripts. Allow only trusted programs. Leave off to resume only eligible agent sessions.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "allowedPrograms",
         "title": "Allowed programs",
-        "description": "Comma-separated executables permitted to relaunch automatically (use * to allow all).",
+        "description": "Comma-separated executable names for eligible agents and commands. The list cannot turn on command replay. Avoid * unless you trust every program.",
         "type": "string",
         "default": "",
         "placeholder": "ssh, tail, top, claude, codex"

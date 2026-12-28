@@ -19,6 +19,20 @@
 
 When Orca's UI reloads while `pty-host` stays alive, `resolveDaemonGenerationId()` hashes `<platform>:<bootId>:<ptyHostPid>:<startedAtMs>` into a stable `daemon-v1:<sha256>` ID so boot claims stay valid and nothing relaunches twice. When `pty-host` crashes or the OS reboots, the generation ID changes and `ptyId` (`<worktreeId>@@<hash>`) matches each saved pane to its fresh runtime handle (`term_...`).
 
+## Choose what may run
+
+**Restore CLI commands** is off by default, including after an upgrade. This blocks ordinary command replay during automatic and manual recovery, shell startup, staged restores, named spaces and worktree copies. The PowerShell input helper also leaves the prompt alone. You can still save and compare snapshots. Copies can still open blank shells. Exact agent sessions follow **Agent recovery** and **Resume agents**.
+
+| Goal | Restore CLI commands | Auto restore |
+| --- | --- | --- |
+| Keep ordinary commands off | Off | Either |
+| Review and run allowed commands manually on supported terminals | On | Off |
+| Recover allowed commands at startup on a matching idle pane | On | On |
+
+In **Orca Settings → Revive**, list exact trusted executables in **Allowed programs** before enabling command replay. A runner like `npm` can execute scripts in the current checkout. Review the saved arguments and the project before opting in. An empty list prevents launches. Selecting a pane or using `--yes` never overrides this policy.
+
+For the standalone CLI and Unix shell hooks, use `config.toml`. An explicit value, including `false`, overrides the corresponding Orca setting. Remove or comment out the key to let the plugin follow Orca Settings. Use **Setup → Configuration** to see which values the worker uses. Windows startup hooks also require authorization from that worker.
+
 ## Before restarting
 
 Save a snapshot and open **Next start** or run `orca-revive status --json`. Each saved job appears once. Empty shells do not count. The estimate uses your current policy and available destinations, even if the job is running now. A candidate still needs an idle, matching pane after restart. Choose the blocked count to review the reason and next step. `status --snapshot ID` inspects a retained selection without making it the startup snapshot.
@@ -62,7 +76,7 @@ Choose **Agent recovery** under Revive in Orca Settings, or set `agent_restore_m
 | Orca managed | `"orca"` | Never. Revive can still capture the session and recover ordinary programs. |
 | Manual only | `"manual"` | Select the individual pane in Restore or pass `--pane` to `restore`. Batch recovery, named spaces and clones omit the agent command. |
 
-`resume_agents = false` always leaves agents to Orca. The allowlist and exact session ID checks apply in every mode. Startup hooks leave agent panes to the worker. An unavailable or incomplete live agent list blocks agent recovery until the host can be checked again.
+`resume_agents = false` always leaves agents to Orca. The allowlist and exact session ID checks apply in every mode. Unix hooks leave agent recovery to the worker. Windows hooks wait for its authorization before resuming an agent. An unavailable or incomplete live agent list blocks agent recovery until the host can be checked again.
 
 Revive checks for the same ordinary command in other terminals of the destination worktree. It compares the absolute working directory, executable and full arguments. A different folder or port remains eligible. Shell expressions require matching text. A duplicate in the same plan runs at most once, preferring an existing eligible pane. When copying, the check uses the destination folder. Missing process metadata, aliases, shell functions and wrappers can prevent an exact match.
 
@@ -79,6 +93,8 @@ Choose **Check again** on an unverified row or run `orca-revive recovery recheck
 Expand **Recent recoveries** or run `orca-revive recovery history --json` to see up to 20 operation summaries. An acknowledgment updates the same attempt. Rechecking leaves the historical counts unchanged. An interrupted operation still requires explicit acknowledgment.
 
 ## Run dependent tasks in stages
+
+You choose the order and confirm each group. Revive can verify that a command started. Only you or the service can confirm that it is ready for the next group.
 
 1. Select the API and web panes in **Restore** and choose **Run in stages**.
 2. Assign them to separate groups in order. Use up to five groups. Relaunches in existing panes and newly created terminals need separate groups.
@@ -160,7 +176,7 @@ All three hooks are no-ops outside Orca terminals (`ORCA_TERMINAL_HANDLE` / `ORC
 Use a native **PowerShell 7** terminal in a local Orca workspace with PSReadLine, Node.js 22.15+ and the Orca CLI. Keep the Revive plugin enabled. The first prompt needs a running worker to check the live pane and your current settings.
 
 1. In **Revive → Setup**, check the profile path and choose **Install PowerShell 7 hook**. This adds one marked block to `$PROFILE.CurrentUserCurrentHost`. Revive leaves the execution policy unchanged and refuses signed or non-UTF-8 profiles.
-2. In Orca's Revive settings, enable **Auto restore** and set **Allowed programs** to the executables you trust, such as `npm`. Match the program name as typed, including an explicit `.exe` or `.cmd` suffix. Each explicit `config.toml` value takes precedence over the matching Orca setting.
+2. In Orca's Revive settings, list trusted executables under **Allowed programs**. Enable **Restore CLI commands** for ordinary programs and **Auto restore** for startup. Match the program name as typed, including an explicit `.exe` or `.cmd` suffix. Each explicit `config.toml` value takes precedence over the matching Orca setting.
 3. Open a **new** PowerShell 7 pane. Start a simple external program, for example `npm run dev`. Choose **Save now** while it runs or enable **Auto save**. Review **Next start** before closing Orca.
 4. On a new terminal-host generation, Orca must reopen the same workspace, tab and split. Revive checks the local host, branch, directory, current terminal and running sessions. An eligible program starts once in its saved folder. A surviving process or a new unrelated tab does not need a relaunch.
 
@@ -182,7 +198,7 @@ Use Windows Orca with Revive enabled, the local Orca CLI, Windows Node.js 22.15+
 
 1. Open **Revive → Setup → WSL2 startup**. Revive lists installed WSL2 distributions and checks one running guest, preferring the default. Select your distribution. A stopped guest stays stopped until you choose **Start and inspect**.
 2. Check **Connected**, the Linux UID and the profile path. Under **Guest shell**, select Bash, Zsh or Fish and choose **Install** for that shell. This adds a marked block to `.bashrc`, `.zshrc` or `.config/fish/config.fish`. If a Linux Revive hook already owns the profile, remove it with the guest CLI before switching. Repeat for other shells as needed. Choose **Update** if Revive or Windows Node.js moves.
-3. Enable **Auto restore** and set **Allowed programs** to specific trusted guest executables such as `npm`. A value explicitly set in `config.toml` overrides the corresponding Orca setting. Agent sessions also require agent recovery, fallback mode, an allowed launcher and an exact session ID.
+3. List trusted guest executables under **Allowed programs**. Enable **Restore CLI commands** for ordinary programs and **Auto restore** for startup. A value explicitly set in `config.toml` overrides the corresponding Orca setting. Agent sessions also require agent recovery, fallback mode, an allowed launcher and an exact session ID.
 4. Open a **new** WSL2 pane in Orca, run a simple external program such as `npm run dev` and select **Save now** while it runs. Optionally enable **Auto save**. After a terminal-host or guest restart, let Orca reopen the same workspace, tab and split in the same distribution. Leave the first prompt empty. Revive waits up to 12 seconds for the worker and checks the original working directory inside the guest before running the program.
 
 The hook runs inside the guest. Revive does not start a stopped distribution in the background or type a command into an existing prompt. It accepts a local Orca pane using a Windows drive mounted at `/mnt/<drive>`, a matching WSL UNC path or an Orca WSL host with verified distribution metadata. An unverified runtime, SSH, WSL1, missing terminal handle, changed branch or conflicting pane skips recovery. Bash uses the existing preexec integration when present. With a standalone Bash hook use Bash 5.1+ with history enabled and no competing DEBUG trap. Pipelines, redirections, command substitutions, aliases and shell functions are outside the supported command format.
@@ -212,7 +228,7 @@ node .\bin\orca-revive.mjs uninstall --wsl Ubuntu --shell bash
 
 ## PowerShell 7 manual input
 
-This experimental helper uses PSReadLine in the current session only. It leaves your profile untouched. Start in the saved working directory. From a trusted local checkout, load the generated function using an absolute path to the CLI.
+This experimental helper uses PSReadLine in the current session only. It leaves your profile untouched. Set `restore_commands = true` and list the trusted executable in `allowed_programs` in `config.toml`. Start in the saved working directory. From a trusted local checkout, load the generated function using an absolute path to the CLI.
 
 ```powershell
 $ReviveCli = 'C:\tools\orca-revive\bin\orca-revive.mjs'

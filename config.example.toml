@@ -9,6 +9,10 @@
 # Use Refresh WSL to check the connection and the last startup for that shell.
 # Automatic launch is limited to the first empty prompt in the same pane.
 auto_restore = false
+# Ordinary command replay stays off even for previously allowed programs.
+# Only enable it for trusted commands, arguments and project scripts.
+# Leave auto_restore off for manual recovery. Agent recovery is independent.
+restore_commands = false
 auto_save = false
 debounce_ms = 5000
 # Give Orca time to restore its own sessions before checking idle panes.
@@ -20,8 +24,8 @@ retention = 10
 # With auto_save enabled, the worker also checks for changes at this interval (minimum 1 second).
 interval_seconds = 900
 
-# Exact executable strings by default; [] denies all ordinary command launches.
-# Explicit "*" trusts every executable. Interpreters are not sandboxed.
+# Exact executable strings by default. [] blocks commands and agent resumes.
+# "*" allows any executable within enabled modes. Prefer explicit names.
 allowed_programs = []
 # Local absolute directories only. If a path cannot be checked, new capture waits.
 # Existing snapshots and spaces remain on disk. Review them before deleting.

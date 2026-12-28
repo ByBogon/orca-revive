@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Upgrade note.** Saved non-agent CLI commands now stay off until you enable **Restore CLI commands** (`restore_commands = true`). Existing allowlists, including `*`, do not opt you in. Exact agent recovery and snapshot capture keep their existing settings. The new Orca setting requires update approval.
+
 - Discover WSL2 distributions and their guest shells in Windows Setup. Start stopped guests explicitly and install, update or remove a single shell hook from the panel.
 - Show WSL2 connection checks and the last startup decision per hook. Windows `doctor` reports running guest counts and the most recent outcome. Shared summaries keep only check IDs and levels for these checks.
 - Add opt-in WSL2 startup recovery for Bash, Zsh and Fish through Windows Node.js. Match the saved distribution, Linux user, installed hook and Orca pane before launching a program.

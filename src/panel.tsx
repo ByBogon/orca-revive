@@ -1015,6 +1015,7 @@ function wslSetupCard(isBusy: boolean, status: ReviveStatusResult) {
             ) : null}
             <Text size="xs" muted>{!status.config.auto_restore ? 'Auto restore is off. Enable it in Revive settings.' :
               !status.config.allowed_programs.length ? 'Allow a trusted program in Revive settings.' :
+                !status.config.restore_commands ? 'CLI command replay is off. Agent recovery follows your agent settings.' :
                 'Save a running program in a new guest pane. Recovery waits for the same shell to reopen.'}</Text>
           </Stack>
         ) : null}
@@ -1841,7 +1842,7 @@ export default function Panel() {
             {status.install.support?.powerShellStartup ? (
               <Callout tone="neutral" title="PowerShell 7 startup">
                 <Text size="sm">{status.install.support.reason}</Text>
-                <Text size="xs">Install the hook, enable Auto restore and list allowed programs. Save a running command in a new PowerShell 7 pane before restarting Orca.</Text>
+                <Text size="xs">Install the hook, enable Auto restore and list trusted programs. Ordinary programs also require Restore CLI commands. Save from a new PowerShell 7 pane.</Text>
                 <Text size="xs">{status.install.shells[0]?.rcPath}</Text>
               </Callout>
             ) : null}
@@ -1910,6 +1911,13 @@ export default function Panel() {
                     { label: 'retention', value: status.config.retention }
                   ]}
                 />
+                <Text size="sm">{status.config.restore_commands ? 'CLI command replay is on' : 'CLI command replay is off'}</Text>
+                <Text size="xs" muted>{status.config.fileKeys?.includes('restore_commands')
+                  ? 'Set restore_commands in config.toml. This overrides the Orca setting.'
+                  : 'Change Restore CLI commands in Orca Settings → Revive. Agent recovery is separate.'}</Text>
+                {status.config.restore_commands ? (
+                  <Text size="xs">Saved commands can run project scripts and change files. Allow only trusted executables.</Text>
+                ) : null}
                 <Text size="sm">Capture exclusions</Text>
                 <Text size="xs">{`${status.config.excludedRootCount ?? 0} roots · ${status.config.excludedPaneCount ?? 0} excluded · ${status.config.unknownPaneCount ?? 0} unverified`}</Text>
                 <Text size="xs" muted>Set exclude_roots in your own config.toml. Old snapshots remain on disk. Review them in History before deleting.</Text>

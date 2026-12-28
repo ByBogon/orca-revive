@@ -10,6 +10,15 @@ import {
   parseConfigToml
 } from './toml'
 
+test('existing allowlists and auto restore never opt a user into CLI command replay', () => {
+  const old = parseConfigToml('auto_restore = true\nallowed_programs = ["*"]\n')
+  assert.equal(old.restore_commands, false)
+  assert.equal(DEFAULT_CONFIG.restore_commands, false)
+  assert.equal(parseConfigToml('restore_commands = true').restore_commands, true)
+  assert.equal(parseConfigToml(formatConfigToml({ ...old, restore_commands: true })).restore_commands, true)
+  assert.throws(() => parseConfigToml('restore_commands = "true"'), /must be a boolean/)
+})
+
 test('parses valid config with extra args and agent launchers', () => {
   const raw = `
 auto_restore = true

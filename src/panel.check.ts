@@ -10,6 +10,7 @@ const BASE_CONFIG = {
   auto_save: true,
   interval_seconds: 900,
   auto_restore: true,
+  restore_commands: true,
   resume_agents: true,
   agent_restore_mode: 'fallback',
   match_program_basename: true,
@@ -103,7 +104,7 @@ export default defineCheck({
           snapshots: [],
           panes: [],
           recovery: { pending: null, acknowledgedCount: 0 },
-          config: { ...BASE_CONFIG, exists: false, source: 'defaults', auto_save: false, auto_restore: false, allowed_programs: [] },
+          config: { ...BASE_CONFIG, exists: false, source: 'defaults', auto_save: false, auto_restore: false, restore_commands: false, allowed_programs: [] },
           install: {
             binPath: null,
             shells: BASE_INSTALL.shells.map((s) => ({ ...s, state: 'missing' }))
@@ -260,7 +261,7 @@ export default defineCheck({
           snapshotWarning: 'Latest snapshot is damaged. Automatic actions are paused.',
           recovery: { pending: null, acknowledgedCount: 0 },
           config: {
-            ...BASE_CONFIG, auto_restore: false, allowed_programs: [],
+            ...BASE_CONFIG, auto_restore: false, restore_commands: false, allowed_programs: [],
             fileKeys: ['auto_restore', 'allowed_programs'], settingsKeys: ['auto_save']
           },
           install: {

@@ -89,7 +89,7 @@ function mergeConfigWithSettings(
   const settingsKeys: string[] = []
   // Explicit false, [] and numeric defaults are deliberate choices too.
   for (const [key, setting] of [
-    ['auto_save', 'autoSave'], ['auto_restore', 'autoRestore'],
+    ['auto_save', 'autoSave'], ['auto_restore', 'autoRestore'], ['restore_commands', 'restoreCommands'],
     ['resume_agents', 'resumeAgents'], ['match_program_basename', 'matchProgramBasename']
   ] as const) {
     const value = settings[setting]
@@ -488,6 +488,7 @@ function fixtureConfig(fixture: CheckFixture): ReviveConfig {
     ...DEFAULT_CONFIG,
     auto_save: fixture.status.config.auto_save,
     auto_restore: fixture.status.config.auto_restore,
+    restore_commands: fixture.status.config.restore_commands === true,
     resume_agents: fixture.status.config.resume_agents,
     agent_restore_mode: fixture.status.config.agent_restore_mode ?? 'fallback',
     match_program_basename: fixture.status.config.match_program_basename,

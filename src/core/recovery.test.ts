@@ -16,7 +16,7 @@ import type { DetectedLiveProcess, ReviveConfig, ReviveSnapshot, RuntimeStateSna
 
 isolateTestHome()
 
-const config: ReviveConfig = { ...DEFAULT_CONFIG, allowed_programs: ['npm', 'codex'], auto_restore: true }
+const config: ReviveConfig = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm', 'codex'], auto_restore: true }
 const ws = { hostId: 'local', worktreeId: 'app', worktreePath: '/app' }
 const server: SavedPaneRecord = {
   ...ws, handle: 'server', ptyId: 'pty-A', cwd: '/app/api', paneIndex: 0, capturedAt: new Date(0).toISOString(),
@@ -52,6 +52,38 @@ function runtime(overrides: Partial<RuntimeStateSnapshot> = {}): RuntimeStateSna
     terminals: [server, agent, other], visualLayouts: [], observedAgents: [], historySessions: [], ...overrides
   }
 }
+
+test('CLI replay is opt-in for all restore modes, even with a wildcard and explicit pane selection', async () => {
+  const paths = resolvePaths()
+  const disabled = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['*'] }
+  const saved = snapshot(server, agent)
+  saveSnapshot(paths, saved, 10)
+  for (const mode of ['rehydrate', 'restore', 'recreate'] as const) {
+    const params = { paths, config: disabled, runtime: runtime(), snapshot: saved, mode }
+    const preview = previewRestore(params)
+    assert.equal(preview.rows[0].decision, 'not_allowed')
+    assert.match(preview.rows[0].reason, /Restore CLI commands/)
+    assert.equal(preview.rows[0].command, undefined)
+    assert.equal(preview.rows[1].decision, 'will_resume_agent')
+    const res = await runRestore({ ...params, executor: noDispatch, paneKeys: ['app::server'] })
+    assert.equal(res.executed, 0)
+  }
+  const hook = { paths, config: disabled, runtime: runtime(), runtimeId: 'boot', queued: true, ...server }
+  assert.equal(handleHookRehydrate(hook), null)
+  assert.equal(loadJournal(paths).claims.boot, undefined)
+  assert.equal(handleHookRehydrate({ ...hook, config: { ...disabled, restore_commands: true } }), 'npm run dev')
+})
+
+test('copied layouts cannot run ordinary commands when command replay is off', () => {
+  const paths = resolvePaths()
+  const base = runtime()
+  const target = { ...base.workspaces[0], id: 'feature', path: '/feature', name: 'feature' }
+  const plan = planClone({ paths, targetWorktreeId: target.id, sourceWorkspace: snapshot(server).workspaces[0],
+    config: { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }, runtime: { ...base, workspaces: [...base.workspaces, target] } })
+  const note = plan.rows[0].notes.join('\n')
+  assert.match(note, /Restore CLI commands/)
+  assert.ok(!note.includes('npm run dev'))
+})
 
 test('command identity respects complete arguments, worktree, directory, shell syntax and quoted words', () => {
   const key = launchClaim(server)

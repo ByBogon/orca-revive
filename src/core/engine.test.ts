@@ -264,6 +264,7 @@ test('snapshot retention, operation lock, recovery journal blocking, and acknowl
     const cfg: ReviveConfig = {
       ...DEFAULT_CONFIG,
       retention: 2,
+      restore_commands: true,
       allowed_programs: ['claude', 'ssh'],
       debounce_ms: 0
     }
@@ -451,6 +452,7 @@ test('ptyId-first matching survives daemon handle rotation, guards duplicate age
     const cfg: ReviveConfig = {
       ...DEFAULT_CONFIG,
       auto_restore: true,
+      restore_commands: true,
       allowed_programs: ['claude', 'ssh', 'badcmd']
     }
     const beforeCrash = makeRuntime({
@@ -844,6 +846,7 @@ test('performSave reads daemonGenerationId claims, GCs stale panes and journal h
       ...DEFAULT_CONFIG,
       auto_save: true,
       auto_restore: true,
+      restore_commands: true,
       allowed_programs: ['claude', 'ssh']
     }
     const before = makeRuntime({
@@ -1266,7 +1269,7 @@ for (const operation of ['clone', 'space open'] as const) {
     const { root, paths } = tempPaths()
     try {
       const runtime = runtimeWithDevServer()
-      const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+      const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
       const common = { paths, runtime, config, name: 'demo' }
       if (operation === 'space open') await performSaveSpace(common)
       const pending = beginMutation(paths, 'rehydrate', 'rt-1', [
@@ -1301,7 +1304,7 @@ test('clone maps a source subfolder into the destination worktree', async () => 
   const { root, paths } = tempPaths()
   try {
     const runtime = runtimeWithDevServer()
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const commands: string[] = []
     const result = await performApplyClone({
       paths, config, runtime,
@@ -1363,7 +1366,7 @@ test('clone does not split the source terminal when the agent is already running
 test('acknowledgement cannot erase evidence while a restore still holds the operation lock', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     await performSave({ paths, config, runtime: runtimeWithDevServer(), trigger: 'manual' })
     savePaneHookRecord(paths, {
       handle: 'term_1', state: 'idle', cwd: '/ws/main', updatedAt: new Date().toISOString()
@@ -1396,7 +1399,7 @@ test('acknowledgement cannot erase evidence while a restore still holds the oper
 test('a successful pane is never sent twice after acknowledging a partial restore in the same boot', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
     const before = runtimeWithDevServer()
     const first = before.liveProcesses![0]
     before.liveProcesses!.push({ ...first, handle: 'term_2', cwd: '/ws/main/ui', tty: 'ttys002', shellPid: 200, shellPgid: 200, tpgid: 201 })
@@ -1455,7 +1458,7 @@ test('a completed cached Claude session does not replace a new foreground Codex 
 })
 
 test('automatic rehydration skips explicitly disconnected and read-only terminals', () => {
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
   const snapshot = buildSnapshotFromInputs({ runtime: runtimeWithDevServer(), config, trigger: 'manual' })
   const runtime = makeRuntime({ observedAgents: [], liveProcesses: [] })
   runtime.terminals[0].connected = false
@@ -1505,7 +1508,7 @@ test('indirect live agents with no exact ID cannot persist prompts or replay a w
   current.executable = 'env'
   current.argv = ['env', 'FOO=1', 'codex', 'private fixture prompt']
   current.command = 'env FOO=1 codex "private fixture prompt"'
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['*'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['*'] }
   const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   assert.equal(JSON.stringify(snapshot).includes('private fixture prompt'), false)
   const preview = previewRestore({ snapshot, config, runtime: makeRuntime({ observedAgents: [] }) })
@@ -1532,7 +1535,7 @@ test('agent capture keeps provider and ID from the same current invocation', () 
 test('the hook cannot claim a pane while another operation owns the journal', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
     await performSave({ paths, config, runtime: runtimeWithDevServer(), trigger: 'manual' })
     const hook = { paths, config, runtime: makeRuntime(), handle: 'term_1', ptyId: 'pty-1', runtimeId: 'boot-hook', cwd: '/ws/main' }
     const result = await withOperationLock(paths, 'other-restore', () => handleHookRehydrate(hook))
@@ -1548,7 +1551,7 @@ test('the hook cannot claim a pane while another operation owns the journal', as
 test('a successful send is durable before the next send and acknowledgement does not rearm failed panes', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
     const before = runtimeWithDevServer()
     before.liveProcesses!.push({ ...before.liveProcesses![0], handle: 'term_2', cwd: '/ws/main/ui' })
     await performSave({ paths, config, runtime: before, trigger: 'manual' })
@@ -1589,7 +1592,7 @@ for (const operation of ['clone', 'space open'] as const) {
     const { root, paths } = tempPaths()
     try {
       const runtime = runtimeWithDevServer()
-      const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+      const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
       const common = { paths, runtime, config, name: 'demo', newWorktreeName: 'branch' }
       if (operation === 'space open') await performSaveSpace(common)
       const steps: string[] = []
@@ -1623,7 +1626,7 @@ test('an uncertain workspace.create result leaves a pending target and does not 
   const { root, paths } = tempPaths()
   try {
     const runtime = runtimeWithDevServer()
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const calls: string[] = []
     const executor: RestoreExecutor = {
       async createWorkspace() { calls.push('create'); throw new Error('lost reply') },
@@ -1651,7 +1654,7 @@ test('clone maps path boundaries, quotes target directories and never replays ou
     try {
       const runtime = runtimeWithDevServer()
       runtime.liveProcesses![0].cwd = cwd
-      const options = { paths, runtime, config: { ...DEFAULT_CONFIG, allowed_programs: ['npm'] },
+      const options = { paths, runtime, config: { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] },
         targetWorktreeId: runtime.workspaces[1].id }
       const plan = performPlanClone(options)
       const commands: Array<string | undefined> = []
@@ -1711,7 +1714,7 @@ test('preview and execution respect scoped keys including an empty selection and
   try {
     const before = runtimeWithDevServer()
     before.liveProcesses!.push({ ...before.liveProcesses![0], handle: 'term_2' })
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const saved = await performSave({ paths, config, runtime: before, trigger: 'manual' })
     if (!saved.ok) throw new Error('save failed')
     const calls: string[] = []
@@ -1830,7 +1833,7 @@ test('Codex lookup caches only within a capture and filters by exact cwd and eac
 test('acknowledged interruption never auto-runs the same snapshot in a later daemon generation', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
     const saved = await performSave({ paths, config, runtime: runtimeWithDevServer(), trigger: 'manual' })
     if (!saved.ok) throw new Error('save failed')
     const runtime = makeRuntime({ daemonGenerationId: 'restarted', observedAgents: [] })
@@ -1865,7 +1868,7 @@ test('acknowledged interruption never auto-runs the same snapshot in a later dae
 test('a reused handle cannot match a different workspace or override a different persistent pty', () => {
   const runtime = runtimeWithDevServer()
   runtime.terminals[0].ptyId = 'saved-pty'
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   for (const changes of [{ worktreeId: runtime.workspaces[1].id }, { ptyId: 'different-pty' }]) {
     const terminal = { ...runtime.terminals[0], ...changes }
@@ -1890,7 +1893,7 @@ test('an old session cannot attach to a newer foreground agent without its own e
 })
 
 test('stale launch hooks do not hide active agents, current IDs or ordinary commands', () => {
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['*'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['*'] }
   const hook: PaneHookRecord = {
     handle: 'term_1', state: 'running', cwd: '/ws/main/old', agent: 'claude',
     executable: 'claude', argv: ['claude'], command: 'claude', sessionId: 'old-session-1',
@@ -1916,7 +1919,7 @@ test('stale launch hooks do not hide active agents, current IDs or ordinary comm
 
 test('legacy indirect launches are scrubbed on startup retention and never replayed as ordinary commands', () => {
   const runtime = runtimeWithDevServer()
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['*'] }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['*'] }
   const previousSnapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   const pane = previousSnapshot.workspaces[0].panes[0]
   pane.executable = 'env'
@@ -1934,7 +1937,7 @@ test('a stale copy plan cannot start a changed command or create a destination',
   const { root, paths } = tempPaths()
   try {
     const runtime = runtimeWithDevServer()
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const options = { paths, runtime, config, newWorktreeName: 'other-branch' }
     const plan = performPlanClone(options)
     assert.ok(plan.planId)
@@ -1986,7 +1989,7 @@ test('a refused resume during a copy uses a fresh shell as the split parent', as
 test('preview accounts for the actual idle shell folder and still respects active agent signals', () => {
   const before = runtimeWithDevServer()
   before.liveProcesses![0].cwd = '/ws/main'
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const snapshot = buildSnapshotFromInputs({ runtime: before, config, trigger: 'manual' })
   const runtime = makeRuntime({ observedAgents: [] })
   const hookRecords = new Map<string, PaneHookRecord>([
@@ -2046,7 +2049,7 @@ test('handle rotation does not duplicate a completed clone, but changing the spl
 
 test('legacy snapshots with an option in place of an exact session ID never request an agent resume', () => {
   const runtime = makeRuntime()
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['*'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['*'] }
   const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   snapshot.workspaces[0].panes[0].agent!.sessionId = '--last'
   const row = previewRestore({ snapshot, config, runtime, mode: 'restore' }).rows[0]
@@ -2058,7 +2061,7 @@ test('legacy snapshots with an option in place of an exact session ID never requ
 test('shell chains scrub agent launches while quoted shell operators stay ordinary arguments', () => {
   const { paths, root } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['*'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['*'] }
     const runtime = runtimeWithDevServer()
     const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
     const pane = snapshot.workspaces[0].panes[0]
@@ -2123,7 +2126,7 @@ test('one rehydration cannot put two saved commands in the same live terminal', 
     runtime.terminals[0].ptyId = 'persistent-A'
     const first = runtime.liveProcesses![0]
     runtime.liveProcesses!.push({ ...first, handle: 'term_2', command: 'npm run watch', argv: ['npm', 'run', 'watch'] })
-    const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, auto_restore: true, restore_commands: true, allowed_programs: ['npm'] }
     const saved = await performSave({ paths, runtime, config, trigger: 'manual' })
     assert.ok(saved.ok && saved.snapshot.summary.commandPaneCount === 2)
     const sent: string[] = []
@@ -2203,7 +2206,7 @@ test('clone notices when the same source now has a different allowed launch plan
     assert.ok(applied.ok)
     assert.deepEqual(commands, ['empty', 'empty'])
     assert.equal(performPlanClone(base).rows[0].action, 'unchanged')
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const plan = performPlanClone({ ...base, config })
     assert.ok(plan.rows[0].action !== 'unchanged' || plan.warnings.length > 0,
       JSON.stringify(plan.rows[0]))
@@ -2247,7 +2250,7 @@ test('acknowledged agent failure cannot be rearmed by a timer retaining the same
 test('early stop reports every eligible pane including the one not attempted', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const runtime = runtimeWithDevServer()
     runtime.liveProcesses!.push({ ...runtime.liveProcesses![0], handle: 'term_2', cwd: '/ws/main/ui' })
     await performSave({ paths, config, runtime, trigger: 'manual' })
@@ -2273,7 +2276,7 @@ test('early stop reports every eligible pane including the one not attempted', a
 test('a removed workspace cannot be offered as an executable restore destination', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const saved = await performSave({ paths, runtime: runtimeWithDevServer(), config, trigger: 'manual' })
     if (!saved.ok) throw new Error('Unexpected lock')
     const newRuntime = makeRuntime({ observedAgents: [], terminals: [] })
@@ -2300,7 +2303,7 @@ test('a reused handle cannot displace a stronger PTY match by appearing first or
   const runtime = runtimeWithDevServer()
   runtime.terminals[1].ptyId = 'persistent-2'
   runtime.liveProcesses!.push({ ...runtime.liveProcesses![0], handle: 'term_2', command: 'npm run watch' })
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   const next = makeRuntime({
     observedAgents: [], terminals: [{ ...runtime.terminals[1], handle: 'term_1' }]
@@ -2408,7 +2411,7 @@ test('hooks defer duplicate sessions and the worker claims exactly one launch af
 
 test('saved workspace filters respect field prefixes and ambiguous terminal matches are blocked', () => {
   const runtime = runtimeWithDevServer()
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const snapshot = buildSnapshotFromInputs({ runtime, config, trigger: 'manual' })
   const pane = snapshot.workspaces[0].panes[0]
   pane.leafId = 'reused-leaf'
@@ -2461,7 +2464,7 @@ test('changed clone launches are opt-in and only the selected pane opens a fresh
       async createTerminal({ command }) { commands.push(command); return { terminalId: 'dest-' + commands.length } }
     }
     const common = { paths, runtime, executor, targetWorktreeId: runtime.workspaces[1].id }
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const selected = { ...common, config, paneHandles: ['term_1'] }
     await assert.rejects(() => performApplyClone(selected), /changed|previous/i)
     await performApplyClone({ ...common, config: DEFAULT_CONFIG })
@@ -2538,7 +2541,7 @@ test('opening two panes containing one agent session schedules only one resume a
 test('a damaged or missing latest record never quietly substitutes an older snapshot for automation', async () => {
   const { root, paths } = tempPaths()
   try {
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'], auto_restore: true, auto_save: true }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'], auto_restore: true, auto_save: true }
     const runtime = runtimeWithDevServer()
     const base = { paths, config, runtime }
     const first = await performSave({ ...base, trigger: 'manual', nowMs: 1000 })
@@ -2620,7 +2623,7 @@ test('diff ignores volatile identity and focus but detects commands, new panes a
 
 test('a previous pane cannot be inherited by both its old handle and its new PTY owner', () => {
   const runtime = runtimeWithDevServer()
-  const config = { ...DEFAULT_CONFIG, auto_restore: true, auto_save: true, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, auto_restore: true, auto_save: true, restore_commands: true, allowed_programs: ['npm'] }
   runtime.terminals[0].ptyId = 'persistent'
   const previousSnapshot = buildSnapshotFromInputs({ config, runtime, trigger: 'manual' })
   const idle = makeRuntime({ observedAgents: [] })
@@ -2733,7 +2736,7 @@ test('a new worktree can be addressed by its assigned ID without duplicating tab
   const { root, paths } = tempPaths()
   try {
     const runtime = runtimeWithDevServer()
-    const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+    const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
     const base = { paths, config, runtime }
     const calls: string[] = []
     const newWorktreeName = 'feature-copy'

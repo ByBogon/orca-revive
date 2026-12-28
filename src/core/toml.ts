@@ -11,6 +11,7 @@ export class ConfigValidationError extends Error {
 
 export const DEFAULT_CONFIG: ReviveConfig = {
   auto_restore: false,
+  restore_commands: false,
   auto_save: false,
   debounce_ms: 5000,
   settle_ms: 2500,
@@ -28,6 +29,7 @@ export const DEFAULT_CONFIG: ReviveConfig = {
 
 const KNOWN_TOP_KEYS = new Set([
   'auto_restore',
+  'restore_commands',
   'auto_save',
   'debounce_ms',
   'settle_ms',
@@ -432,7 +434,8 @@ function parseConfigDocument(source: string) {
         throw new ConfigValidationError(`Line ${lineIdx + 1}: duplicate key "${key}"`)
       }
       seenRootKeys.add(key)
-      if (key === 'auto_restore' || key === 'auto_save' || key === 'match_program_basename' || key === 'resume_agents') {
+      if (key === 'auto_restore' || key === 'restore_commands' || key === 'auto_save' ||
+          key === 'match_program_basename' || key === 'resume_agents') {
         if (typeof value !== 'boolean') {
           throw new ConfigValidationError(`Line ${lineIdx + 1}: "${key}" must be a boolean`)
         }
@@ -533,6 +536,7 @@ function escapeTomlString(value: string): string {
 export function formatConfigToml(config: ReviveConfig): string {
   const lines: string[] = [
     `auto_restore = ${config.auto_restore}`,
+    `restore_commands = ${config.restore_commands}`,
     `auto_save = ${config.auto_save}`,
     `debounce_ms = ${config.debounce_ms}`,
     `settle_ms = ${config.settle_ms}`,

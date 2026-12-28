@@ -85,6 +85,7 @@ function buildCommandForPane(
       idle: 'idle shell', invalid_session: 'agent session ID unavailable or invalid',
       invalid_profile: 'agent profile directory is missing or not absolute',
       managed: 'agent recovery is managed by Orca', agents_disabled: 'resume_agents is false',
+      commands_disabled: 'Restore CLI commands is off (restore_commands).',
       raw_agent: 'agent session ID unavailable (refusing raw launch replay)',
       not_allowed: `"${name}" is not in allowed_programs`,
       unsafe_input: 'command contains control characters or newlines', allowed: ''

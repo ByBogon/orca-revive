@@ -192,6 +192,7 @@ Commands:
                                           Preview restore decisions without mutating terminals
   restore [--snapshot <id|file>] [--rehydrate | --recreate] [--worktree <sel>] [--pane <handle>...] [--dry-run] [--yes]
                                           Relaunch idle panes and/or rebuild missing tabs/panes
+                                          Non-agent commands require restore_commands = true and an allowlist entry.
   list                                    List retained snapshots
   diff [from-id] [to-id]                  Compare the last two snapshots or specific retained IDs
   pin|unpin <snapshot-id>                 Keep a snapshot outside normal retention
@@ -319,6 +320,7 @@ function printStatusHuman(status: ReviveStatusResult): void {
   process.stdout.write(
     `\nConfig: ${status.config.path} (${status.config.exists ? 'present' : 'defaults'})\n` +
       `  auto_save=${status.config.auto_save} auto_restore=${status.config.auto_restore} ` +
+      `restore_commands=${status.config.restore_commands} ` +
       `resume_agents=${status.config.resume_agents} agent_restore_mode=${status.config.agent_restore_mode} retention=${status.config.retention}\n` +
       `  allowed_programs=${status.config.allowed_programs.length > 0 ? status.config.allowed_programs.join(', ') : 'none'}\n`
   )

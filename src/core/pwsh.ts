@@ -70,6 +70,7 @@ export function powerShellLaunch(pane: SavedPaneRecord, config: ReviveConfig): P
 // Only an explicitly selected, simple argv in the current directory. Never eval
 // saved shell text or queue an agent, expansion, shell chain or acknowledged retry.
 export function powerShellInput(pane: SavedPaneRecord, config: ReviveConfig, cwd: string): string {
+  if (config.restore_commands !== true) throw new Error('CLI command replay is off. Review restore_commands in config.toml.')
   const { argv, executable, command } = pane
   if (capturePolicy(pane.worktreePath, pane.cwd, config.exclude_roots) !== 'allow') {
     throw new Error('Cannot prepare input for an excluded or unverified folder.')

@@ -228,6 +228,11 @@ try {
   await activate(host)
   await shell('disabled')
   settings.autoRestore = true
+  await shell('commands-disabled')
+  assert.equal(existsSync(marker), false)
+  assert.deepEqual(loadJournal(paths).claims, {})
+  assert.equal((await handlers.get('revive.status')()).readiness.rows[0].reasonCode, 'commands_disabled')
+  settings.restoreCommands = true
   settings.allowedPrograms = 'other'
   await shell('denied')
   settings.allowedPrograms = 'node'

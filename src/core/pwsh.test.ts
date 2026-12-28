@@ -28,11 +28,12 @@ test('startup rebuilds argument arrays, refuses raw agent text and preserves lit
 
 test('PowerShell input is a selected single program with literal arguments, never a command chain', async () => {
   const { powerShellInput } = await import('./pwsh')
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const cwd = process.env.HOME!
   const pane = { handle: 'a', worktreeId: 'w', worktreePath: cwd, cwd, paneIndex: 0, capturedAt: 'now',
     isIdleShell: false, executable: 'npm', command: 'npm run "a b" "can\'t" ""', argv: ['npm','run','a b',"can't",''] }
   assert.equal(powerShellInput(pane, config, cwd), "& 'npm' 'run' 'a b' 'can''t' ''")
+  assert.throws(() => powerShellInput(pane, { ...DEFAULT_CONFIG, allowed_programs: ['*'] }, cwd), /restore_commands/)
   for (const override of [{ cwd: '/' }, { command: 'npm run one && npm run two' }, { argv: ['sh', '-c', 'anything'] },
     { autoRestoreBlocked: true }, { argv: ['npm', 'one\ntwo'] }]) {
     assert.throws(() => powerShellInput({ ...pane, ...override }, config, cwd))
@@ -42,7 +43,7 @@ test('PowerShell input is a selected single program with literal arguments, neve
 
 test('PowerShell input accepts alternate folder spellings only for the same directory', async () => {
   const { powerShellInput } = await import('./pwsh')
-  const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
+  const config = { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] }
   const root = process.env.HOME!
   const cwd = join(root, '작업 폴더')
   mkdirSync(cwd)

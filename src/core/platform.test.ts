@@ -23,7 +23,7 @@ test('a remote destination never receives a local shell command', () => {
   const pane = { ...ws, handle: 'term', cwd: '/src', capturedAt: 'now', paneIndex: 0,
     isIdleShell: false, executable: 'npm', command: 'npm run start', argv: ['npm','run','start'] }
   const { rows } = previewRestore({
-    mode: 'restore', config: { ...DEFAULT_CONFIG, allowed_programs: ['npm'] },
+    mode: 'restore', config: { ...DEFAULT_CONFIG, restore_commands: true, allowed_programs: ['npm'] },
     snapshot: { schemaVersion: 1, id: 'a', createdAtMs: 1, createdAt: 'now', runtimeId: 'r', trigger: 'manual',
       workspaces: [{ ...ws, name: 'a', branch: null, panes: [pane] }],
       summary: { workspaceCount: 1, paneCount: 1, agentPaneCount: 0, commandPaneCount: 1 } },

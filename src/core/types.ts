@@ -27,6 +27,7 @@ export type AgentLauncherRule = {
 export type ReviveConfig = {
   exclude_roots: string[]
   auto_restore: boolean
+  restore_commands: boolean
   auto_save: boolean
   debounce_ms: number
   settle_ms: number
@@ -415,6 +416,7 @@ export type ReviveConfigSummary = {
   auto_save: boolean
   interval_seconds?: number
   auto_restore: boolean
+  restore_commands: boolean
   resume_agents: boolean
   agent_restore_mode?: AgentRestoreMode
   match_program_basename: boolean
@@ -437,7 +439,7 @@ export type LiveWorkspaceSummary = {
 
 export type ReadinessState = 'candidate' | 'manual' | 'managed' | 'blocked'
 export type PolicyReason = 'allowed' | 'idle' | 'invalid_session' | 'invalid_profile' | 'managed' |
-  'agents_disabled' | 'not_allowed' | 'raw_agent' | 'unsafe_input'
+  'agents_disabled' | 'commands_disabled' | 'not_allowed' | 'raw_agent' | 'unsafe_input'
 export type ReadinessReason = PolicyReason | 'config' | 'pending' | 'unsupported' | 'missing' | 'host_changed' |
   'path_changed' | 'unknown' | 'branch_changed' | 'new_tab' | 'selected' | 'manual_agent' | 'auto_off' |
   'acknowledged' | 'duplicate' | 'destination_unavailable'

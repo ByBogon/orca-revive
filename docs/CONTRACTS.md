@@ -60,6 +60,9 @@ A cached or completed agent must agree with the current provider, session select
 
 ## Preview and execution
 
+- `restore_commands` (Orca `restoreCommands`) is a boolean that defaults to `false`, including for older configuration files. Only explicit `true` permits ordinary commands to proceed to allowlist and destination checks. Command capture, snapshot history and exact agent recovery remain independent.
+- Status exposes `config.restore_commands`. The next-start report uses `commands_disabled` for a blocked ordinary command. An explicit pane selection, a stage or a confirmed preview cannot override a disabled policy. Windows uses the worker's effective setting before issuing a startup proof.
+
 - A panel row key is `<worktreeId>::<saved-handle>`. Treat it as opaque because worktree IDs themselves can contain `::`.
 - `revive.status({ snapshotId })` returns the selected snapshot as `latest` and its decisions in `panes`. The first 20 summaries are in `snapshots`. Request `revive.snapshots.page({ cursor: nextCursor })` until `nextCursor` is null. A removed cursor requires a refresh. The selected snapshot may lie outside this page. The worker assigns `statusSequence` before asynchronous host calls so the panel can reject older replies and pushes. With no selector the latest valid snapshot is displayed. CLI `list --json` still returns all valid entries.
 - Status and preview rows can carry `autoRestoreBlocked: true` after an acknowledged interruption. The panel leaves those rows unselected initially. Manual recovery still checks the allowlist and the live destination.

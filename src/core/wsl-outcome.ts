@@ -13,6 +13,7 @@ const messages = {
   wrong_pane: 'The saved workspace, tab or split did not match. Reopen the original pane.',
   same_boot: 'Neither the terminal host nor this guest restarted. No recovery was needed.',
   disabled: 'Auto restore is off. Check Revive settings and config.toml.',
+  commands_disabled: 'Restore CLI commands is off. Only enable it for trusted commands.',
   denied: 'The program is outside Allowed programs. Review the allowlist.',
   agent_mode: 'Agent fallback is disabled or managed by Orca. Check agent recovery settings.',
   invalid_config: 'Revive could not read the configuration. Run diagnostics.',

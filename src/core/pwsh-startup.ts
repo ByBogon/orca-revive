@@ -166,6 +166,7 @@ export function claimStartup(
     if (snapshot.runtimeId === request.bootId && !pane.retainedFromPrevious && guest?.boot === pane.wsl?.boot) return skip('same_boot')
     if (pane.autoRestoreBlocked) return skip('acknowledged')
     const policy = evaluatePolicy(pane, config)
+    if (policy.reasonCode === 'commands_disabled') return skip('commands_disabled')
     if (policy.reasonCode === 'not_allowed') return skip('denied')
     if (pane.agent && (!config.resume_agents || config.agent_restore_mode !== 'fallback')) return skip('agent_mode')
     if (!policy.allowed) return skip(policy.reasonCode === 'idle' ? 'no_command' : 'unsafe')

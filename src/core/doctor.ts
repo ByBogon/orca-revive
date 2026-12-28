@@ -88,7 +88,8 @@ export async function runDiagnostics(paths: RevivePaths, options: {
     const { config } = loaded
     const scope = options.effective ? 'Plugin' : 'CLI'
     const summary = scope + ' settings. Auto-save ' + (config.auto_save ? 'on' : 'off') +
-      ', auto-restore ' + (config.auto_restore ? 'on' : 'off') + ', ' + config.allowed_programs.length + ' allowed programs.'
+      ', auto-restore ' + (config.auto_restore ? 'on' : 'off') +
+      ', CLI command replay ' + (config.restore_commands ? 'on' : 'off') + ', ' + config.allowed_programs.length + ' allowed programs.'
     if (config.auto_restore && !config.allowed_programs.length) {
       add('config', 'warning', summary, 'No program can relaunch. Review allowed_programs before enabling automatic restoration.')
     } else add('config', 'ok', summary)

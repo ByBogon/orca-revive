@@ -69,6 +69,7 @@ function sampleStatus(overrides: Partial<ReviveStatusResult> = {}): ReviveStatus
       source: 'file',
       auto_save: true,
       auto_restore: false,
+      restore_commands: true,
       resume_agents: true,
       match_program_basename: true,
       retention: 10,
@@ -665,6 +666,19 @@ test('Setup runs local diagnostics on demand and displays remediation separately
   await view.press({ text: 'Run diagnostics' })
   assert.equal(count, 1)
   assert.ok(view.find({ text: /Check the recovery record/ }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('Setup explains the separate CLI replay switch and config overrides', async () => {
+  const status = sampleStatus()
+  status.config.auto_restore = true
+  status.config.restore_commands = false
+  status.config.fileKeys = ['restore_commands']
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'setup')
+  assert.ok(view.find({ text: /CLI command replay is off/ }))
+  assert.ok(view.find({ text: /restore_commands in config.toml/ }))
   assert.deepEqual(view.errors, [])
 })
 

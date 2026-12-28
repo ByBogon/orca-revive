@@ -56,6 +56,7 @@ try {
   const { config } = result('status')
   assert.equal(config.auto_save, false)
   assert.equal(config.auto_restore, false)
+  assert.equal(config.restore_commands, false)
   const unsupported = spawnSync(process.execPath, [cli, 'install', '--yes'], {
     cwd: root, env: { ...env, SHELL: 'pwsh' }, encoding: 'utf8'
   })
@@ -77,12 +78,23 @@ try {
   assert.equal(result('status').latest.pinned, true)
   assert.equal(result('delete', 'second', '--dry-run').pinned, true)
   assert.equal(result('unpin', 'second').pinned, false)
-  const { rows } = result('preview', '--snapshot', 'second', '--pane', 'term_1')
+  const preview = () => result('preview', '--snapshot', 'second', '--pane', 'term_1')
+  const disabled = preview().rows[0]
+  assert.equal(disabled.decision, 'not_allowed')
+  assert.equal(disabled.command, undefined)
+  if (process.platform !== 'win32') assert.match(disabled.reason, /Restore CLI commands/)
+  assert.deepEqual(result('status').config.allowed_programs, ['npm'])
+  const inputArgs = [cli, 'pwsh-input', '--snapshot', 'second', '--pane', 'term_1']
+  const blocked = spawnSync(process.execPath, inputArgs, { cwd: worktreePath, env, encoding: 'utf8', timeout: 20000 })
+  assert.equal(blocked.status, 1)
+  assert.equal(blocked.stdout, '')
+  assert.match(blocked.stderr, /restore_commands/)
+  writeFileSync(join(env.ORCA_REVIVE_CONFIG_DIR, 'config.toml'), 'restore_commands = true\nallowed_programs = ["npm"]\n')
+  assert.equal(result('status').config.restore_commands, true)
+  const { rows } = preview()
   assert.equal(rows.length, 1)
   assert.equal(rows[0].cwd, worktreePath)
   assert.equal(rows[0].decision, 'not_allowed')
-  assert.deepEqual(result('status').config.allowed_programs, ['npm'])
-  const inputArgs = [cli, 'pwsh-input', '--snapshot', 'second', '--pane', 'term_1']
   const outside = spawnSync(process.execPath, inputArgs, { cwd: root, env, encoding: 'utf8', timeout: 20000 })
   assert.equal(outside.status, 1)
   assert.equal(outside.stdout, '')

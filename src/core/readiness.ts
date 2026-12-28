@@ -28,6 +28,8 @@ function policyReason(pane: SavedPaneRecord, config: ReviveConfig): PolicyReason
     if (pane.isIdleShell || !pane.command || !pane.executable) return 'idle'
     if (isRecognizedAgentExecutable(pane.executable, config.agent_launchers) ||
         agentCommand(pane.command, pane.argv, config.agent_launchers)) return 'raw_agent'
+    // Even legacy wildcard allowlists do not grant permission to replay shell text.
+    if (config.restore_commands !== true) return 'commands_disabled'
     if (!isProgramAllowed(pane.executable, config)) return 'not_allowed'
     if (hasControlCharacters(pane.command)) return 'unsafe_input'
   }
@@ -57,6 +59,7 @@ const advice: Record<ReadinessReason, string> = {
   invalid_profile: 'Check the profile directory and save again.',
   managed: 'Orca manages this session.',
   agents_disabled: 'Agent recovery is disabled.',
+  commands_disabled: 'Restore CLI commands is off. Only enable it for trusted commands.',
   not_allowed: 'Review allowed_programs in Setup.',
   raw_agent: 'Save the session with an ID. Raw agent launches cannot be replayed.',
   unsafe_input: 'Save a single-line command with a valid working folder.',

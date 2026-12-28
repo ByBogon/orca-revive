@@ -64,7 +64,9 @@ orca-revive install           # detects zsh/bash/fish; asks y/N
 
 ### 3. Configure `~/.config/orca-revive/config.toml`
 
-Edit the file created by Setup, or start from [`config.example.toml`](config.example.toml). An explicit value wins over Orca Settings, including `false` and `[]`. The plugin can inherit omitted keys from Settings. The CLI and shell hooks use the file and built-in defaults. The example below enables automation. Review the programs first.
+Edit the file created by Setup, or start from [`config.example.toml`](config.example.toml). An explicit value wins over Orca Settings, including `false` and `[]`. The plugin can inherit omitted keys from Settings. The CLI and Unix shell hooks use the file and built-in defaults. Windows startup hooks also check the worker’s effective settings. The example below enables agent recovery and leaves ordinary commands off.
+
+**[Restore CLI commands](docs/GUIDE.md#choose-what-may-run)** is off by default, even if an existing allowlist contains `*`. To rerun ordinary commands, choose **Orca Settings → Revive → Restore CLI commands** and list only trusted executables in **Allowed programs**. For the CLI or Unix hooks, set `restore_commands = true` in the file. Leave `auto_restore` off for manual recovery.
 
 ```toml
 auto_save = true
@@ -74,7 +76,7 @@ retention = 10
 match_program_basename = true
 resume_agents = true
 agent_restore_mode = "fallback"
-allowed_programs = ["ssh", "top", "tail", "claude", "codex", "omp"]
+allowed_programs = ["claude", "codex"]
 ```
 
 Automatic saving and restoration default to **off**, with an empty program allowlist. When you turn on `auto_save`, the plugin checks for changes every `interval_seconds` (default 900). It also saves after terminal and workspace changes or agent status events settle. Unchanged automatic captures leave your snapshot history intact.
@@ -128,7 +130,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **`ptyId`-first matching & daemon generation identity:** Tracks persistent `ptyId` ahead of transient runtime handles (`term_...`) and hashes `pty-host-v2.pid` + OS boot UUID (`kern.bootsessionuuid` / `/proc/sys/kernel/random/boot_id`) so UI reloads never double-relaunch. When `auto_restore = true`, the plugin worker automatically rehydrates eligible panes once per boot generation (after `settle_ms`, even in hookless shells) and records dual `ptyId` + `handle` claims so shell hooks and the worker never double-fire.
 - **Duplicate prevention** checks live agent sessions, foreground programs and current shell hooks. An ordinary command is matched by worktree, folder, executable and full arguments. Different ports and separate worktrees can run independently.
 - **Recovery verification** checks the target terminal after dispatch. Unverified attempts stay out of batch recovery. See [recovery modes and verification](docs/GUIDE.md#agent-recovery-and-verification).
-- **Allowlist & command safety:** Only executables in `allowed_programs` (or explicit `"*"`) relaunch; commands containing ASCII control characters or newlines are refused.
+- **Allowlist & command safety:** Ordinary commands require explicit opt-in and a matching allowlist entry. Commands containing ASCII control characters or newlines are refused.
 - **Exact AI agent session resumption & wrappers:** Resumes exact IDs via Orca live metadata, `argv`, hook records, unique `orca-history` matches, or strict unique session-file matching (`~/.claude`, `~/.codex`, `~/.omp/agent/sessions`). Custom wrappers are mapped via `[[agent_launchers]]` and reviewed flags via `[agent_extra_args]`.
 - **Snapshot history, preview, and recovery journal:** Uses an exclusive PID-checked operation lock and persists every mutation in `journal.json`. Interrupted or partial restores block further saves/restores until explicitly acknowledged.
 - **Named Spaces & Idempotent Worktree Clone:** Save a workspace as a reusable template (`space save|open`) or clone tabs, splits, folders, commands, and resumed agents into another worktree (`clone --dry-run`) without modifying the source.
@@ -161,9 +163,9 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **Orca `1.4.259` or later** (desktop app; `manifestVersion: 2`, `pluginApi: 1`).
 - **Node.js `22.15` or later** for the standalone `orca-revive` CLI and shell hooks (native TypeScript execution, zero runtime npm dependencies).
 - **macOS and Linux local workspaces** for hookless OS process-tree inspection (`ps`, `lsof`, `sysctl` / `/proc/sys/kernel/random/boot_id`) and Zsh/Bash/Fish hooks. Remote SSH and WSL daemon process trees are not inspected directly.
-- **Native Windows** supports [automatic recovery at the first empty PowerShell 7 prompt](docs/GUIDE.md#windows-automatic-recovery). Choose **Setup → Install PowerShell 7 hook**, enable **Auto restore** and list allowed programs. Save a running command in a new local Orca pane. Recovery requires the Revive worker, PSReadLine, `node.exe` and the Orca CLI. The [manual input helper](docs/GUIDE.md#powershell-7-manual-input) remains available.
-- **[WSL2 on Windows](docs/GUIDE.md#wsl2-automatic-recovery)** supports Bash, Zsh and Fish. In **Setup → WSL2 startup**, select a trusted distribution and shell, review the profile path and install the hook. For a stopped guest, choose **Start and inspect** first. Windows Node.js and WSL interop are required. Enable **Auto restore**, allow the program and save it in a new guest pane. Use **Refresh WSL** to see the last startup result for that hook. CMD, Windows PowerShell 5.1, WSL1 and SSH panes are unsupported.
-- **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
+- **Native Windows** supports [automatic recovery at the first empty PowerShell 7 prompt](docs/GUIDE.md#windows-automatic-recovery). Choose **Setup → Install PowerShell 7 hook**, enable **Auto restore** and list trusted programs. Enable **Restore CLI commands** to rerun ordinary commands. Save a running command in a new local Orca pane. Recovery requires the Revive worker, PSReadLine, `node.exe` and the Orca CLI. The [manual input helper](docs/GUIDE.md#powershell-7-manual-input) remains available.
+- **[WSL2 on Windows](docs/GUIDE.md#wsl2-automatic-recovery)** supports Bash, Zsh and Fish. In **Setup → WSL2 startup**, select a trusted distribution and shell, review the profile path and install the hook. For a stopped guest, choose **Start and inspect** first. Windows Node.js and WSL interop are required. To recover an ordinary program, allow it, enable **Restore CLI commands** and **Auto restore**, then save it in a new guest pane. Use **Refresh WSL** to see the last startup result for that hook. CMD, Windows PowerShell 5.1, WSL1 and SSH panes are unsupported.
+- **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, `restore_commands = false` and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
 
 [Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Releasing](docs/RELEASING.md) · [AI Agent Guide](AGENTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -173,13 +175,14 @@ If the latest record is damaged, status shows a warning and the last valid recor
 
 **Revive**(`orca-revive`)는 `stablyai/orca#24152` 이슈처럼 Orca 데몬(`pty-host`) 종료나 재부팅 이후 사라지는 실행 프로세스·작업 디렉터리·AI 에이전트 세션을 안전하게 복구하는 **Orca 플러그인 + `orca-revive` CLI + Zsh/Bash/Fish 쉘 훅** 패키지입니다.
 
-- **설정 우선순위**는 파일에 명시한 값이 가장 높습니다. `false`와 빈 목록도 그대로 적용합니다. 플러그인은 생략된 항목을 Orca 설정에서 가져올 수 있고 CLI와 셸 훅은 파일과 기본값을 사용합니다.
+- **설정 우선순위**는 파일에 명시한 값이 가장 높습니다. `false`와 빈 목록도 그대로 적용합니다. 플러그인은 생략된 항목을 Orca 설정에서 가져옵니다. CLI와 Unix 셸 훅은 파일과 기본값을 사용하고, Windows 시작 훅은 워커의 승인도 받아야 합니다.
+- **일반 CLI 명령 재실행은 기본적으로 꺼져 있습니다.** 기존 허용 목록에 `*`가 있어도 실행되지 않습니다. 사용하려면 **Orca 설정 → Revive → Restore CLI commands**를 켜고 **Allowed programs**에 신뢰하는 실행 파일만 지정하세요. CLI와 Unix 셸 훅에서는 `config.toml`의 `restore_commands = true`가 필요합니다. 명령 재실행을 꺼도 스냅샷에 명령과 인수가 저장될 수 있습니다.
 - **에이전트 복구**의 기본 모드인 `fallback`은 Orca가 먼저 복구할 시간을 준 뒤 같은 세션이 실행 중인지 다시 확인합니다. Orca에 모두 맡기려면 `agent_restore_mode = "orca"`, 직접 고른 창만 복구하려면 `"manual"`로 설정하세요.
 - **복구 결과**는 워크스페이스별로 확인하세요. **Awaiting Enter**는 셸에 명령을 입력해 둔 상태이고, **Unverified**는 실행을 확인하지 못한 상태입니다. 먼저 **Focus pane**으로 해당 창을 확인하세요. 같은 워크트리의 다른 탭에서 이미 같은 경로와 인자로 실행 중인 명령은 건너뜁니다.
 - **재시작 전**에는 **Next start**에서 자동 복구 후보와 조치가 필요한 창을 확인하세요. **Check again**은 명령을 재전송하지 않습니다. **Run in stages**에서 최대 다섯 묶음으로 나누면 각 단계마다 직접 확인한 뒤 실행합니다.
 - **저장 제외**는 로컬 설정의 `exclude_roots`에 절대 경로를 지정하세요. 기존 파일은 직접 검토해야 합니다. 최근 복구 20건은 **Recent recoveries**에서, 공유할 수 있는 진단 요약은 **Setup → Shareable summary**에서 확인하세요.
-- **Windows**에서는 [PowerShell 7 자동 복원](docs/GUIDE.md#windows-automatic-recovery)을 지원합니다. **Setup → Install PowerShell 7 hook**을 누르고 Orca 설정에서 **Auto restore**를 켠 뒤 허용할 프로그램을 지정하세요. 새 로컬 PowerShell 7 창에서 명령을 실행한 상태로 저장하면 다음 시작 때 같은 탭과 분할 창의 첫 빈 프롬프트에서 한 번만 복원합니다.
-- **[WSL2 자동 복원](docs/GUIDE.md#wsl2-automatic-recovery)**은 Bash·Zsh·Fish를 지원합니다. **Setup → WSL2 startup**에서 신뢰하는 배포판을 선택하세요. 중지된 배포판은 **Start and inspect**를 눌러 시작합니다. 셸과 프로필 경로를 확인한 뒤 **Install**을 누르세요. Windows용 Node.js와 WSL 상호 운용 기능이 필요합니다. **Auto restore**를 켜고 프로그램을 허용한 뒤 새 WSL2 창에서 실행 중인 명령을 저장하세요. Orca가 같은 창을 다시 열 때 복원합니다. **Refresh WSL**을 누르면 선택한 셸의 최근 복원 결과와 건너뛴 이유를 확인할 수 있습니다. CMD, Windows PowerShell 5.1, WSL1, SSH에서는 실행하지 않습니다.
+- **Windows**에서는 [PowerShell 7 자동 복원](docs/GUIDE.md#windows-automatic-recovery)을 지원합니다. **Setup → Install PowerShell 7 hook**을 누르고 일반 명령을 자동으로 복구하려면 **Restore CLI commands**와 **Auto restore**를 켠 뒤 허용할 프로그램을 지정하세요. 새 로컬 PowerShell 7 창에서 명령을 실행한 상태로 저장하면 다음 시작 때 같은 탭과 분할 창의 첫 빈 프롬프트에서 한 번만 복원합니다.
+- **[WSL2 자동 복원](docs/GUIDE.md#wsl2-automatic-recovery)**은 Bash·Zsh·Fish를 지원합니다. **Setup → WSL2 startup**에서 신뢰하는 배포판을 선택하세요. 중지된 배포판은 **Start and inspect**를 눌러 시작합니다. 셸과 프로필 경로를 확인한 뒤 **Install**을 누르세요. Windows용 Node.js와 WSL 상호 운용 기능이 필요합니다. 일반 명령을 자동으로 복구하려면 **Restore CLI commands**와 **Auto restore**를 켜고 프로그램을 허용한 뒤 새 WSL2 창에서 실행 중인 명령을 저장하세요. Orca가 같은 창을 다시 열 때 복원합니다. **Refresh WSL**을 누르면 선택한 셸의 최근 복원 결과와 건너뛴 이유를 확인할 수 있습니다. CMD, Windows PowerShell 5.1, WSL1, SSH에서는 실행하지 않습니다.
 - **고정과 비교**는 Restore에서 이용할 수 있습니다. **Pin snapshot**으로 고정하면 일반 보관 한도와 별개로 유지됩니다. 삭제하려면 먼저 고정을 해제하세요. `orca-revive diff`는 최근 두 스냅샷을 비교하고 `orca-revive diff 이전ID 이후ID`는 지정한 두 시점을 비교합니다.
 - **환경 진단**은 Setup의 **Run diagnostics** 또는 `orca-revive doctor --json`으로 실행합니다. 파일을 수정하거나 Orca에 접속하지 않습니다. 최신 저장본이 손상되면 경고와 함께 마지막 정상본을 표시하고 자동 실행을 멈춥니다. 정상본 ID를 직접 선택하거나 수동으로 새로 저장하세요.
 - **선택 복구**는 **Restore**에서 스냅샷과 터미널을 고른 뒤 **Commands and reasons**로 실행 명령과 제외 사유를 확인하세요. **Relaunch idle panes**는 비어 있는 기존 셸에만 명령을 보내고 **Restore missing**은 사라진 터미널만 새 탭으로 엽니다. CLI에서는 `--pane term_1 --pane term_2`처럼 여러 번 지정할 수 있습니다.

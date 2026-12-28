@@ -202,6 +202,7 @@ try {
     terminal.worktreePath = shell === 'zsh' ? home + '/project' : join(root, 'work')
     terminal.executionHostId = shell === 'zsh' ? 'runtime:guest%20id' : 'local'
     settings.autoRestore = false
+    settings.restoreCommands = false
     boot()
     await activate(host)
     const rc = home + ({ bash: '/.bashrc', zsh: '/.zshrc', fish: '/.config/fish/config.fish' })[shell]
@@ -289,6 +290,9 @@ try {
     await interactive(shell, 'disabled')
     expectStartup('disabled')
     settings.autoRestore = true
+    await interactive(shell, 'commands-disabled')
+    expectStartup('commands_disabled')
+    settings.restoreCommands = true
     terminal.leafId = 'other'
     layout()
     await interactive(shell, 'wrong-pane')
@@ -337,6 +341,7 @@ try {
       // The only codex on this PATH is our harmless fixture in this disposable guest.
       bash('cp "$1/bin/revive-task" "$1/bin/codex"', home)
       settings.allowedPrograms = 'codex'
+      settings.restoreCommands = false
       const selector = ['resume', 'thread-1234']
       const agentArgs = [...selector, 'private-text']
       await interactive(shell, 'capture', async () => {
