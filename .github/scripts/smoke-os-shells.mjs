@@ -29,6 +29,11 @@ try {
   const isolatedEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
+    ZDOTDIR: homeDir,
+    XDG_STATE_HOME: stateDir,
+    ORCA_USER_DATA_PATH: join(work, 'orca'),
+    ORCA_BIN: '/usr/bin/false',
     XDG_CONFIG_HOME: xdgConfig,
     ORCA_REVIVE_CONFIG_DIR: configDir,
     ORCA_REVIVE_STATE_DIR: stateDir
@@ -42,7 +47,7 @@ try {
   const help = execFileSync(process.execPath, [CLI, '--help'], { encoding: 'utf8', env: isolatedEnv })
   assert(help.includes('orca-revive'), '--help missing program name')
 
-  const statusRaw = execFileSync(process.execPath, [CLI, '--config-dir', configDir, '--state-dir', stateDir, 'status', '--json'], {
+  const statusRaw = execFileSync(process.execPath, [CLI, '--orca-bin', join(work, 'no-orca'), '--config-dir', configDir, '--state-dir', stateDir, 'status', '--json'], {
     encoding: 'utf8',
     env: isolatedEnv
   })
@@ -85,9 +90,9 @@ try {
       console.log(`Skipping ${sh.name} syntax check (not installed on ${process.platform})`)
       continue
     }
-    const initCheck = spawnSync(bin, sh.flags, { input: initScript, encoding: 'utf8' })
+    const initCheck = spawnSync(bin, sh.flags, { input: initScript, encoding: 'utf8', env: isolatedEnv })
     assert(initCheck.status === 0, `${sh.name} init syntax error: ${initCheck.stderr}`)
-    const rcCheck = spawnSync(bin, sh.flags, { input: rcContent, encoding: 'utf8' })
+    const rcCheck = spawnSync(bin, sh.flags, { input: rcContent, encoding: 'utf8', env: isolatedEnv })
     assert(rcCheck.status === 0, `${sh.name} rc block syntax error: ${rcCheck.stderr}`)
     checkedShells.push(sh.name)
   }
@@ -121,7 +126,7 @@ const table = readProcessTable()
 const hasSelf = table.some((e) => e.pid === process.pid)
 const selfCwd = readProcessCwds([process.pid]).get(process.pid) || ''
 const genId = resolveDaemonGenerationId()
-const live = inspectLiveOrcaProcesses()
+const live = inspectLiveOrcaProcesses([process.pid])
 console.log(JSON.stringify({ count: table.length, hasSelf, selfCwd, genId, isArray: Array.isArray(live) }))
 `
     ],
