@@ -25,7 +25,7 @@ const repo = process.cwd()
 const cli = resolve('bin/orca-revive.mjs')
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'revive WSL2 ')))
 const wsl = join(process.env.SystemRoot, 'System32', 'wsl.exe')
-const guest = ['--distribution', distro, '--exec', '/bin/bash', '--noprofile', '--norc', '-c']
+const guest = ['--distribution', distro, '--cd', '/', '--exec', '/bin/bash', '--noprofile', '--norc', '-c']
 function bash(script, ...args) {
   return execFileSync(wsl, [...guest, script, 'fixture', ...args], { encoding: 'utf8', timeout: 18000 })
 }
@@ -111,6 +111,7 @@ const gate = join(root, 'release')
 const trace = join(root, 'result')
 let running
 async function interactive(shell, stage, onRunning) {
+  console.log('Opening', shell, stage)
   rmSync(gate, { force: true })
   rmSync(trace, { force: true })
   const child = running = spawn(wsl, [...guest, guestDriver, 'run', home, terminal.handle, root, shell, terminal.ptyId, stage],
@@ -200,6 +201,7 @@ try {
     assert.equal(profile(), original)
     assert.equal(install(shell, 'install', '--yes').rcPath, rc)
     assert.equal(install(shell, 'install', '--yes').action, 'unchanged')
+    console.log('Verified profile installation for', shell)
     let savedCwd
     await interactive(shell, 'capture', async cwd => {
       savedCwd = cwd
@@ -232,6 +234,7 @@ try {
     console.log('WSL2', shell, 'passed capture, settings, wrong pane, changed PTY, exact argv/cwd, single launch and uninstall')
   }
 } catch (error) {
+  console.error(error.stack)
   if (error.stdout) console.log(String(error.stdout).slice(-500))
   if (error.stderr) console.log(String(error.stderr).slice(-500))
   throw error
@@ -242,5 +245,6 @@ try {
     running.kill()
   }
   process.chdir(repo)
+  await pause(250) // Let Windows finish closing the watcher before removing its directory.
   rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 }

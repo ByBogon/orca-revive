@@ -115,8 +115,8 @@ export function planWslHook(paths: RevivePaths, distro: string, shell: string, a
   const home = process.env.ORCA_REVIVE_WSL_HOME || ''
   if (home && !guestDirectory(home)) throw new Error('Invalid redirected WSL home.')
   function invoke(args: string[], input?: string) {
-    const start = 'exec /bin/bash --noprofile --norc "$(wslpath -u "$1")" "\${@:2}"'
-    return execFileSync(exe, ['--distribution', distro, '--exec', '/bin/bash', '--noprofile', '--norc',
+    const start = 'exec /bin/bash --noprofile --norc "$(wslpath -u "$1")" "${@:2}"'
+    return execFileSync(exe, ['--distribution', distro, '--cd', '/', '--exec', '/bin/bash', '--noprofile', '--norc',
       '-c', start, 'revive', helper, ...args], { input, encoding: 'utf8', timeout: 30000, windowsHide: true })
   }
   const [name, uid, rcPath, node, script, source, ...extra] =
