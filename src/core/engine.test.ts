@@ -63,11 +63,11 @@ function tempPaths() {
 
 function makeRuntime(overrides: Partial<RuntimeStateSnapshot> = {}): RuntimeStateSnapshot {
   return {
-    runtimeId: 'rt-1',
+    runtimeId: 'rt-1', inspectDirectory: () => 'present',
     workspaces: [
       {
         id: 'repo::/ws/main',
-        name: 'main',
+        name: 'main', hostId: 'local',
         path: '/ws/main',
         branch: 'refs/heads/main',
         projectId: 'repo',
@@ -77,7 +77,7 @@ function makeRuntime(overrides: Partial<RuntimeStateSnapshot> = {}): RuntimeStat
       },
       {
         id: 'repo::/ws/other',
-        name: 'other',
+        name: 'other', hostId: 'local',
         path: '/ws/other',
         branch: 'refs/heads/other',
         projectId: 'repo',
@@ -552,6 +552,7 @@ test('ptyId-first matching survives daemon handle rotation, guards duplicate age
 
     // The hook defers to the settled worker, including after a handle rotation.
     const cmd = handleHookRehydrate({
+        runtime: makeRuntime(),
       paths,
       config: cfg,
       handle: 'term_rotated_999',
@@ -568,6 +569,7 @@ test('ptyId-first matching survives daemon handle rotation, guards duplicate age
     assert.equal(settled.counts.willResumeAgent, 1)
     assert.equal(
       handleHookRehydrate({
+        runtime: makeRuntime(),
         paths,
         config: cfg,
         handle: 'term_rotated_999',
@@ -749,6 +751,7 @@ test('runRestore records dual handle and ptyId claims under daemonGenerationId a
     // Hook rehydrate is blocked by ptyId even with a different handle.
     assert.equal(
       handleHookRehydrate({
+        runtime: makeRuntime(),
         paths,
         config: cfg,
         handle: 'term_other_999',
@@ -761,6 +764,7 @@ test('runRestore records dual handle and ptyId claims under daemonGenerationId a
     // Hook rehydrate is also blocked by handle when ptyId is absent.
     assert.equal(
       handleHookRehydrate({
+        runtime: makeRuntime(),
         paths,
         config: cfg,
         handle: 'term_new_1',
@@ -1530,7 +1534,7 @@ test('the hook cannot claim a pane while another operation owns the journal', as
   try {
     const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
     await performSave({ paths, config, runtime: runtimeWithDevServer(), trigger: 'manual' })
-    const hook = { paths, config, handle: 'term_1', ptyId: 'pty-1', runtimeId: 'boot-hook', cwd: '/ws/main' }
+    const hook = { paths, config, runtime: makeRuntime(), handle: 'term_1', ptyId: 'pty-1', runtimeId: 'boot-hook', cwd: '/ws/main' }
     const result = await withOperationLock(paths, 'other-restore', () => handleHookRehydrate(hook))
     assert.equal(result.locked && result.value, null)
     assert.equal(loadJournal(paths).claims['boot-hook'], undefined)
@@ -1571,6 +1575,7 @@ test('a successful send is durable before the next send and acknowledgement does
     const generation = loadJournal(paths).pending!.generation
     await performAcknowledgeRecovery(paths, generation)
     const command = handleHookRehydrate({
+        runtime: makeRuntime(),
       paths, config, runtimeId: 'boot-2', handle: 'term_2', ptyId: 'pty-2', cwd: '/ws/main'
     })
     assert.equal(command, null)
@@ -1836,7 +1841,7 @@ test('acknowledged interruption never auto-runs the same snapshot in a later dae
     const status = await getReviveStatus({ config, paths, runtime })
     assert.equal(status.panes[0].decision, 'will_relaunch')
     assert.equal(status.panes[0].autoRestoreBlocked, true)
-    const hook = { paths, config, handle: 'term_1', runtimeId: 'hook-restart', cwd: '/ws/main' }
+    const hook = { paths, config, runtime: makeRuntime(), handle: 'term_1', runtimeId: 'hook-restart', cwd: '/ws/main' }
     assert.equal(handleHookRehydrate(hook), null)
     const sent: string[] = []
     const options = {
@@ -2328,7 +2333,7 @@ test('agent fallback honors acknowledged automatic captures and accepts a fresh 
     for (const daemonGenerationId of ['first', 'second']) {
       await performSave({ paths, config, runtime: { ...idle, daemonGenerationId }, trigger: 'timer' })
     }
-    const hook = { paths, config, handle: 'new-2', ptyId: 'keep-me', cwd: '/ws/main' }
+    const hook = { paths, config, runtime: makeRuntime({ terminals: [{ ...idle.terminals[0], handle: 'new-2' }] }), handle: 'new-2', ptyId: 'keep-me', cwd: '/ws/main' }
     assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'third' }), null)
     await performSave({ paths, config, runtime: old, trigger: 'manual' })
     assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'fourth' }), null)
@@ -2380,7 +2385,7 @@ test('hooks defer duplicate sessions and the worker claims exactly one launch af
     const config = { ...DEFAULT_CONFIG, allowed_programs: ['claude'], auto_restore: true }
     runtime.observedAgents.push({ ...runtime.observedAgents[0], terminalId: 'term_2' })
     await performSave({ paths, config, runtime, trigger: 'manual' })
-    const hook = { paths, config, cwd: '/ws/main', runtimeId: 'shared-boot' }
+    const hook = { paths, config, runtime: makeRuntime(), cwd: '/ws/main', runtimeId: 'shared-boot' }
     assert.equal(handleHookRehydrate({ ...hook, handle: 'term_1' }), null)
     assert.equal(loadJournal(paths).claims['shared-boot'], undefined)
     const sent: string[] = []
@@ -2636,7 +2641,7 @@ test('acknowledgement also blocks duplicate sessions on other handles, while a n
       targetKey: 'repo::/ws/main::term_1', worktreeId: 'repo::/ws/main', handle: 'term_1'
     }], old.snapshot.id)
     performAcknowledgeRecovery(paths, generation)
-    const hook = { config, paths, cwd: '/ws/main' }
+    const hook = { config, paths, runtime: makeRuntime(), cwd: '/ws/main' }
     assert.equal(handleHookRehydrate({ ...hook, handle: 'term_2', runtimeId: 'boot-2' }), null)
     const moved = makeRuntime()
     moved.terminals[0].handle = 'moved'

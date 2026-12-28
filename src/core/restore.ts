@@ -13,6 +13,7 @@ import {
   orcaResumeAgentId,
   shellQuote
 } from './agents'
+import { inspectDirectory, locationProbe, sameLocation } from './location'
 import { destinationSupport } from './platform'
 import { indexActivity, pendingLaunch } from './activity'
 import { currentPaneHook, findLiveProcessForTerminal } from './capture'
@@ -240,7 +241,8 @@ export function previewRestore(params: {
     params.worktreeFilter
   )
   if (params.worktreeFilter !== undefined && !filter) throw new Error(`Workspace not found: ${params.worktreeFilter}`)
-  const destinations = new Set(params.runtime.workspaces.map((w) => w.id))
+  const probe = locationProbe(params.runtime)
+  const destinations = new Map(params.runtime.workspaces.map(w => [w.id, w]))
   const panes = workspaces.flatMap((ws) => ws.panes)
   const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals)
   const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
@@ -261,7 +263,9 @@ export function previewRestore(params: {
       const match = matches?.get(pane)
       const live = match?.terminal ?? null
       const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
-      const support = destinationSupport(ws.hostId, live?.executionHostId, params.runtime.workspaces.find(w => w.id === ws.worktreeId)?.hostId)
+      const { state, location, reason: locationReason } = probe(ws, pane, live)
+      const branchChanged = state === 'branch_changed'
+      const support = destinationSupport(ws.hostId, live?.executionHostId, destinations.get(ws.worktreeId)?.hostId)
       const evalResult = support.sendShellCommand
         ? buildCommandForPane(pane, params.config, target?.cwd || ws.worktreePath)
         : { allowed: false, isAgent: Boolean(pane.agent), reason: support.reason, command: undefined }
@@ -308,9 +312,15 @@ export function previewRestore(params: {
         decision = 'not_allowed'
         reason = params.runtime.runtimeId === 'offline' ? 'Orca unavailable. Cannot verify workspace.' :
           'workspace not found. Choose an existing destination before restoring.'
+      } else if (!branchChanged && state !== 'same') {
+        decision = 'not_allowed'
+        reason = locationReason
       } else if (pane.agent && (params.runtime.agentListIncomplete || live?.agentIdentity)) {
         decision = 'pane_busy'
         reason = params.runtime.agentListIncomplete ? 'Orca agent list unavailable or incomplete' : 'Orca reports an agent in this pane'
+      } else if (branchChanged && (!selected || params.onlyUnclaimedForBoot)) {
+        decision = 'manual_only'
+        reason = locationReason
       } else if (pane.agent && agentMode === 'manual' && (!selected || params.onlyUnclaimedForBoot)) {
         decision = 'manual_only'
         reason = 'manual agent recovery. Select this pane individually to resume.'
@@ -333,7 +343,9 @@ export function previewRestore(params: {
         (!active.ptyId || !t.ptyId || t.ptyId === active.ptyId))?.handle : (last && params.runtime.terminals.find((t) =>
         t.handle === last.handle && (!last.ptyId || !t.ptyId || last.ptyId === t.ptyId))?.handle)
       const row: PanePreviewRow = {
-        ...((pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
+        ...(location ? { location } : {}),
+        locationState: state,
+        ...(branchChanged || (pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
           ? { requiresSelection: true } : {}),
         ...(recoveryState ? { recoveryState } : {}),
         ...(focusHandle ? { focusHandle } : {}),
@@ -347,7 +359,7 @@ export function previewRestore(params: {
         cwd: pane.cwd,
         program,
         ...(pane.agent ? { agent: pane.agent.agent, sessionId: pane.agent.sessionId } : {}),
-        ...(evalResult.command ? { command: evalResult.command } : {}),
+        ...(evalResult.command && (branchChanged || state === 'same') ? { command: evalResult.command } : {}),
         decision,
         reason,
         ...(live ? { targetHandle: live.handle } : {}),
@@ -404,7 +416,7 @@ export function buildSinglePaneHookRelaunch(
 }
 
 function matchesConfirmation(row: PanePreviewRow, expected: ConfirmedPane | undefined): boolean {
-  return Boolean(expected && expected.command === row.command &&
+  return Boolean(expected && sameLocation(expected.location, row.location) && expected.command === row.command &&
     Boolean(expected.requiresSelection) === Boolean(row.requiresSelection) &&
     expected.targetHandle === row.targetHandle && expected.targetPtyId === row.targetPtyId)
 }
@@ -439,9 +451,8 @@ export async function runRestore(params: {
   let runtime = params.runtime
   const preview = previewRestore({ ...params, journal })
   let actionable = checkedActions(preview.rows, params.expectedTargets)
-  // Agent recovery gives Orca the first chance to reclaim a session. Recheck
-  // while holding the operation lock, immediately before the first dispatch.
-  if (params.executor.readRuntimeState && actionable.some((r) => r.decision === 'will_resume_agent')) {
+  // Re-read under the operation lock, before opening a journal or dispatching anything.
+  if (params.executor.readRuntimeState && actionable.length) {
     const fresh = await params.executor.readRuntimeState()
     if ((fresh.daemonGenerationId ?? fresh.runtimeId) !== bootId) {
       throw new Error('Orca restarted. Refresh the preview before restoring.')
@@ -481,6 +492,14 @@ export async function runRestore(params: {
     const command = row.command!
     const updatedAt = new Date().toISOString()
     try {
+      if (index > 0 && params.executor.readRuntimeState) {
+        runtime = await params.executor.readRuntimeState()
+        const next = previewRestore({ ...params, runtime, journal, hookRecords: loadPaneHookRecords(params.paths) })
+        const action = checkedActions(next.rows).find(r => r.key === row.key)
+        if (!action || !matchesConfirmation(action, row)) {
+          throw new Error('Restore destination changed between sends. Refresh the preview and confirm again.')
+        }
+      }
       let handle = row.targetHandle
       let status: JournalTargetOutcome['status'] = 'sent'
       if (handle) {
@@ -697,7 +716,9 @@ function commandForCopy(
 function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string, targetId?: string) {
   const scheduled = new Set<string>()
   const { runtime, config } = params
-  const support = destinationSupport(ws.hostId, runtime.workspaces.find(w => w.id === targetId)?.hostId)
+  const target = runtime.workspaces.find(w => w.id === targetId)
+  const support = destinationSupport(ws.hostId, target?.hostId)
+  const inspect = runtime.inspectDirectory ?? inspectDirectory
   const hooks = loadPaneHookRecords(params.paths)
   const running = indexActivity(runtime, config, hooks)
   const boot = loadJournal(params.paths).claims[runtime.daemonGenerationId ?? runtime.runtimeId]
@@ -710,6 +731,10 @@ function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath:
       const checkLive = Boolean(pane.agent || targetId)
       let blocked: string | undefined
       if (!support.sendShellCommand) blocked = support.reason
+      else if (!ws.hostId || (target && !target.hostId)) blocked = 'cannot verify local source or destination host'
+      else if (target && (inspect(target.path) !== 'present' || inspect(launch.cwd || target.path) !== 'present')) {
+        blocked = 'destination folder missing or unavailable'
+      }
       else if (pane.agent && agentRestoreMode(config) === 'manual') blocked = 'manual agent recovery only'
       else if (pane.agent && runtime.agentListIncomplete) blocked = 'Orca agent list unavailable or incomplete'
       else if (checkLive && running(destination)) blocked = subject + ' is already running'
@@ -826,7 +851,9 @@ function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
   }
   const planId = createHash('sha256').update(JSON.stringify({
     source: fingerprint, layoutFingerprint, sourcePath: ws.worktreePath, branch: ws.branch,
-    project: ws.projectId, row, target: target?.id, path: target?.path, name: params.newWorktreeName
+    project: ws.projectId, sourceHost: ws.hostId, row, target: target?.id, path: target?.path,
+    host: target?.hostId, targetBranch: target?.branch, boot: params.runtime.daemonGenerationId ?? params.runtime.runtimeId,
+    name: params.newWorktreeName
   })).digest('hex')
   return {
     planId,
@@ -869,6 +896,19 @@ async function copyTerminals(
     if (!pane) throw new Error('Unknown terminal in saved layout')
     const plan = launches.get(pane.handle)!
     let command = plan.command
+    if (command && executor.readRuntimeState) {
+      const fresh = await executor.readRuntimeState()
+      const destination = fresh.workspaces.find(w => w.id === workspaceId)
+      const confirmed = params.runtime.workspaces.find(w => w.id === workspaceId)
+      if (!destination || destination.hostId !== 'local' ||
+          (fresh.daemonGenerationId ?? fresh.runtimeId) !== (params.runtime.daemonGenerationId ?? params.runtime.runtimeId) ||
+          (confirmed && (destination.hostId !== confirmed.hostId || destination.path !== confirmed.path ||
+            destination.branch !== confirmed.branch))) {
+        throw new Error('Copy destination changed. Review the plan again.')
+      }
+      const current = copyLaunches(ws, { ...params, runtime: fresh }, destination.path, workspaceId).get(pane.handle)
+      if (!current?.command || current.command !== command) throw new Error('Copy commands changed. Review the plan again.')
+    }
     let terminalId: string | undefined
     if (!command && plan.reason !== 'idle shell') warnings.push(`${pane.handle}: ${plan.reason} (opened shell)`)
 
@@ -956,8 +996,19 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
       targetPath = created.workspacePath ?? ''
     }
 
-    const launches = copyLaunches(ws, params, targetPath, targetId)
-    const createdTerminals = await copyTerminals(params, ws, targetId, launches, plan.warnings, row.selectedPanes)
+    let execution = params
+    if (!target && executor.readRuntimeState) {
+      const fresh = await executor.readRuntimeState()
+      const created = fresh.workspaces.find(w => w.id === targetId)
+      if (!created || created.hostId !== 'local' || (targetPath && created.path !== targetPath) ||
+          (fresh.daemonGenerationId ?? fresh.runtimeId) !== bootId) {
+        throw new Error('Cannot verify new worktree. Review its location before copying.')
+      }
+      execution = { ...params, runtime: fresh }
+      targetPath = created.path
+    }
+    const launches = copyLaunches(ws, execution, targetPath, targetId)
+    const createdTerminals = await copyTerminals(execution, ws, targetId, launches, plan.warnings, row.selectedPanes)
     if (!space) {
       const ledger = loadMigrationLedger(paths)
       const sourceKey = copyKey(params, ws, ledger)

@@ -46,7 +46,7 @@ if (args[0] === 'status') {
     ok: true,
     result: {
       worktrees: [
-        { id: 'repo::/ws/demo', displayName: 'demo', path: '/ws/demo', branch: 'refs/heads/main', repoId: 'repo' }
+        { id: 'repo::/ws/demo', displayName: 'demo', hostId: 'local', path: '/ws/demo', branch: 'refs/heads/main', repoId: 'repo' }
       ]
     }
   }));
@@ -56,7 +56,7 @@ if (args[0] === 'status') {
   console.log(JSON.stringify({ ok: true, result: {} }));
 }
 `
-  writeFileSync(scriptPath, script, 'utf8')
+  writeFileSync(scriptPath, script.replaceAll("'/ws/demo'", JSON.stringify(dir)), 'utf8')
   chmodSync(scriptPath, 0o755)
   return scriptPath
 }

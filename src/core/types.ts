@@ -157,7 +157,13 @@ export type PaneRestoreDecision =
   | 'pane_missing'
   | 'nothing_to_relaunch'
 
+export type LocationState = 'same' | 'branch_changed' | 'path_changed' | 'host_changed' | 'missing' | 'unknown'
+export type DirectoryState = 'present' | 'missing' | 'unknown'
+export type RecoveryLocation = { hostId: string; path: string; branch: string | null; bootId: string }
+
 export type PanePreviewRow = {
+  location?: RecoveryLocation
+  locationState?: LocationState
   autoRestoreBlocked?: boolean
   requiresSelection?: boolean
   recoveryState?: 'running' | 'managed' | 'queued' | 'unverified' | 'failed'
@@ -179,7 +185,7 @@ export type PanePreviewRow = {
   targetPtyId?: string
 }
 
-export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId' | 'requiresSelection'>
+export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId' | 'requiresSelection' | 'location'>
 
 export type RestorePreviewResult = {
   snapshotId: string | null
@@ -487,6 +493,8 @@ export type DetectedLiveProcess = {
 }
 
 export type RuntimeStateSnapshot = {
+  /** Optional local filesystem adapter for runtimes backed by a virtual filesystem. */
+  inspectDirectory?: (path: string) => DirectoryState
   runtimeId: string
   daemonGenerationId?: string
   liveProcesses?: DetectedLiveProcess[]

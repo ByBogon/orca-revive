@@ -98,7 +98,7 @@ function makeFixture() {
           {
             id: 'repo::/ws',
             name: 'ws',
-            path: '/ws',
+            path: process.env.HOME!, hostId: 'local',
             branch: 'refs/heads/main',
             projectId: 'repo',
             kind: 'worktree',
@@ -268,10 +268,10 @@ test('worker auto_restore runs once per daemon boot generation and skips re-acti
           {
             id: 'repo::/ws/main',
             name: 'main',
-            path: '/ws/main',
+            path: process.env.HOME!,
             branch: 'refs/heads/main',
             projectId: 'repo',
-            kind: 'worktree',
+            kind: 'worktree', hostId: 'local',
             terminalCount: 1
           }
         ],
@@ -280,7 +280,7 @@ test('worker auto_restore runs once per daemon boot generation and skips re-acti
             handle: 'term_old_1',
             ptyId: 'repo::/ws/main@@workerpty1',
             worktreeId: 'repo::/ws/main',
-            worktreePath: '/ws/main',
+            worktreePath: process.env.HOME!,
             tabId: 'tab_1',
             title: 'Claude'
           }
@@ -306,12 +306,12 @@ test('worker auto_restore runs once per daemon boot generation and skips re-acti
           {
             id: 'repo::/ws/main',
             name: 'main',
-            path: '/ws/main',
+            path: process.env.HOME!,
             branch: 'refs/heads/main',
             projectId: 'repo',
             project: 'demo',
             kind: 'worktree',
-            hostId: null,
+            hostId: 'local',
             status: {
               state: 'inactive',
               unread: false,
@@ -501,12 +501,12 @@ test('worker honors configured debounce_ms for auto_save and defaults space.save
             {
               id: 'repo::/ws/main',
               name: 'main',
-              path: '/ws/main',
+              path: process.env.HOME!,
               branch: 'refs/heads/main',
               projectId: 'repo',
               project: 'demo',
               kind: 'worktree',
-              hostId: null,
+              hostId: 'local',
               status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
             },
             {
@@ -517,7 +517,7 @@ test('worker honors configured debounce_ms for auto_save and defaults space.save
               projectId: 'repo',
               project: 'demo',
               kind: 'worktree',
-              hostId: null,
+              hostId: 'local',
               status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
             }
           ],
@@ -585,12 +585,12 @@ test('worker mirrors agents.list sessionIds into observed-sessions.json without 
             {
               id: 'repo::/ws/main',
               name: 'main',
-              path: '/ws/main',
+              path: process.env.HOME!,
               branch: 'refs/heads/main',
               projectId: 'repo',
               project: 'demo',
               kind: 'worktree',
-              hostId: null,
+              hostId: 'local',
               status: { state: 'inactive', unread: false, terminalCount: 1, lastActivityAt: null }
             }
           ],
@@ -660,8 +660,8 @@ test('rejected terminal input leaves a partial recovery and no successful boot c
     const id = 'repo::/ws/main'
     const terminalId = 'term_rotated_1'
     const workspace = {
-      id, name: 'main', path: '/ws/main', branch: 'refs/heads/main',
-      projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: null
+      id, name: 'main', path: process.env.HOME!, branch: 'refs/heads/main',
+      projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: 'local'
     }
     await performSave({
       paths,
@@ -749,8 +749,8 @@ function ordinaryTerminalFixture(config: string, results: Record<string, unknown
       'workspace.list': () => ({
         truncated: false,
         workspaces: [{
-          id: workspaceId, name: 'main', path: '/ws/main', branch: 'main', projectId: 'repo',
-          project: 'demo', kind: 'worktree', hostId: null,
+          id: workspaceId, name: 'main', path: process.env.HOME!, branch: 'main', projectId: 'repo',
+          project: 'demo', kind: 'worktree', hostId: 'local',
           status: { state: 'inactive', unread: false, terminalCount: context.terminals.length, lastActivityAt: null }
         }]
       }),
@@ -800,7 +800,7 @@ test('interval captures a hook change without agent events, deduplicates and sto
     await waitFor(() => host.callsOf('terminal.list').length > count, () => JSON.stringify(worker.logs), 3500)
     assert.equal(snapshots().length, 1)
     savePaneHookRecord(paths, {
-      handle: context.terminals[0].id, state: 'running', cwd: '/ws/main',
+      handle: context.terminals[0].id, state: 'running', cwd: process.env.HOME!,
       executable: 'npm', argv: ['npm', 'test'], command: 'npm test', updatedAt: new Date().toISOString()
     })
     await waitFor(() => snapshots().length === 2, () => JSON.stringify(worker.logs), 3500)
@@ -820,13 +820,13 @@ test('auto-save skips incomplete terminal listings and recovers on a later event
     for (const state of ['truncated', 'unavailable'] as const) {
       data[state] = true
       const before = host.callsOf('terminal.list').length
-      await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: '/ws/main', branch: 'main' })
+      await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: process.env.HOME!, branch: 'main' })
       await waitFor(() => host.callsOf('terminal.list').length > before, () => JSON.stringify(worker.logs), 1800)
       await new Promise((resolve) => setTimeout(resolve, 70))
       assert.equal(listSnapshots(paths).length, 0)
       data[state] = false
     }
-    await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: '/ws/main', branch: 'main' })
+    await worker.emit('workspace.created', { workspaceId: context.workspaceId, kind: 'worktree', path: process.env.HOME!, branch: 'main' })
     await waitFor(() => listSnapshots(paths).length === 1, () => JSON.stringify(worker.logs), 2000)
   } finally {
     await worker.deactivate()
@@ -836,7 +836,7 @@ test('auto-save skips incomplete terminal listings and recovers on a later event
 test('worker uses live CLI connection flags and the same hooks for history, preview and execution', async () => {
   const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\n')
   const id = context.terminals[0].id
-  const hook = { handle: id, cwd: '/ws/main', updatedAt: new Date().toISOString() }
+  const hook = { handle: id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
   savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
   const worker = await mountWorker(main, { host })
   try {
@@ -926,10 +926,10 @@ test('historical fixture decisions follow the selected snapshot through missing-
   const old = {
     ...fixture.status.latest, schemaVersion: 1, id: 'snap-old', summary,
     workspaces: [{
-      worktreeId: 'repo::/ws', worktreePath: '/ws', name: 'ws', branch: 'main',
+      worktreeId: 'repo::/ws', worktreePath: process.env.HOME!, name: 'ws', branch: 'refs/heads/main', hostId: 'local',
       panes: [{
-        handle: 'term_old', worktreeId: 'repo::/ws', worktreePath: '/ws', paneIndex: 0,
-        cwd: '/ws', isIdleShell: false, executable: 'ssh', command: 'ssh earlier', capturedAt: '2026-12-27'
+        handle: 'term_old', worktreeId: 'repo::/ws', worktreePath: process.env.HOME!, paneIndex: 0,
+        cwd: process.env.HOME!, isIdleShell: false, executable: 'ssh', command: 'ssh earlier', capturedAt: '2026-12-27'
       }]
     }]
   }
@@ -958,7 +958,7 @@ test('explicit auto_restore=false and allowed_programs=[] survive conflicting Or
   mkdirSync(paths.configDir, { recursive: true })
   writeFileSync(paths.configFile, 'auto_restore = false\nallowed_programs = []\nsettle_ms = 0\n')
   const ws = { id: 'w', name: 'example', path: '/projects/example', branch: 'main',
-    projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: null, terminalCount: 1 }
+    projectId: 'repo', project: 'demo', kind: 'worktree' as const, hostId: 'local', terminalCount: 1 }
   const hook = { handle: 'term_demo', worktreeId: ws.id, cwd: ws.path, updatedAt: new Date().toISOString() }
   savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'top', command: 'top' })
   const saved = await performSave({

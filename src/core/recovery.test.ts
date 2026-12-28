@@ -11,7 +11,7 @@ import type { DetectedLiveProcess, ReviveConfig, ReviveSnapshot, RuntimeStateSna
 isolateTestHome()
 
 const config: ReviveConfig = { ...DEFAULT_CONFIG, allowed_programs: ['npm', 'codex'], auto_restore: true }
-const ws = { worktreeId: 'app', worktreePath: '/app' }
+const ws = { hostId: 'local', worktreeId: 'app', worktreePath: '/app' }
 const server: SavedPaneRecord = {
   ...ws, handle: 'server', ptyId: 'pty-A', cwd: '/app/api', paneIndex: 0, capturedAt: new Date(0).toISOString(),
   isIdleShell: false, command: 'npm run dev', executable: 'npm', argv: ['npm', 'run', 'dev']
@@ -42,7 +42,7 @@ function snapshot(...panes: SavedPaneRecord[]): ReviveSnapshot {
 
 function runtime(overrides: Partial<RuntimeStateSnapshot> = {}): RuntimeStateSnapshot {
   return {
-    runtimeId: 'boot', workspaces: [{ id: 'app', path: '/app', branch: 'main', kind: 'worktree', name: 'App', terminalCount: 3 }],
+    runtimeId: 'boot', inspectDirectory: () => 'present', workspaces: [{ hostId: 'local', id: 'app', path: '/app', branch: 'main', kind: 'worktree', name: 'App', terminalCount: 3 }],
     terminals: [server, agent, other], visualLayouts: [], observedAgents: [], historySessions: [], ...overrides
   }
 }
@@ -103,7 +103,7 @@ test('startup queues once across tabs, keeps the snapshot while waiting, and cle
   const paths = resolvePaths()
   const saved = snapshot(server, { ...server, ...other })
   saveSnapshot(paths, saved, 10)
-  const hook = { paths, config, runtimeId: 'boot', queued: true, ...server }
+  const hook = { paths, config, runtime: runtime(), runtimeId: 'boot', queued: true, ...server }
   assert.equal(handleHookRehydrate(hook), 'npm run dev')
   assert.equal(handleHookRehydrate({ ...hook, ...other }), null)
   const boot = loadJournal(paths).claims.boot
@@ -126,7 +126,7 @@ test('hook checks the live foreground process before queueing a duplicate in ano
   const paths = resolvePaths()
   saveSnapshot(paths, snapshot(server), 10)
   const relaunch = handleHookRehydrate({
-    paths, config, ...server, runtimeId: 'boot', queued: true, readLiveProcesses: () => [{ ...live, ...other }]
+    paths, config, runtime: runtime(), ...server, runtimeId: 'boot', queued: true, readLiveProcesses: () => [{ ...live, ...other }]
   })
   assert.equal(relaunch, null)
   assert.equal(loadJournal(paths).claims.boot.panes.server, 'already-running')
@@ -197,10 +197,11 @@ test('accepted sends are verified only on the exact destination with a matching 
     [{}, false]
   ]
   for (const [after, succeeds] of cases) {
+    let sent = false
     const result = await runRestore({
       paths, config: { ...config, timeout_ms: 120 }, snapshot: snapshot(server),
       paneKeys: ['app::server'], runtime: runtime(), mode: 'rehydrate',
-      executor: { ...noDispatch, async sendText() {}, async readRuntimeState() { return runtime(after) } }
+      executor: { ...noDispatch, async sendText() { sent = true }, async readRuntimeState() { return runtime(sent ? after : {}) } }
     })
     assert.equal(result.verified, succeeds ? 1 : 0)
     assert.equal(result.unverified, succeeds ? 0 : 1)
@@ -228,7 +229,7 @@ test('a delayed process and a new agent tab are verified together without resend
       async createTerminal() { sent.push('created'); return { terminalId: newTab.handle } },
       async readRuntimeState() {
         reads++
-        if (!sent.length) return runtime({ terminals: [server] })
+        if (sent.length < 2) return runtime({ terminals: [server] })
         return runtime({
           terminals: [server, newTab], liveProcesses: [{ ...live, isIdle: reads < 3 }],
           observedAgents: [{ workspaceId: 'app', terminalId: newTab.handle, agent: 'codex',
@@ -249,9 +250,11 @@ test('a nonzero prompt after a send remains a partial recovery until acknowledge
   const paths = resolvePaths()
   const saved = snapshot(server)
   saveSnapshot(paths, saved, 10)
+  let sent = false
   const result = await runRestore({
     paths, config, runtime: runtime(), snapshot: saved, mode: 'rehydrate',
-    executor: { ...noDispatch, async sendText() {}, async readRuntimeState() {
+    executor: { ...noDispatch, async sendText() { sent = true }, async readRuntimeState() {
+      if (!sent) return runtime()
       handleHookEvent({ paths, ...server, runtimeId: 'boot', phase: 'end', exitCode: 127 })
       return runtime({ liveProcesses: [{ ...live, isIdle: true }] })
     } }
@@ -270,7 +273,8 @@ test('observer failure never retries an accepted send or reports a verified proc
   let sends = 0
   const result = await runRestore({
     paths, config, runtime: runtime(), snapshot: snapshot(server), mode: 'rehydrate',
-    executor: { ...noDispatch, async sendText() { sends++ }, async readRuntimeState() { throw new Error('offline') } }
+    executor: { ...noDispatch, async sendText() { sends++ }, async readRuntimeState() { if (!sends) return runtime()
+      throw new Error('offline') } }
   })
   assert.equal(sends, 1)
   assert.equal(result.unverified, 1)
@@ -282,7 +286,7 @@ test('a queued command follows its PTY after a handle rotates and does not re-en
   const paths = resolvePaths()
   const saved = snapshot(server)
   saveSnapshot(paths, saved, 10)
-  handleHookRehydrate({ paths, config, runtimeId: 'boot', queued: true, ...server })
+  handleHookRehydrate({ paths, config, runtime: runtime(), runtimeId: 'boot', queued: true, ...server })
   const rotated = { ...server, handle: 'rotated' }
   const options = { config, snapshot: saved, journal: loadJournal(paths) }
   const before = previewRestore({ ...options, runtime: runtime({ terminals: [rotated] }) }).rows[0]
@@ -321,7 +325,7 @@ test('acknowledging a partial launch blocks the same command in another tab acro
   const options = { paths, runtime: runtime(), config, snapshot: saved }
   const before = previewRestore({ ...options, journal: loadJournal(paths), onlyUnclaimedForBoot: true })
   assert.equal(before.counts.willRelaunch, 0)
-  const hook = { config, paths, runtimeId: 'boot', ...other, cwd: server.cwd }
+  const hook = { config, paths, runtime: runtime(), runtimeId: 'boot', ...other, cwd: server.cwd }
   assert.equal(handleHookRehydrate(hook), null)
   assert.equal(loadJournal(paths).claims.boot.panes.other, 'acknowledged')
   const timer = await performSave({ ...options, runtime: runtime({ terminals: [other], liveProcesses: [{ ...live, ...other }] }),
@@ -352,7 +356,7 @@ test('the startup hook recognizes a transformed process in another saved PTY in 
   saveSnapshot(paths, snapshot(server, { ...server, ...other }), 10)
   handleHookEvent({ paths, ...other, phase: 'start', cwd: server.cwd, command: server.command, runtimeId: 'boot' })
   const launch = handleHookRehydrate({
-    paths, config, ...server, runtimeId: 'boot', queued: true,
+    paths, config, runtime: runtime(), ...server, runtimeId: 'boot', queued: true,
     readLiveProcesses: () => [{
       ...live, ...other, worktreeId: undefined, executable: 'node', command: 'node server.js', argv: ['node', 'server.js']
     }]
@@ -364,7 +368,7 @@ test('the startup hook recognizes a transformed process in another saved PTY in 
 test('a queued command cannot preserve a different command saved later on the same terminal', async () => {
   const paths = resolvePaths()
   saveSnapshot(paths, snapshot(server), 10)
-  handleHookRehydrate({ paths, config, ...server, runtimeId: 'boot', queued: true })
+  handleHookRehydrate({ paths, config, runtime: runtime(), ...server, runtimeId: 'boot', queued: true })
   const manual = await performSave({
     paths, config, runtime: runtime({ terminals: [server],
       liveProcesses: [{ ...live, command: 'npm run other', argv: ['npm', 'run', 'other'] }] }), trigger: 'manual'
@@ -375,4 +379,73 @@ test('a queued command cannot preserve a different command saved later on the sa
     trigger: 'timer', force: true
   })
   assert.ok(timer.ok && timer.snapshot.workspaces[0].panes[0].isIdleShell)
+})
+
+test('a branch change requires a fresh, individual decision even on the original PTY', async () => {
+  const state = runtime()
+  const base = { paths: resolvePaths(), snapshot: snapshot(server), config, runtime: state, mode: 'rehydrate' as const }
+  const expectedTargets = previewRestore(base).rows
+  const changed = runtime()
+  changed.workspaces[0].branch = 'feature'
+  let sends = 0
+  const executor = { ...noDispatch, async sendText() { sends++ }, async readRuntimeState() { return changed } }
+  await assert.rejects(() => runRestore({ ...base, expectedTargets, executor }), /confirm again/)
+  assert.equal(sends, 0)
+  assert.equal(loadJournal(base.paths).pending, null)
+  const options = { ...base, runtime: changed }
+  const row = previewRestore(options).rows[0]
+  assert.equal(row.decision, 'manual_only')
+  assert.match(row.reason, /main.*feature/)
+  assert.equal(previewRestore({ ...options, paneKeys: [row.key] }).rows[0].decision, 'will_relaunch')
+  assert.equal(previewRestore({ ...options, paneKeys: [row.key], onlyUnclaimedForBoot: true }).counts.willRelaunch, 0)
+  changed.workspaces[0].branch = 'other'
+  await assert.rejects(() => runRestore({ ...options, expectedTargets: [row], paneKeys: [row.key], executor }), /confirm again/)
+  assert.equal(sends, 0)
+})
+
+test('a moved workspace or missing or unknown host blocks even selected sends and leaves hook claims free', () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 5)
+  for (const change of [{ hostId: null }, { hostId: 'ssh:other' }, { path: '/elsewhere' }]) {
+    const state = runtime({ inspectDirectory() { throw new Error('must not probe this directory') } })
+    Object.assign(state.workspaces[0], change)
+    const row = previewRestore({ snapshot: saved, config, runtime: state, paneKeys: ['app::server'] }).rows[0]
+    assert.equal(row.decision, 'not_allowed')
+    assert.equal(row.command, undefined)
+    assert.equal(handleHookRehydrate({ paths, config, runtimeId: 'boot', runtime: state, ...server }), null)
+  }
+  assert.equal(handleHookRehydrate({ paths, config, runtimeId: 'boot', ...server }), null)
+  assert.equal(loadJournal(paths).claims.boot, undefined)
+})
+
+test('recheck each destination between sends and stop on changed identity', async () => {
+  const second = { ...server, ...other, command: 'npm test', argv: ['npm', 'test'] }
+  const sent: string[] = []
+  const saved = snapshot(server, second)
+  const options = { snapshot: saved, config: { ...config, timeout_ms: 40 }, runtime: runtime() }
+  const result = await runRestore({ ...options, paths: resolvePaths(), mode: 'rehydrate',
+    expectedTargets: previewRestore(options).rows,
+    executor: { ...noDispatch, async sendText(handle) { sent.push(handle) },
+      async readRuntimeState() { return sent.length ? runtime({ terminals: [server, { ...other, ptyId: 'replacement' }] }) : runtime() } }
+  })
+  assert.deepEqual(sent, ['server'])
+  assert.equal(result.failed, 1)
+})
+
+test('explicit copying accepts a distinct root but binds the chosen host, path and branch', () => {
+  const paths = resolvePaths()
+  const state = runtime()
+  const target = { ...state.workspaces[0], id: 'dest', path: '/dest', branch: 'other' }
+  state.workspaces.push(target)
+  const plan = () => planClone({ paths, runtime: state, config, sourceWorkspace: snapshot(server).workspaces[0], targetWorktreeId: 'dest' })
+  const first = plan()
+  assert.match(first.rows[0].notes.join(' '), /npm run dev/)
+  target.branch = 'next'
+  assert.notEqual(first.planId, plan().planId)
+  target.hostId = null
+  assert.equal(plan().rows[0].notes.join(' ').includes('npm run dev'), false)
+  target.hostId = 'local'
+  state.inspectDirectory = () => 'missing'
+  assert.equal(plan().rows[0].notes.join(' ').includes('npm run dev'), false)
 })

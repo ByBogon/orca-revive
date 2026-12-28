@@ -357,7 +357,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (!snapshot) throw new Error('No matching snapshot.')
       const [key] = selectedPaneKeys(snapshot, flags)!
       const ws = snapshot.workspaces.find(w => w.panes.some(p => w.worktreeId + '::' + p.handle === key))!
-      if ((ws.hostId && ws.hostId !== 'local') || acknowledgedPaneKeys(journal, id).has(key)) {
+      if (ws.hostId !== 'local' || acknowledgedPaneKeys(journal, id).has(key)) {
         throw new Error('Only local panes without interrupted recovery can be queued.')
       }
       const pane = ws.panes.find(p => ws.worktreeId + '::' + p.handle === key)!
@@ -423,11 +423,16 @@ export async function runCli(argv: string[]): Promise<number> {
       if (!config.auto_restore) return 0
       const ptyId = getString(flags, '--pty-id') || process.env.ORCA_PTY_ID
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
-      const { handleHookRehydrate } = await import('../core/engine')
+      const { handleHookRehydrate, createOrcaCliClient } = await import('../core/engine')
+      // A hook that cannot prove its current workspace must leave the claim to the worker.
+      let runtime
+      try {
+        runtime = await createOrcaCliClient(explicitOrcaBin).readRuntimeState()
+      } catch { return 0 }
       const { inspectLiveOrcaProcesses } = await import('../core/capture')
       const shell = getString(flags, '--shell') ?? process.env.SHELL?.split('/').pop()
       const relaunch = handleHookRehydrate({
-        shell,
+        runtime, shell,
         queued: shell === 'zsh' || shell === 'fish',
         readLiveProcesses: inspectLiveOrcaProcesses,
         paths,

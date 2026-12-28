@@ -191,6 +191,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     name: ws.name,
     path: ws.path,
     branch: ws.branch,
+    hostId: ws.hostId,
     projectId: ws.projectId ?? null,
     project: ws.project ?? null,
     kind: ws.kind,
@@ -288,6 +289,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     if (!cli || (cli.worktreeId && cli.worktreeId !== term.worktreeId)) return term
     return {
       ...term,
+      executionHostId: cli.executionHostId ?? term.executionHostId,
       connected: cli.connected,
       writable: cli.writable,
       orphaned: cli.orphaned,

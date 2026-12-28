@@ -1,3 +1,4 @@
+import { locationProbe, observedHost } from './location'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
@@ -161,9 +162,10 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
 
       const { terminals, visualLayouts } = termData
 
-      const termCountByWs = new Map<string, number>()
+      const termsByWs = new Map<string, LiveTerminalRecord[]>()
       for (const term of terminals) {
-        termCountByWs.set(term.worktreeId, (termCountByWs.get(term.worktreeId) ?? 0) + 1)
+        if (!termsByWs.has(term.worktreeId)) termsByWs.set(term.worktreeId, [])
+        termsByWs.get(term.worktreeId)!.push(term)
       }
 
       const wsMap = new Map<string, LiveWorkspaceSummary>()
@@ -180,7 +182,8 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
           projectId: typeof wt.repoId === 'string' ? wt.repoId : typeof wt.projectId === 'string' ? wt.projectId : null,
           project: typeof wt.repo === 'string' ? wt.repo : typeof wt.project === 'string' ? wt.project : null,
           kind: wt.kind === 'folder' ? 'folder' : 'worktree',
-          terminalCount: termCountByWs.get(id) ?? 0
+          hostId: observedHost(typeof wt.hostId === 'string' ? wt.hostId : null, termsByWs.get(id) ?? []),
+          terminalCount: termsByWs.get(id)?.length ?? 0
         })
       }
 
@@ -192,7 +195,8 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
             path: term.worktreePath,
             branch: term.branch ?? null,
             kind: 'worktree',
-            terminalCount: termCountByWs.get(term.worktreeId) ?? 0
+            hostId: observedHost(null, termsByWs.get(term.worktreeId) ?? []),
+            terminalCount: termsByWs.get(term.worktreeId)?.length ?? 0
           })
         }
       }
@@ -811,6 +815,7 @@ export function handleHookEvent(params: {
 }
 
 type HookRehydrateParams = {
+  runtime?: RuntimeStateSnapshot
   shell?: string
   queued?: boolean
   readLiveProcesses?: typeof inspectLiveOrcaProcesses
@@ -842,7 +847,7 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     claim('no-snapshot')
     return null
   }
-  const allPanes = latest.workspaces.filter(ws => !ws.hostId || ws.hostId === 'local').flatMap((ws) => ws.panes)
+  const allPanes = latest.workspaces.flatMap((ws) => ws.panes)
   const panes = allPanes
     .filter((pane) => !params.worktreeId || pane.worktreeId === params.worktreeId)
     .filter((pane) => !params.ptyId || !pane.ptyId || params.ptyId === pane.ptyId)
@@ -859,6 +864,12 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     claim('no-saved-pane')
     return null
   }
+  const saved = latest.workspaces.find(w => w.worktreeId === matched.worktreeId)
+  const runtime = params.runtime
+  if (!saved || !runtime) return null
+  const terminal = runtime.terminals.find(t => t.handle === params.handle && t.worktreeId === saved.worktreeId)
+  if (!terminal || (params.ptyId && terminal.ptyId && params.ptyId !== terminal.ptyId) ||
+      locationProbe(runtime)(saved, matched, terminal).state !== 'same') return null
   const acknowledged = acknowledgedPaneKeys(journal, latest.id)
   const key = launchClaim(matched)
   if (matched.autoRestoreBlocked || acknowledged.has(`${matched.worktreeId}::${matched.handle}`) ||
@@ -878,16 +889,16 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     claim('command-claimed')
     return null
   }
-  const processes = params.readLiveProcesses?.() ?? []
+  const processes = params.readLiveProcesses?.() ?? runtime.liveProcesses ?? []
   // Only the candidate lookup is restricted to this PTY. A different tab
   // may have already started the program, even under a changed process title.
   const terminals: LiveTerminalRecord[] = allPanes.filter((pane) => findLiveProcessForTerminal(pane, processes))
-  const runtime: RuntimeStateSnapshot = {
-    runtimeId: params.runtimeId, daemonGenerationId: params.runtimeId,
-    terminals, liveProcesses: processes, workspaces: [], visualLayouts: [],
-    observedAgents: [], historySessions: []
+  const observation: RuntimeStateSnapshot = {
+    ...runtime, runtimeId: params.runtimeId, daemonGenerationId: params.runtimeId,
+    terminals: [...runtime.terminals, ...terminals.filter(t => !runtime.terminals.some(live => live.handle === t.handle))],
+    liveProcesses: processes
   }
-  if (indexActivity(runtime, params.config, loadPaneHookRecords(params.paths))(matched)) {
+  if (indexActivity(observation, params.config, loadPaneHookRecords(params.paths))(matched)) {
     claim('already-running')
     return null
   }

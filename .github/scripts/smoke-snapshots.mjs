@@ -43,7 +43,7 @@ function snapshot(id, createdAtMs, task) {
   }
   writeFileSync(join(state, 'snapshots', id + '.json'), JSON.stringify({
     schemaVersion: 1, id, createdAt, createdAtMs, runtimeId: 'fixture', trigger: 'manual',
-    workspaces: [{ worktreeId: 'work', worktreePath, name: 'work', branch: 'main', panes: [pane] }],
+    workspaces: [{ worktreeId: 'work', worktreePath, hostId: 'local', name: 'work', branch: 'main', panes: [pane] }],
     summary: { workspaceCount: 1, paneCount: 1, commandPaneCount: 1, agentPaneCount: 0 }
   }))
 }

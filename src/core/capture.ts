@@ -1,3 +1,4 @@
+import { observedHost } from './location'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
@@ -678,7 +679,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         projectId: meta?.projectId ?? null,
         project: meta?.project ?? null,
         branch: meta?.branch ?? terminals[0]?.branch ?? null,
-        hostId: meta?.hostId ?? 'local',
+        hostId: observedHost(meta?.hostId, terminals),
         kind: meta?.kind ?? 'worktree',
         layout: layout ? JSON.parse(JSON.stringify(layout)) : null,
         panes

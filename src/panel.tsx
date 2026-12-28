@@ -161,6 +161,7 @@ function applyStatus(next: ReviveStatusResult): void {
     set(selectedPanes, selectedRows(next).filter((row) => {
       const prior = previous.get(row.key)
       return !individual(row) || (prior && individual(prior) && prior.command === row.command &&
+        JSON.stringify(prior.location) === JSON.stringify(row.location) &&
         prior.targetHandle === row.targetHandle && prior.targetPtyId === row.targetPtyId && prior.recoveryState === row.recoveryState)
     }).map((row) => row.key))
   }
@@ -340,8 +341,8 @@ async function handleRestore(mode: RestoreAction): Promise<void> {
     const res = await plugin.request('revive.restore', {
       mode, snapshotId: status.latest.id,
       paneKeys: rows.map((row) => row.key),
-      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection }) => ({
-        key, command, ...(requiresSelection ? { requiresSelection } : {}), ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
+      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection, location }) => ({
+        key, command, ...(location ? { location } : {}), ...(requiresSelection ? { requiresSelection } : {}), ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
       }))
     })
     // Individual choices authorize one attempt, even if the next observation is still uncertain.
