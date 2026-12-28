@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { installationShells } from './platform'
 import { installHooks } from './hooks'
 import { resolvePaths } from './paths'
 import { DEFAULT_CONFIG, formatConfigToml } from './toml'
@@ -19,13 +20,6 @@ export type InstallCliAndHooksResult = {
   }>
 }
 
-function detectDefaultShells(env: NodeJS.ProcessEnv): SupportedShell[] {
-  const shell = env.SHELL ?? ''
-  if (shell.endsWith('/zsh')) return ['zsh']
-  if (shell.endsWith('/fish')) return ['fish']
-  return ['bash']
-}
-
 export function installCliAndHooks(options: {
   repoRoot: string
   shells?: SupportedShell[]
@@ -36,6 +30,7 @@ export function installCliAndHooks(options: {
   dryRun?: boolean
 }): InstallCliAndHooksResult {
   const env = options.env ?? process.env
+  const shells = installationShells(options.shells, env)
   const home = options.homeDir ?? env.HOME ?? homedir()
   const binDir = options.binDir ?? join(home, '.local', 'bin')
   const binPath = join(binDir, 'orca-revive')
@@ -102,7 +97,6 @@ export function installCliAndHooks(options: {
     }
   }
 
-  const shells = options.shells && options.shells.length > 0 ? options.shells : detectDefaultShells(env)
   const hooks = installHooks({
     shells,
     binPath,

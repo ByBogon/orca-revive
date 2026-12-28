@@ -356,6 +356,7 @@ export function analyzeProcessTree(
 }
 
 export function inspectLiveOrcaProcesses(ptyHostPids?: number[]): DetectedLiveProcess[] {
+  if (process.platform !== 'linux' && process.platform !== 'darwin') return []
   const table = readProcessTable()
   if (table.length === 0) return []
   const pre = analyzeProcessTree(table, { ptyHostPids })

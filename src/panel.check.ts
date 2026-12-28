@@ -245,7 +245,11 @@ export default defineCheck({
             ...BASE_CONFIG, auto_restore: false, allowed_programs: [],
             fileKeys: ['auto_restore', 'allowed_programs'], settingsKeys: ['auto_save']
           },
-          install: BASE_INSTALL,
+          install: {
+            ...BASE_INSTALL,
+            support: { offlineSnapshots: true, installHook: false, inspectProcesses: false, sendShellCommand: false,
+              reason: 'Windows supports offline snapshots. Automatic shell recovery and hook installation are unavailable.' }
+          },
           spaces: [],
           workspaces: BASE_WORKSPACES,
           runtimeId: 'rt-check',

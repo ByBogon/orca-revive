@@ -1,3 +1,4 @@
+import { supportedShell } from '../core/platform'
 import { fileURLToPath } from 'node:url'
 import { resolveDaemonGenerationId, resolvePaths, resolveReviveBinary } from '../core/paths'
 import {
@@ -60,7 +61,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['space open', [1, OPEN_FLAGS]], ['space restore', [1, OPEN_FLAGS]], ['space delete', [1, ['--dry-run']]],
   ['clone', [0, CLONE_FLAGS]], ['migrate', [0, CLONE_FLAGS]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
-  ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]],
+  ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]], ['pwsh-input', [0, ['--snapshot', '--pane']]],
   ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
 ])
 
@@ -207,6 +208,8 @@ Commands:
   uninstall [--shell zsh|bash|fish] [--dry-run] [--yes]
                                           Remove shell hooks from rc files
   init <zsh|bash|fish>                    Print shell hook integration code
+  init pwsh                               Print the opt-in PowerShell 7 input helper
+  pwsh-input --snapshot <id> --pane <handle>   Format one reviewed program for the current directory
   hook-event --phase <start|end> [...]    Internal shell hook recorder
   hook-rehydrate [--cwd <dir>]            Internal shell startup relaunch lookup
 `
@@ -226,10 +229,9 @@ async function confirmPrompt(question: string): Promise<boolean> {
 
 function parseShells(shellFlag: string | undefined): SupportedShell[] {
   if (!shellFlag) {
-    const envShell = process.env.SHELL ?? ''
-    if (envShell.endsWith('/zsh')) return ['zsh']
-    if (envShell.endsWith('/fish')) return ['fish']
-    return ['bash']
+    const shell = supportedShell(process.env.SHELL)
+    if (!shell) throw new Error('Unknown shell. Select --shell zsh, bash or fish on macOS or Linux.')
+    return [shell]
   }
   const items = shellFlag.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
   for (const item of items) {
@@ -290,6 +292,7 @@ function printStatusHuman(status: ReviveStatusResult): void {
       `  allowed_programs=${status.config.allowed_programs.length > 0 ? status.config.allowed_programs.join(', ') : 'none'}\n`
   )
   process.stdout.write('\nShell hooks:\n')
+  if (status.install.support) process.stdout.write('  ' + status.install.support.reason + '\n')
   for (const s of status.install.shells) {
     process.stdout.write(`  - ${s.shell}: ${s.state} (${s.rcPath})\n`)
   }
@@ -340,6 +343,34 @@ export async function runCli(argv: string[]): Promise<number> {
         process.stdout.write(`${ok} OK, ${warning} warning(s), ${error} error(s).\n`)
       }
       return result.counts.error ? 1 : 0
+    }
+
+    if (cmd === 'pwsh-input') {
+      const id = getString(flags, '--snapshot')
+      if (!id || getList(flags, '--pane').length !== 1) throw new Error('Specify one --snapshot ID and one --pane.')
+      const { retainedSnapshot, acknowledgedPaneKeys } = await import('../core/storage')
+      const { loadConfigFile } = await import('../core/toml')
+      const { powerShellInput } = await import('../core/pwsh')
+      const journal = loadJournal(paths)
+      if (journal.pending) throw new Error('Recovery pending. Inspect it first.')
+      const snapshot = retainedSnapshot(paths, id)
+      if (!snapshot) throw new Error('No matching snapshot.')
+      const [key] = selectedPaneKeys(snapshot, flags)!
+      const ws = snapshot.workspaces.find(w => w.panes.some(p => w.worktreeId + '::' + p.handle === key))!
+      if ((ws.hostId && ws.hostId !== 'local') || acknowledgedPaneKeys(journal, id).has(key)) {
+        throw new Error('Only local panes without interrupted recovery can be queued.')
+      }
+      const pane = ws.panes.find(p => ws.worktreeId + '::' + p.handle === key)!
+      const input = powerShellInput(pane, loadConfigFile(paths.configFile).config, process.cwd())
+      if (asJson) emitJson({ result: { input } })
+      else process.stdout.write(input + '\n')
+      return 0
+    }
+
+    if (cmd === 'init' && sub === 'pwsh') {
+      const { powerShellInit } = await import('../core/pwsh')
+      process.stdout.write(powerShellInit(process.execPath, fileURLToPath(new URL('../../bin/orca-revive.mjs', import.meta.url))))
+      return 0
     }
 
     if (cmd === 'init') {
@@ -396,6 +427,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const { inspectLiveOrcaProcesses } = await import('../core/capture')
       const shell = getString(flags, '--shell') ?? process.env.SHELL?.split('/').pop()
       const relaunch = handleHookRehydrate({
+        shell,
         queued: shell === 'zsh' || shell === 'fish',
         readLiveProcesses: inspectLiveOrcaProcesses,
         paths,

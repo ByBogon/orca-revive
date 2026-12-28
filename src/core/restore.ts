@@ -13,6 +13,7 @@ import {
   orcaResumeAgentId,
   shellQuote
 } from './agents'
+import { destinationSupport } from './platform'
 import { indexActivity, pendingLaunch } from './activity'
 import { currentPaneHook, findLiveProcessForTerminal } from './capture'
 import { verifyLaunches } from './verification'
@@ -260,7 +261,10 @@ export function previewRestore(params: {
       const match = matches?.get(pane)
       const live = match?.terminal ?? null
       const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
-      const evalResult = buildCommandForPane(pane, params.config, target?.cwd || ws.worktreePath)
+      const support = destinationSupport(ws.hostId, live?.executionHostId, params.runtime.workspaces.find(w => w.id === ws.worktreeId)?.hostId)
+      const evalResult = support.sendShellCommand
+        ? buildCommandForPane(pane, params.config, target?.cwd || ws.worktreePath)
+        : { allowed: false, isAgent: Boolean(pane.agent), reason: support.reason, command: undefined }
       const program = pane.agent
         ? pane.agent.launcherExecutable ?? pane.agent.agent
         : pane.executable ?? 'shell'
@@ -693,6 +697,7 @@ function commandForCopy(
 function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string, targetId?: string) {
   const scheduled = new Set<string>()
   const { runtime, config } = params
+  const support = destinationSupport(ws.hostId, runtime.workspaces.find(w => w.id === targetId)?.hostId)
   const hooks = loadPaneHookRecords(params.paths)
   const running = indexActivity(runtime, config, hooks)
   const boot = loadJournal(params.paths).claims[runtime.daemonGenerationId ?? runtime.runtimeId]
@@ -704,7 +709,8 @@ function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath:
       const subject = pane.agent ? 'agent session' : 'command'
       const checkLive = Boolean(pane.agent || targetId)
       let blocked: string | undefined
-      if (pane.agent && agentRestoreMode(config) === 'manual') blocked = 'manual agent recovery only'
+      if (!support.sendShellCommand) blocked = support.reason
+      else if (pane.agent && agentRestoreMode(config) === 'manual') blocked = 'manual agent recovery only'
       else if (pane.agent && runtime.agentListIncomplete) blocked = 'Orca agent list unavailable or incomplete'
       else if (checkLive && running(destination)) blocked = subject + ' is already running'
       else if (key && checkLive && pendingLaunch(boot?.launches?.[key], runtime, hooks)) blocked = subject + ' awaiting review'

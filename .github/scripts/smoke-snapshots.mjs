@@ -1,9 +1,14 @@
 // Exercise the CLI on native paths without a running Orca instance or a shell.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+
+if (!process.features?.typescript && !process.execArgv.includes('--experimental-strip-types')) {
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', ...process.argv.slice(1)], { stdio: 'inherit' })
+  process.exit(result.status ?? 1)
+}
 
 const cli = resolve('bin/orca-revive.mjs')
 const root = mkdtempSync(join(tmpdir(), 'revive snapshot '))
@@ -12,6 +17,7 @@ const worktreePath = join(root, '작업 폴더')
 const env = {
   ...process.env,
   HOME: root,
+  SHELL: process.platform === 'win32' ? 'pwsh' : '/bin/bash',
   USERPROFILE: root,
   ZDOTDIR: root,
   XDG_CONFIG_HOME: join(root, 'config'),
@@ -48,6 +54,11 @@ try {
   const { config } = result('status')
   assert.equal(config.auto_save, false)
   assert.equal(config.auto_restore, false)
+  const unsupported = spawnSync(process.execPath, [cli, 'install', '--yes'], {
+    cwd: root, env: { ...env, SHELL: 'pwsh' }, encoding: 'utf8'
+  })
+  assert.notEqual(unsupported.status, 0)
+  assert.equal(existsSync(join(root, '.bashrc')), false)
   assert.deepEqual(config.allowed_programs, [])
   assert.equal(config.agent_restore_mode, 'fallback')
 
@@ -68,7 +79,32 @@ try {
   assert.equal(rows.length, 1)
   assert.equal(rows[0].cwd, worktreePath)
   assert.equal(rows[0].decision, 'not_allowed')
-  assert.match(rows[0].reason, /Orca unavailable/)
+  if (process.platform === 'win32') {
+    const { resolveOrcaBinary } = await import('../../src/core/paths.ts')
+    const search = { HOME: root, PATH: root + ';' + worktreePath }
+    writeFileSync(join(root, 'orca.cmd'), 'exit 1')
+    assert.equal(resolveOrcaBinary(undefined, search), null)
+    const exe = join(worktreePath, 'orca.exe')
+    copyFileSync(process.execPath, exe)
+    assert.equal(resolveOrcaBinary(undefined, search), exe)
+    assert.match(rows[0].reason, /Windows/)
+    assert.equal(result('status').install.support.installHook, false)
+  } else {
+    assert.match(rows[0].reason, /Orca unavailable/)
+  }
+  if (process.platform === 'win32' || process.env.REVIVE_TEST_PWSH) {
+    const init = join(root, 'temporary profile.ps1')
+    writeFileSync(init, run('init', 'pwsh'))
+    const observed = execFileSync(process.env.REVIVE_TEST_PWSH || 'pwsh', ['-NoProfile', '-NonInteractive', '-Command', [
+      "$ErrorActionPreference = 'Stop'",
+      '. $env:REVIVE_INIT', '. $env:REVIVE_INIT',
+      "if (-not (Get-Command Set-ReviveInput)) { throw 'missing command' }",
+      "& $env:REVIVE_NODE $env:REVIVE_CLI pwsh-input --snapshot second --pane term_1"
+    ].join('; ')], { cwd: worktreePath, encoding: 'utf8', env: {
+      ...env, REVIVE_NODE: process.execPath, REVIVE_INIT: init, REVIVE_CLI: cli, POWERSHELL_TELEMETRY_OPTOUT: '1', POWERSHELL_UPDATECHECK: 'Off'
+    } })
+    assert.equal(observed.trim(), "& 'npm' 'run' 'build'")
+  }
   assert.ok(!result('recovery', 'inspect').pending)
   console.log('Offline snapshot checks passed on', process.platform, process.version)
 } finally {

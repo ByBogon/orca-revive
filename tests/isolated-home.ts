@@ -10,7 +10,7 @@ export function isolateTestHome(): void {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'revive-home-'))
     const overrides: NodeJS.ProcessEnv = {
-      HOME: root, ZDOTDIR: root, XDG_CONFIG_HOME: join(root, '.config'), XDG_STATE_HOME: join(root, '.state'),
+      HOME: root, USERPROFILE: root, SHELL: '/bin/zsh', ZDOTDIR: root, XDG_CONFIG_HOME: join(root, '.config'), XDG_STATE_HOME: join(root, '.state'),
       ORCA_USER_DATA_PATH: join(root, 'orca'), ORCA_REVIVE_CONFIG_DIR: join(root, 'config'),
       ORCA_REVIVE_STATE_DIR: join(root, 'state'), CODEX_HOME: join(root, '.codex'),
       CLAUDE_CONFIG_DIR: join(root, '.claude'), PI_CODING_AGENT_DIR: join(root, '.pi'),

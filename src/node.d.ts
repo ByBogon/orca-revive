@@ -60,6 +60,7 @@ declare module 'node:fs' {
   export function closeSync(fd: number): void
   export function existsSync(path: string): boolean
   export function fsyncSync(fd: number): void
+  export function realpathSync(path: string): string
   export function lstatSync(path: string): Stats
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): string | undefined
   export function mkdtempSync(prefix: string): string
@@ -91,6 +92,7 @@ declare module 'node:path' {
   export function relative(from: string, to: string): string
   export function resolve(...paths: string[]): string
   export const sep: string
+  export const delimiter: string
 }
 
 declare module 'node:os' {

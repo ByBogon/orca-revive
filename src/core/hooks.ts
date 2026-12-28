@@ -4,6 +4,8 @@ import { shellQuote } from './agents'
 import { rcPathForShell } from './paths'
 import type { HookFileStatus, HookInstallStatus, SupportedShell } from './types'
 
+import { installationShells, localSupport } from './platform'
+
 export const HOOK_BLOCK_START = '# >>> orca-revive >>>'
 export const HOOK_BLOCK_END = '# <<< orca-revive <<<'
 
@@ -230,6 +232,7 @@ export function inspectHookStatus(
 ): HookInstallStatus {
   const shells: SupportedShell[] = ['zsh', 'bash', 'fish']
   return {
+    support: localSupport(env),
     shells: shells.map((shell) => inspectHookFile(shell, env, homeDir)),
     binPath
   }
@@ -267,7 +270,7 @@ export function installHooks(options: {
   dryRun?: boolean
 }): Array<{ shell: SupportedShell; rcPath: string; action: 'install' | 'update' | 'unchanged'; block: string }> {
   const results: Array<{ shell: SupportedShell; rcPath: string; action: 'install' | 'update' | 'unchanged'; block: string }> = []
-  for (const shell of options.shells) {
+  for (const shell of installationShells(options.shells, options.env ?? process.env)) {
     const rcPath = rcPathForShell(shell, options.env, options.homeDir)
     const block = generateHookBlock(shell, options.binPath)
     const existing = existsSync(rcPath) ? readFileSync(rcPath, 'utf8') : ''

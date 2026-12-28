@@ -306,7 +306,16 @@ export type HookFileStatus = {
   detail?: string
 }
 
+export type PlatformSupport = {
+  offlineSnapshots: boolean
+  inspectProcesses: boolean
+  installHook: boolean
+  sendShellCommand: boolean
+  reason: string
+}
+
 export type HookInstallStatus = {
+  support?: PlatformSupport
   shells: HookFileStatus[]
   binPath: string | null
 }

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export type RevivePaths = {
   configDir: string
@@ -81,8 +81,8 @@ function isExecutable(filePath: string): boolean {
 
 function findOnPath(name: string, pathEnv: string | undefined): string | null {
   if (!pathEnv) return null
-  for (const dir of pathEnv.split(':')) {
-    if (!dir) continue
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir || !isAbsolute(dir)) continue
     const candidate = join(dir, name)
     if (isExecutable(candidate)) {
       return candidate
@@ -96,22 +96,26 @@ export function resolveOrcaBinary(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = env.HOME ?? homedir()
 ): string | null {
-  if (explicit !== undefined) return isExecutable(explicit) ? explicit : null
+  const win32 = process.platform === 'win32'
+  const name = win32 ? 'orca.exe' : 'orca'
+  const usable = (value: string) => (!win32 || (isAbsolute(value) && /\.exe$/i.test(value))) && isExecutable(value)
+  if (explicit !== undefined) return usable(explicit) ? explicit : null
   const directCandidates = [
     env.ORCA_BIN,
     env.ORCA_CLI_COMMAND,
-    env.ORCA_CLI_BIN_DIR ? join(env.ORCA_CLI_BIN_DIR, 'orca') : undefined
+    env.ORCA_CLI_BIN_DIR ? join(env.ORCA_CLI_BIN_DIR, name) : undefined
   ]
 
   for (const candidate of directCandidates) {
-    if (candidate && existsSync(candidate) && isExecutable(candidate)) {
+    if (candidate && usable(candidate)) {
       return candidate
     }
   }
 
-  const fromPath = findOnPath('orca', env.PATH)
+  const fromPath = findOnPath(name, env.PATH)
   if (fromPath) return fromPath
 
+  if (win32) return null
   const fallbacks = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
     '/usr/local/bin/orca',

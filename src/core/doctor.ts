@@ -1,5 +1,6 @@
 import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { localSupport } from './platform'
 import { inspectHookStatus } from './hooks'
 import { resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
 import { inspectLatestSnapshot, isLockHeld, listNamedSpaces, listSnapshots, loadJournal, loadMigrationLedger } from './storage'
@@ -38,13 +39,17 @@ export function runDiagnostics(paths: RevivePaths, options: {
   if (resolveOrcaBinary(options.orcaBin)) add('orca', 'ok', 'Orca CLI is executable. Connection was not tested.')
   else add('orca', 'error', 'Orca CLI was not found or is not executable.', 'Check PATH or pass --orca-bin with the executable path.')
 
+  const support = localSupport()
+  add('platform', support.installHook ? 'ok' : 'warning', support.reason,
+    support.installHook ? undefined : 'Use list, diff, pin or preview on existing snapshots.')
   const bin = resolveReviveBinary()
   if (bin) add('cli', 'ok', 'orca-revive is available to shell hooks.')
   else add('cli', 'warning', 'orca-revive is not on the shell search path.', 'Use Install CLI & hook in Setup if you need shell integration.')
 
   const { shells } = inspectHookStatus(bin)
   const hooks = shells.map((s) => s.shell + ' ' + s.state).join(', ')
-  if (shells.some((s) => s.state === 'unreadable' || s.state === 'update_needed') ||
+  if (!support.installHook) add('hooks', 'warning', support.reason)
+  else if (shells.some((s) => s.state === 'unreadable' || s.state === 'update_needed') ||
       !shells.some((s) => s.state === 'installed')) {
     add('hooks', 'warning', hooks, 'Hooks are optional. Review orca-revive install --dry-run for your shell.')
   } else add('hooks', 'ok', hooks)

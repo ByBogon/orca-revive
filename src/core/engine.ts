@@ -12,6 +12,7 @@ import {
 import { indexActivity, pendingLaunch } from './activity'
 import { buildSnapshotFromInputs, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
 import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
+import { platformSupport } from './platform'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
@@ -810,6 +811,7 @@ export function handleHookEvent(params: {
 }
 
 type HookRehydrateParams = {
+  shell?: string
   queued?: boolean
   readLiveProcesses?: typeof inspectLiveOrcaProcesses
   paths: RevivePaths
@@ -823,7 +825,7 @@ type HookRehydrateParams = {
 }
 
 export function handleHookRehydrate(params: HookRehydrateParams): string | null {
-  if (!params.config.auto_restore) return null
+  if (!params.config.auto_restore || !platformSupport(process.platform, params.shell ?? process.env.SHELL, 'local').sendShellCommand) return null
   const lock = withOperationLockSync(params.paths, 'hook-rehydrate', () => claimHookRelaunch(params))
   return lock.locked ? lock.value : null
 }
@@ -840,7 +842,7 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     claim('no-snapshot')
     return null
   }
-  const allPanes = latest.workspaces.flatMap((ws) => ws.panes)
+  const allPanes = latest.workspaces.filter(ws => !ws.hostId || ws.hostId === 'local').flatMap((ws) => ws.panes)
   const panes = allPanes
     .filter((pane) => !params.worktreeId || pane.worktreeId === params.worktreeId)
     .filter((pane) => !params.ptyId || !pane.ptyId || params.ptyId === pane.ptyId)

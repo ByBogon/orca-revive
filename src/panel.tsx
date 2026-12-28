@@ -1269,6 +1269,12 @@ export default function Panel() {
         <Tab value="setup" label="Setup" icon="settings">
           <Stack gap="sm">
             {diagnosticsCard(isBusy)}
+            {status.install.support && !status.install.support.installHook ? (
+              <Callout tone="warning" title="Offline snapshots available">
+                <Text size="sm">{status.install.support.reason}</Text>
+                <Text size="xs">List, compare, pin and preview saved snapshots.</Text>
+              </Callout>
+            ) : null}
             <Card title="Shell hooks">
               <Stack gap="xs">
                 <KeyValue
@@ -1284,13 +1290,13 @@ export default function Panel() {
                       <Button
                         size="sm"
                         variant="solid"
-                        disabled={isBusy}
+                        disabled={isBusy || status.install.support?.installHook === false}
                         onPress={() => void handleInstallCli()}
                       >
                         {busy === 'install' ? 'Installing...' : 'Install CLI & hook'}
                       </Button>
                     </Row>
-                    <Code block>orca-revive install</Code>
+                    {status.install.support?.installHook === false ? null : <Code block>orca-revive install</Code>}
                   </Stack>
                 ) : null}
               </Stack>
