@@ -13,6 +13,7 @@
   - `spaces/<slug>.json`
   - `panes/<sanitized-handle>.json`
   - `pwsh/<nonce>.ready` and `pwsh/<nonce>.reply` for a pending Windows PowerShell 7 or WSL2 first prompt
+  - `wsl/<scope>.json` for the latest WSL2 outcome per installation, with up to 32 records containing only `code` and `at` (Unix milliseconds)
   - `observed-sessions.json`
   - `migrated.json`
 
@@ -32,7 +33,10 @@ On native Windows the PID file is under `%APPDATA%\orca\daemon` unless `ORCA_USE
 
 ## WSL2 startup
 
-- Windows CLI `install|uninstall --wsl <distro> --shell bash|zsh|fish` owns a separate profile block for each selected guest. The hook passes a bounded NUL-separated record on stdin to Windows Node.js. The worker uses the existing Windows first-prompt handoff. The panel offers the command in Setup.
+- Windows Setup and CLI `install|uninstall --wsl <distro> --shell bash|zsh|fish` manage one marked profile block per guest shell. The hook passes a bounded NUL-separated record on stdin to Windows Node.js. The worker uses the existing Windows first-prompt handoff.
+- `revive.wsl.inspect` accepts optional `distro` and `start` fields. Discovery joins installed, running and version lists by name. Only a named guest with `start: true` can be selected for inspection while stopped. The result describes the selected guest, connection, shell availability, profile status and last outcome.
+- `revive.wsl.change` accepts `distro`, `shell`, `action` (`install` also updates a managed block, `uninstall` removes it) and the exact `revision` from inspection. The worker rechecks the profile, derives all paths, verifies the prior contents before replacement and inspects the result.
+- A rejected WSL2 reply may include a fixed `reason` code. Only matching proofs authorize a launch. The guest reports local prompt skips separately from the exit of a restored program. Windows `doctor` reports `wsl` and, if available, `wsl-startup`. Shared summaries omit the reason and timestamp.
 - Optional `wsl` metadata on a schema 1 pane or hook records distribution, numeric Linux UID, shell, installation ID and a digest of the VM boot UUID plus PID 1 start ticks. The request binds the installation and boot with digests. The response identifies exactly one matching local launch. Ordinary commands use a canonical display string and a separate argument array. Agent launches require a verified selector.
 - Some WSL panes expose only `ORCA_TERMINAL_HANDLE`. The worker joins a unique handle to the live CLI layout, checks every supplied identifier and requires the saved workspace, tab and leaf. For a managed host, only `environment list` records with `orcadDeployment.kind = wsl` establish the distribution. A missing or conflicting host record blocks the handoff.
 - PowerShell, generic shell dispatch and worktree copies cannot launch a WSL payload. The guest resolves the approved executable and changes directory before passing individual arguments to it. The worker never transports executable text in a ready or reply file.

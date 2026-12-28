@@ -76,7 +76,11 @@ Recovery requires a verified local host, matching working directory and a fresh 
 
 ### Windows and WSL2
 
-Install a guest hook only in a trusted WSL2 distribution. Windows interop lets guest programs run Windows applications with your account's permissions. `install --wsl` and `uninstall --wsl` explicitly start the named distribution, including previews. The CLI verifies WSL2 and the selected user's profile path. It refuses symlinked, non-UTF-8 or ambiguous profile blocks and checks the previous contents before replacement. Keep the guest profile, Windows helper paths and state directory protected.
+Use trusted WSL2 distributions. Windows interop lets guest programs run Windows applications with your account's permissions. Opening Setup lists distributions and runs a fixed inspection helper in the selected running guest. It checks shell availability, node.exe interop and profile metadata. Stopped guests require **Start and inspect**. The Windows CLI commands `install --wsl` and `uninstall --wsl` start the named distribution, including previews.
+
+An edit or CLI preview reads the selected profile into Windows memory. The panel sends only the distribution, shell, operation and reviewed revision. Revive refuses symlinked, non-UTF-8 or ambiguous profile blocks and checks the previous contents before replacement. Keep the guest profile, Windows helper paths and state directory protected.
+
+Windows diagnostics list distributions without probing guest profiles. Revive retains the latest WSL2 startup code and time in `wsl/` under the Windows state directory, keyed by a digest of the installation identity. It keeps up to 32 records. Shared diagnostic summaries include only the ID and level of these checks. Startup codes cannot authorize launches or clear journal entries.
 
 The hook sends the typed line over stdin to Windows Node.js for parsing. It also passes the distribution, Linux UID, shell, installation ID, guest boot data, terminal identifiers, working directory, exit status and supported profile selectors. Ordinary command arguments may contain sensitive information. Agent prompt text is discarded. Only enable programs and projects you trust. PATH resolution and project scripts run with the guest user's permissions. An interrupted handoff can leave an unverified claim. Inspect the pane before taking manual action.
 

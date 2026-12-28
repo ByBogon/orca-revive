@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Discover WSL2 distributions and their guest shells in Windows Setup. Start stopped guests explicitly and install, update or remove a single shell hook from the panel.
+- Show WSL2 connection checks and the last startup decision per hook. Windows `doctor` reports running guest counts and the most recent outcome. Shared summaries keep only check IDs and levels for these checks.
 - Add opt-in WSL2 startup recovery for Bash, Zsh and Fish through Windows Node.js. Match the saved distribution, Linux user, installed hook and Orca pane before launching a program.
 - Exercise guest profile installation, interactive capture, changed PTYs, literal arguments, duplicate prevention and removal in a disposable WSL2 distribution on Windows Server 2025.
 - Add opt-in Windows automatic recovery for local PowerShell 7 panes. Setup installs a removable profile hook. The worker checks the pane, running sessions and effective settings before a single launch at the first empty prompt.

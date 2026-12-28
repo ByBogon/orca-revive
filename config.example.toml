@@ -5,8 +5,8 @@
 # A symlinked parent directory (~/.config/orca-revive) is allowed.
 
 # On Windows keep Revive enabled. Setup covers PowerShell 7 and WSL2.
-# For a WSL2 guest run from a Windows checkout (replace Ubuntu and bash):
-# node .\bin\orca-revive.mjs install --wsl Ubuntu --shell bash --dry-run
+# In Setup > WSL2 startup, select a trusted distribution and shell to install its hook.
+# Use Refresh WSL to check the connection and the last startup for that shell.
 # Automatic launch is limited to the first empty prompt in the same pane.
 auto_restore = false
 auto_save = false
