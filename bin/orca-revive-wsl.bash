@@ -25,6 +25,7 @@ if [[ $1 == --probe || $1 == --update ]]; then
     [[ -x $node && -n ${WSL_INTEROP-} ]]
     if [[ $5 == install ]]; then
       type -P "$2" >/dev/null
+      type -P stty >/dev/null
       "$node" -e 'process.exit(process.platform === "win32" ? 0 : 1)'
     fi
     printf '%s\0' "$WSL_DISTRO_NAME" "$UID" "$rc" "$node" "$0"
@@ -59,6 +60,16 @@ shift
 stat=$(</proc/1/stat) || exit 0
 read -ra fields <<< "${stat##*) }"
 boot=$(</proc/sys/kernel/random/boot_id):${fields[19]}
+# A canonical tty reports no readable data until Enter. Temporarily expose
+# partial lines to a non-consuming poll and restore all original tty flags.
+empty_prompt() (
+  [[ -t 0 && -t 1 ]] || exit 1
+  saved=$(stty -g) || exit 1
+  trap 'stty "$saved" || exit 1' EXIT
+  trap 'exit 1' HUP INT TERM
+  stty -icanon min 1 time 0 || exit 1
+  ! read -rt 0
+)
 bridge() {
   local mode=$1 code=$2
   shift 2
@@ -76,7 +87,7 @@ case "$phase" in
     ;;
   end) bridge end "${1:-0}" ;;
   prompt)
-    [[ -t 0 && -t 1 ]] && ! read -rt 0 || exit 0
+    empty_prompt || exit 0
     reply=$(bridge prompt '') || exit 0
     mapfile -t plan <<< "$reply"
     [[ ${#plan[@]} -ge 6 && ${plan[0]} == revive-wsl-v1 && ${plan[-1]} == end ]] || exit 0
@@ -89,9 +100,9 @@ case "$phase" in
       *) exit 0 ;;
     esac
     exe=$(type -P -- "${plan[4]}") || exit 0
-    [[ $exe == /* && -f $exe && -x $exe ]] && ! read -rt 0 || exit 0
+    [[ $exe == /* && -f $exe && -x $exe ]] && empty_prompt || exit 0
     bridge launch '' "${plan[@]:4}" >/dev/null || exit 0
-    if read -rt 0; then bridge end 0; exit 0; fi
+    if ! empty_prompt; then bridge end 0; exit 0; fi
     "$exe" "${plan[@]:5}"
     bridge end "$?"
     ;;
