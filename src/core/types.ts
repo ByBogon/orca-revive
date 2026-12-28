@@ -162,6 +162,7 @@ export type DirectoryState = 'present' | 'missing' | 'unknown'
 export type RecoveryLocation = { hostId: string; path: string; branch: string | null; bootId: string }
 
 export type PanePreviewRow = {
+  observedAt?: string
   location?: RecoveryLocation
   locationState?: LocationState
   destinationUnavailable?: boolean
@@ -238,7 +239,16 @@ export type AcknowledgedRecovery = {
   targetKeys?: string[]
 }
 
+export type RecheckInput = { snapshotId: string; paneKey: string; observedAt: string }
+export type RecheckResult = {
+  state: 'confirmed' | 'elsewhere' | 'queued' | 'unverified' | 'failed' | 'stale'
+  reasonCode: string
+  focusHandle?: string
+}
+
 export type LaunchObservation = {
+  snapshotId?: string
+  paneKey?: string
   state: 'queued' | 'unverified' | 'verified' | 'failed'
   handle: string
   ptyId?: string

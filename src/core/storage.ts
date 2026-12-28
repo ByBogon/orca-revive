@@ -513,6 +513,7 @@ export function recordTargetProgress(
   }
   if (progress.launchKey && target.handle && progress.verification) {
     rememberLaunch(journal, journal.pending.runtimeId, progress.launchKey, {
+      snapshotId: journal.pending.snapshotId, paneKey: target.targetKey,
       state: progress.verification, handle: target.handle, ptyId: target.ptyId, updatedAt: target.updatedAt
     })
   }
@@ -561,7 +562,13 @@ function rememberLaunch(journal: RecoveryJournal, boot: string, key: string, obs
   const launches = journal.claims[boot].launches ??= {}
   // Only unresolved observations need to outlive a completed recovery.
   if (observation.state === 'verified') delete launches[key]
-  else launches[key] = observation
+  else {
+    const prior = launches[key]
+    if (prior && Date.parse(prior.updatedAt) >= Date.parse(observation.updatedAt)) {
+      observation.updatedAt = new Date(Date.parse(prior.updatedAt) + 1).toISOString()
+    }
+    launches[key] = observation
+  }
 }
 
 export function completeMutation(
@@ -587,7 +594,8 @@ export function completeMutation(
 }
 
 export function markBootPaneClaimed(
-  paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, launchKey?: string
+  paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, launchKey?: string,
+  snapshotId?: string, savedKey?: string
 ): void {
   const journal = loadJournal(paths)
   const panes = claimsFor(journal, runtimeId)
@@ -597,7 +605,7 @@ export function markBootPaneClaimed(
     panes[launchKey] = decision
     if (decision === 'queued' || decision === 'unverified') {
       rememberLaunch(journal, runtimeId, launchKey, {
-        state: decision, handle: paneKey, ptyId, updatedAt: new Date().toISOString()
+        state: decision, snapshotId, paneKey: savedKey, handle: paneKey, ptyId, updatedAt: new Date().toISOString()
       })
     }
   }

@@ -852,9 +852,9 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   if (journal.pending) return null
   const claims = journal.claims[params.runtimeId]?.panes
   if (claims?.[params.handle] || (params.ptyId && claims?.[params.ptyId])) return null
-  const claim = (decision: string, launchKey?: string) =>
-    markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, launchKey)
   const latest = loadLatestSnapshot(params.paths)
+  const claim = (decision: string, launchKey?: string, savedKey?: string) =>
+    markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, launchKey, latest?.id, savedKey)
   if (!latest) {
     claim('no-snapshot')
     return null
@@ -914,6 +914,6 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     claim('already-running')
     return null
   }
-  claim(params.queued ? 'queued' : 'unverified', key)
+  claim(params.queued ? 'queued' : 'unverified', key, matched.worktreeId + '::' + matched.handle)
   return decision.command
 }

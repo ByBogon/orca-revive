@@ -33,6 +33,7 @@ import {
   pruneObservedSessionEntries,
   saveObservedSessions
 } from './core/storage'
+import { recheckLaunch } from './core/verification'
 import { DEFAULT_CONFIG, inspectConfigFile, loadConfigFile } from './core/toml'
 import type {
   LiveTerminalRecord,
@@ -1053,6 +1054,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
       await emitChanged(orca, nextStatus)
       return { result: res.result, status: nextStatus }
+    })
+  )
+
+  activeDisposables.push(
+    orca.panels.handle('revive.recovery.recheck', async (input) => {
+      if (await readFixture(orca)) return { state: 'unverified' as const, reasonCode: 'fixture' }
+      const { config } = await loadEffectiveConfig(orca)
+      return recheckLaunch(resolvePaths(), input, config, () => readRuntimeFromHost(orca, true))
     })
   )
 

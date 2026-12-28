@@ -29,10 +29,12 @@ import {
   type TableRow,
   type Tone
 } from 'orca'
-import type { DiagnosticReport, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
+import type { DiagnosticReport, RecheckResult, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
 
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
 const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
+type Observation = { observedAt: string; result: RecheckResult }
+const observations = atom<Record<string, Observation>>('observations', {})
 const readinessFilter = atom('readinessFilter', '')
 const statusAtom = atom<ReviveStatusResult | null>('status', null)
 // An empty selection follows the newest snapshot. Only status.latest identifies the displayed plan.
@@ -102,7 +104,42 @@ function priority(row: Pane): number {
   return canSelect(row) ? 3 : 4
 }
 
+function observation(row: Pane): RecheckResult | undefined {
+  const item = read(observations)[row.key]
+  return item && item.observedAt === row.observedAt ? item.result : undefined
+}
+
+const recheckLabels = {
+  confirmed: 'Confirmed in target pane', elsewhere: 'Running in another pane', queued: 'Awaiting Enter',
+  failed: 'Shell reported failure', stale: 'Attempt changed. Refresh before continuing.', unverified: 'Still unverified'
+}
+
+async function checkAgain(row: Pane) {
+  const snapshotId = read(statusAtom)?.latest?.id
+  if (!snapshotId || !row.observedAt || read(busyActionAtom)) return
+  set(busyActionAtom, 'recheck:' + row.key)
+  set(confirmAction, null)
+  set(errorAtom, null)
+  try {
+    const result = await plugin.request('revive.recovery.recheck', {
+      snapshotId, paneKey: row.key, observedAt: row.observedAt
+    })
+    const current = read(statusAtom)
+    if (current?.latest?.id !== snapshotId ||
+        current.panes.find(p => p.key === row.key)?.observedAt !== row.observedAt) return
+    set(observations, { ...read(observations), [row.key]: { observedAt: row.observedAt, result } })
+    const selected = read(selectedPanes)
+    if (selected) selectPanes(selected.filter(k => k !== row.key))
+  } catch (err) {
+    set(errorAtom, errorMessage(err))
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
 function decisionLabel(row: Pane): string {
+  const checked = observation(row)
+  if (checked) return recheckLabels[checked.state]
   if (row.recoveryState === 'failed') return 'Failed'
   if (row.recoveryState === 'queued') return 'Awaiting Enter'
   if (row.recoveryState === 'unverified') return 'Unverified'
@@ -117,6 +154,8 @@ function decisionLabel(row: Pane): string {
 }
 
 function canSelect(row: Pane): boolean {
+  const checked = observation(row)
+  if (checked && !['unverified', 'failed'].includes(checked.state)) return false
   return Boolean(row.command) && (
     row.decision === 'manual_only' || row.decision === 'will_relaunch' || row.decision === 'will_resume_agent' || row.decision === 'pane_missing'
   )
@@ -157,6 +196,7 @@ function applyStatus(next: ReviveStatusResult): void {
     set(confirmAction, null)
   }
   if (changed) {
+    set(observations, {})
     set(readinessFilter, '')
     set(selectedPanes, null)
   }
@@ -550,6 +590,8 @@ async function handleApplyClone(): Promise<void> {
 }
 
 function focusTarget(row: Pane): string | undefined {
+  const checked = observation(row)
+  if (checked) return checked.focusHandle
   return row.focusHandle ?? (row.recoveryState === 'running' ? undefined : row.targetHandle)
 }
 
@@ -652,7 +694,18 @@ function recoveryGroup(rows: Pane[], label: string, checked: Pane[], isBusy: boo
           </Button>
         </Row>
       ))}
-      {rows.filter((r) => (r.recoveryState === 'queued' || r.recoveryState === 'unverified' || r.recoveryState === 'failed') &&
+      {rows.filter(r => r.observedAt && ['queued', 'failed', 'unverified'].includes(r.recoveryState ?? '')).map(row => (
+        <Stack key={row.key} gap="xs">
+          <Text size="xs">{`${row.tabTitle ?? row.handle} · ${observation(row) ? recheckLabels[observation(row)!.state] : decisionLabel(row)}`}</Text>
+          <Row gap="xs" wrap align="center">
+            <Button size="xs" variant="outline" disabled={isBusy} onPress={() => void checkAgain(row)}>Check again</Button>
+            {focusTarget(row) ? (
+              <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>Focus pane</Button>
+            ) : null}
+          </Row>
+        </Stack>
+      ))}
+      {rows.filter((r) => !r.observedAt && (r.recoveryState === 'queued' || r.recoveryState === 'unverified' || r.recoveryState === 'failed') &&
         (r.focusHandle || r.targetHandle)).map((row) => (
         <Button key={row.key} size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>
           {`Check ${row.program} · ${row.focusHandle ?? row.targetHandle}`}
@@ -721,7 +774,7 @@ export default function Panel() {
     row.decision !== 'nothing_to_relaunch').sort((a, b) => priority(a) - priority(b))
   const failed = attention.filter((row) => row.recoveryState === 'failed')
   const queued = attention.filter((row) => row.recoveryState === 'queued')
-  const unverified = attention.filter((row) => row.recoveryState === 'unverified')
+  const unverified = attention.filter(row => (observation(row)?.state ?? row.recoveryState) === 'unverified')
   const groups = new Map<string, Pane[]>()
   for (const row of attention) {
     if (!groups.has(row.worktreeId)) groups.set(row.worktreeId, [])

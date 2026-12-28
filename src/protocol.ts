@@ -9,6 +9,8 @@ import type {
   RestoreResult,
   SnapshotComparison,
   ReadinessReport,
+  RecheckInput,
+  RecheckResult,
   ReviveStatusResult,
   SupportedShell
 } from './core/types'
@@ -23,6 +25,8 @@ export type {
   RestoreResult,
   SnapshotComparison,
   ReadinessReport,
+  RecheckInput,
+  RecheckResult,
   ReviveStatusResult,
   SupportedShell
 }
@@ -73,6 +77,7 @@ declare module 'orca' {
       }
       output: { result: RestoreResult; status: ReviveStatusResult }
     }
+    'revive.recovery.recheck': { input: RecheckInput; output: RecheckResult }
     'revive.recovery.ack': {
       input: { generation: string }
       output: { status: ReviveStatusResult; acknowledged: string }

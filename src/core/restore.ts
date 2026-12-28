@@ -277,6 +277,8 @@ export function previewRestore(params: {
         (!active.ptyId || !t.ptyId || t.ptyId === active.ptyId))?.handle : (last && params.runtime.terminals.find((t) =>
         t.handle === last.handle && (!last.ptyId || !t.ptyId || last.ptyId === t.ptyId))?.handle)
       const row: PanePreviewRow = {
+        ...(last && last.snapshotId === params.snapshot.id && (!last.paneKey || last.paneKey === key)
+          ? { observedAt: last.updatedAt } : {}),
         ...(location ? { location } : {}),
         locationState: state,
         ...(match?.blocked || live?.connected === false || live?.writable === false || live?.orphaned

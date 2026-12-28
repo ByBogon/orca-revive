@@ -533,3 +533,19 @@ test('an invalid explicit Orca executable never falls through to another host fo
   }))
   assert.equal(existsSync(join(process.env.ORCA_REVIVE_STATE_DIR!, 'latest.json')), false)
 })
+
+test('CLI can review history and recheck exactly one identified attempt without rewriting it', () => {
+  const cli = isolatedReviewCli()
+  const id = cli('save').snapshot.id
+  const result = cli('restore', '--snapshot', id)
+  assert.equal(result.unverified, 1)
+  const file = join(process.env.ORCA_REVIVE_STATE_DIR!, 'journal.json')
+  const before = readFileSync(file, 'utf8')
+  const checked = cli('recovery', 'recheck', '--snapshot', id, '--pane', 'term_1')
+  assert.equal(checked.state, 'unverified')
+  assert.equal(readFileSync(file, 'utf8'), before)
+  assert.throws(() => cli('recovery', 'recheck', '--snapshot', id, '--pane', 'term_1', '--pane', 'term_1'))
+  assert.throws(() => cli('recovery', 'recheck', '--snapshot', id, '--pane', 'gone'))
+  cli('save')
+  assert.equal(cli('status', '--snapshot', id).readiness.scope, 'selected')
+})

@@ -1,6 +1,12 @@
-import { indexActivity } from './activity'
+import { launchClaim } from './matching'
+import type { RevivePaths } from './paths'
+import { loadJournal, loadPaneHookRecords, retainedSnapshot } from './storage'
+import { indexActivity, pendingLaunch } from './activity'
 import { currentPaneHook, findLiveProcessForTerminal } from './capture'
-import type { JournalTargetOutcome, PaneHookRecord, ReviveConfig, RuntimeStateSnapshot, SavedPaneRecord } from './types'
+import type {
+  JournalTargetOutcome, LaunchObservation, PaneHookRecord, RecheckInput, RecheckResult,
+  ReviveConfig, RuntimeStateSnapshot, SavedPaneRecord
+} from './types'
 
 type Probe = () => Promise<RuntimeStateSnapshot>
 
@@ -17,6 +23,13 @@ async function sample(read: Probe, remaining: number) {
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
+}
+
+function findTarget(runtime: RuntimeStateSnapshot, pane: SavedPaneRecord, attempt: { handle?: string; ptyId?: string }) {
+  const targets = runtime.terminals.filter(t => t.worktreeId === pane.worktreeId &&
+    (attempt.ptyId ? t.ptyId === attempt.ptyId : t.handle === attempt.handle))
+  const term = targets.length === 1 ? targets[0] : undefined
+  return term && !term.orphaned && term.connected !== false ? term : undefined
 }
 
 // One shared observation window for all accepted sends and new terminals.
@@ -52,9 +65,9 @@ export async function verifyLaunches(params: {
     let observable = false
     for (const item of awaiting) {
       const pane = params.saved.get(item.targetKey)
-      const term = runtime.terminals.find((t) => t.handle === item.handle && t.worktreeId === item.worktreeId)
-      if (!pane || !term || term.orphaned || term.connected === false ||
-          (item.ptyId && term.ptyId && item.ptyId !== term.ptyId)) continue
+      if (!pane) continue
+      const term = findTarget(runtime, pane, item)
+      if (!term) continue
       if (active(pane, term)) {
         item.verification = 'verified'
         item.detail = pane.agent ? 'exact session running in target pane' : 'matching command running in target pane'
@@ -84,4 +97,59 @@ export async function verifyLaunches(params: {
     if (!observable && attempts >= 2) break
     pause = Math.min(Math.max(200, pause * 2), 1200, Math.max(0, deadline - Date.now() - 1))
   }
+}
+
+function locateAttempt(paths: RevivePaths, input: Pick<RecheckInput, 'snapshotId' | 'paneKey'>) {
+  const snapshot = retainedSnapshot(paths, input.snapshotId)
+  const panes = snapshot?.workspaces.flatMap(ws => ws.panes.filter(p => ws.worktreeId + '::' + p.handle === input.paneKey))
+  if (!panes || panes.length !== 1) return
+  const pane = panes[0]
+  const key = launchClaim(pane)
+  if (!key) return
+  const attempts: { boot: string; observation: LaunchObservation }[] = []
+  for (const [boot, claims] of Object.entries(loadJournal(paths).claims)) {
+    const observation = claims.launches?.[key]
+    if (observation?.snapshotId === input.snapshotId && (!observation.paneKey || observation.paneKey === input.paneKey)) {
+      attempts.push({ boot, observation })
+    }
+  }
+  attempts.sort((a, b) => b.observation.updatedAt.localeCompare(a.observation.updatedAt))
+  if (!attempts.length || attempts[0].observation.updatedAt === attempts[1]?.observation.updatedAt) return
+  return { pane, key, ...attempts[0] }
+}
+
+export function latestAttemptTime(paths: RevivePaths, snapshotId: string, paneKey: string) {
+  return locateAttempt(paths, { snapshotId, paneKey })?.observation.updatedAt
+}
+
+// A single observation cannot dispatch, claim, acknowledge or revise an earlier outcome.
+export async function recheckLaunch(
+  paths: RevivePaths, input: RecheckInput, config: ReviveConfig, read: Probe
+): Promise<RecheckResult> {
+  const stale: RecheckResult = { state: 'stale', reasonCode: 'attempt_changed' }
+  const before = locateAttempt(paths, input)
+  if (!before || before.observation.updatedAt !== input.observedAt) return stale
+  const budget = Math.min(config.timeout_ms, 10_000)
+  if (!(budget > 0)) return { state: 'unverified', reasonCode: 'observation_disabled' }
+  const runtime = await sample(read, budget)
+  const after = locateAttempt(paths, input)
+  if (!after || after.key !== before.key || after.boot !== before.boot ||
+      after.observation.updatedAt !== input.observedAt || after.observation.handle !== before.observation.handle ||
+      after.observation.ptyId !== before.observation.ptyId) return stale
+  if (!runtime || runtime.runtimeId === 'offline') return { state: 'unverified', reasonCode: 'unavailable' }
+  if ((runtime.daemonGenerationId ?? runtime.runtimeId) !== after.boot) return stale
+  const { pane, observation } = after
+  const term = findTarget(runtime, pane, observation)
+  if (!term && runtime.terminals.some(t => t.handle === observation.handle && (t.worktreeId !== pane.worktreeId ||
+      (observation.ptyId && t.ptyId && observation.ptyId !== t.ptyId)))) return stale
+  const active = indexActivity(runtime, config)
+  if (term && active(pane, term)) return { state: 'confirmed', reasonCode: 'matching_target', focusHandle: term.handle }
+  const hooks = loadPaneHookRecords(paths)
+  const last = pendingLaunch(observation, runtime, hooks)
+  if (term && last?.state === 'queued') return { state: 'queued', reasonCode: 'awaiting_input', focusHandle: term.handle }
+  const elsewhere = runtime.terminals.find(t => t !== term && t.handle !== observation.handle && !t.orphaned &&
+    t.connected !== false && (!observation.ptyId || t.ptyId !== observation.ptyId) && active(pane, t))
+  if (elsewhere) return { state: 'elsewhere', reasonCode: 'different_target', focusHandle: elsewhere.handle }
+  if (term && last?.state === 'failed') return { state: 'failed', reasonCode: 'nonzero_exit', focusHandle: term.handle }
+  return { state: 'unverified', reasonCode: 'no_evidence', ...(term ? { focusHandle: term.handle } : {}) }
 }

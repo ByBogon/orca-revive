@@ -165,7 +165,7 @@ export default defineCheck({
           ],
           panes: [
             { ...READY_PANES[0], decision: 'pane_busy', recoveryState: 'running', reason: 'agent session already running in Orca' },
-            { ...READY_PANES[1], decision: 'manual_only', recoveryState: 'unverified', requiresSelection: true,
+            { ...READY_PANES[1], decision: 'manual_only', recoveryState: 'unverified', requiresSelection: true, observedAt: new Date(NOW).toISOString(),
               reason: 'Check this terminal before retrying.' },
             { ...READY_PANES[2], worktreeId: BASE_WORKSPACES[1].id, workspaceName: BASE_WORKSPACES[1].name,
               cwd: BASE_WORKSPACES[1].path, key: BASE_WORKSPACES[1].id + '::term_3',

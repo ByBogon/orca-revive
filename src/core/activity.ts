@@ -61,7 +61,7 @@ export function indexActivity(runtime: RuntimeStateSnapshot, config: ReviveConfi
     if (!hook || hook.state !== 'running' || proc?.isIdle || proc?.isStartup ||
         term.orphaned || term.connected === false || hook.runtimeId !== (runtime.daemonGenerationId ?? runtime.runtimeId) ||
         (proc?.foregroundStartedAtMs && Date.parse(hook.updatedAt) + 1000 < proc.foregroundStartedAtMs)) continue
-    const location = { handle: term.handle, ptyId: term.ptyId }
+    const location = { handle: term.handle, ptyId: term.ptyId, worktreeId: term.worktreeId }
     if (hook.sessionId) session(hook.sessionId, hook.agent, location)
     else {
       const key = commandClaim(term.worktreeId, hook)

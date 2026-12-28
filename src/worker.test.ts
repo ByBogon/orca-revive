@@ -1122,3 +1122,27 @@ test('a live Orca session without a terminal prevents a second resume without be
     await worker.deactivate()
   }
 })
+
+test('worker recheck has no terminal or journal mutation capability', async () => {
+  const { host, context, paths } = ordinaryTerminalFixture('allowed_programs = ["npm"]\ntimeout_ms = 100\n', { 'terminal.sendText': { accepted: true } })
+  const hook = { handle: context.terminals[0].id, cwd: process.env.HOME!, updatedAt: new Date().toISOString() }
+  savePaneHookRecord(paths, { ...hook, state: 'running', executable: 'npm', command: 'npm run dev' })
+  const worker = await mountWorker(main, { host })
+  try {
+    const { snapshotId } = await worker.request('revive.save')
+    savePaneHookRecord(paths, { ...hook, state: 'idle' })
+    const ready = await worker.request('revive.preview', { snapshotId })
+    const sent = await worker.request('revive.restore', {
+      mode: 'rehydrate', snapshotId, paneKeys: [ready.rows[0].key], expectedTargets: ready.rows
+    })
+    const row = sent.status.panes[0]
+    assert.ok(row.observedAt)
+    const before = readFileSync(paths.journalFile, 'utf8')
+    const sends = host.callsOf('terminal.sendText').length
+    const result = await worker.request('revive.recovery.recheck', { snapshotId, paneKey: row.key, observedAt: row.observedAt })
+    assert.equal(result.state, 'unverified')
+    assert.equal(readFileSync(paths.journalFile, 'utf8'), before)
+    assert.equal(host.callsOf('terminal.sendText').length, sends)
+    assert.equal(host.callsOf('terminal.create').length, 0)
+  } finally { await worker.deactivate() }
+})

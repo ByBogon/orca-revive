@@ -783,3 +783,27 @@ test('next start previews an already running task and exposes advice without a l
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('Check again preserves its row and focuses the actual observation without requesting a retry', async () => {
+  const status = sampleStatus()
+  const row = status.panes[0]
+  Object.assign(row, { decision: 'manual_only', recoveryState: 'unverified', observedAt: '2026-12-28T00:00:00Z' })
+  const focused: string[] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => status,
+    'revive.recovery.recheck': (input) => {
+      assert.equal(input.paneKey, row.key)
+      assert.equal(input.observedAt, row.observedAt)
+      return { state: 'elsewhere', reasonCode: 'different_target', focusHandle: 'actual' }
+    },
+    'revive.terminal.focus': ({ terminalId }) => { focused.push(terminalId); return { focused: true } }
+  } })
+  view = await mount(panel, { host })
+  await view.press({ text: 'Check again' })
+  assert.ok(view.find({ text: /Running in another pane/ }))
+  assert.ok(view.find({ text: 'Check again' }))
+  await view.press({ text: 'Focus pane' })
+  assert.deepEqual(focused, ['actual'])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})

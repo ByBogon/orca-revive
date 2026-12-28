@@ -52,7 +52,7 @@ const OPEN_FLAGS = ['--worktree', '--new-worktree', '--dry-run', '--no-focus', '
 
 // Validate the complete invocation before reading the host or acquiring a mutation lock.
 const COMMANDS = new Map<string, [number, string[], number?]>([
-  ['doctor', [0, []]], ['status', [0, []]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
+  ['doctor', [0, []]], ['status', [0, ['--snapshot']]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
   ['preview', [0, RESTORE_FLAGS]], ['restore', [0, [...RESTORE_FLAGS, '--yes', '--dry-run']]],
   ['diff', [0, [], 2]], ['snapshot diff', [0, [], 2]],
   ['pin', [1, []]], ['unpin', [1, []]], ['snapshot pin', [1, []]], ['snapshot unpin', [1, []]],
@@ -60,6 +60,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['space list', [0, []]], ['space save', [1, ['--worktree']]], ['space preview', [1, []]],
   ['space open', [1, OPEN_FLAGS]], ['space restore', [1, OPEN_FLAGS]], ['space delete', [1, ['--dry-run']]],
   ['clone', [0, CLONE_FLAGS]], ['migrate', [0, CLONE_FLAGS]],
+  ['recovery recheck', [0, ['--snapshot', '--pane']]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
   ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]], ['pwsh-input', [0, ['--snapshot', '--pane']]],
   ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
@@ -178,7 +179,7 @@ Global Options:
 
 Commands:
   doctor                                  Check local setup and saved state without making changes
-  status                                  Show latest snapshot, next-start plan, recovery & hook status
+  status [--snapshot <id>]                Show next-start estimates, recovery and hook status
   save                                    Capture a manual snapshot now
   autosave [--force]                      Capture an automatic snapshot (respects debounce_ms)
   preview [--snapshot <id|file>] [--worktree <sel>] [--pane <handle>...] [--rehydrate | --recreate]
@@ -201,6 +202,7 @@ Commands:
                                           Copy tabs, splits, folders, commands & agents to another worktree
 
   recovery inspect                        Inspect pending recovery evidence
+  recovery recheck --snapshot <id> --pane <handle>   Check one launch without sending anything
   recovery acknowledge <generation>       Acknowledge an interrupted recovery without retrying
 
   install [--shell zsh|bash|fish] [--dry-run] [--yes]
@@ -601,6 +603,26 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'recovery') {
+      if (sub === 'recheck') {
+        const snapshotId = getString(flags, '--snapshot')
+        if (!snapshotId || getList(flags, '--pane').length !== 1) {
+          throw new Error('Specify one --snapshot <id> and one --pane <handle>.')
+        }
+        const { retainedSnapshot } = await import('../core/storage')
+        const snapshot = retainedSnapshot(paths, snapshotId)
+        if (!snapshot) throw new Error('Snapshot not found.')
+        const paneKey = selectedPaneKeys(snapshot, flags)![0]
+        const { latestAttemptTime, recheckLaunch } = await import('../core/verification')
+        const { loadConfigFile } = await import('../core/toml')
+        const { createOrcaCliClient } = await import('../core/engine')
+        const observedAt = latestAttemptTime(paths, snapshotId, paneKey)
+        if (!observedAt) throw new Error('No single pending observation for this pane.')
+        const result = await recheckLaunch(paths, { snapshotId, paneKey, observedAt }, loadConfigFile(paths.configFile).config,
+          () => createOrcaCliClient(explicitOrcaBin).readRuntimeState())
+        if (asJson) emitJson({ result })
+        else process.stdout.write(`${result.state} (${result.reasonCode})${result.focusHandle ? ' · ' + result.focusHandle : ''}\n`)
+        return 0
+      }
       if (sub === 'inspect' || !sub) {
         const journal = loadJournal(paths)
         if (asJson) {

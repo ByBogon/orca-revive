@@ -1,10 +1,11 @@
 import { assert, test } from 'orca/testing'
 import { isolateTestHome } from '../../tests/isolated-home'
+import { recheckLaunch } from './verification'
 import { commandClaim, launchClaim } from './matching'
 import { getReviveStatus, handleHookEvent, handleHookRehydrate, performAcknowledgeRecovery, performSave } from './engine'
 import { resolvePaths } from './paths'
 import { planClone, previewRestore, runRestore, type RestoreExecutor } from './restore'
-import { beginMutation, loadJournal, loadPaneHookRecords, saveSnapshot } from './storage'
+import { beginMutation, loadJournal, loadPaneHookRecords, markBootPaneClaimed, saveSnapshot } from './storage'
 import { DEFAULT_CONFIG } from './toml'
 import type { DetectedLiveProcess, ReviveConfig, ReviveSnapshot, RuntimeStateSnapshot, SavedPaneRecord } from './types'
 
@@ -463,4 +464,55 @@ test('a running command can still be a next-start candidate while history stays 
   assert.equal(history.readiness?.scope, 'selected')
   assert.equal(history.readiness?.counts.candidate, 0)
   assert.equal((await getReviveStatus(opts)).latest?.id, 'two')
+})
+
+test('a late verification reads once and never sends again, changes the journal or clears a pending operation', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 3)
+  let sends = 0
+  const first = await runRestore({ paths, config: { ...config, timeout_ms: 0 }, runtime: runtime(),
+    snapshot: saved, mode: 'rehydrate', executor: { ...noDispatch, async sendText() { sends++ } } })
+  assert.equal(first.unverified, 1)
+  const row = (await getReviveStatus({ paths, config, runtime: runtime() })).panes[0]
+  assert.ok(row.observedAt)
+  const input = { snapshotId: saved.id, paneKey: row.key, observedAt: row.observedAt }
+  beginMutation(paths, 'restore', 'boot', [], saved.id)
+  const before = loadJournal(paths)
+  let reads = 0
+  const check = (state: RuntimeStateSnapshot) => recheckLaunch(paths, input, config, async () => { reads++; return state })
+  const result = await check(runtime({ liveProcesses: [live] }))
+  assert.equal(result.state, 'confirmed')
+  assert.equal(reads, 1)
+  assert.equal(sends, 1)
+  const rotated = { ...server, handle: 'rotated' }
+  assert.equal((await check(runtime({ terminals: [rotated], liveProcesses: [{ ...live, ...rotated }] }))).focusHandle, 'rotated')
+  assert.equal((await check(runtime({ liveProcesses: [{ ...live, ...other }] }))).state, 'elsewhere')
+  assert.equal((await check(runtime({ terminals: [{ ...server, ptyId: 'reused' }], liveProcesses: [live] }))).state, 'stale')
+  assert.equal((await check(runtime({ runtimeId: 'after' }))).state, 'stale')
+  assert.equal((await check(runtime({ liveProcesses: [{ ...live, isStartup: true }] }))).state, 'unverified')
+  assert.equal((await recheckLaunch(paths, input, config, async () => { throw new Error('offline') })).state, 'unverified')
+  const skipped = await recheckLaunch(paths, input, { ...config, timeout_ms: 0 }, async () => { reads++; return runtime() })
+  assert.equal(skipped.state, 'unverified')
+  assert.equal(reads, 6)
+  assert.equal((await recheckLaunch(paths, { ...input, observedAt: 'old' }, config, async () => runtime())).state, 'stale')
+  assert.deepEqual(loadJournal(paths), before)
+})
+
+test('recheck cannot promote a queued input or accept a different snapshot or intervening attempt', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 3)
+  handleHookRehydrate({ paths, runtime: runtime(), config, ...server, runtimeId: 'boot', queued: true })
+  const row = (await getReviveStatus({ paths, config, runtime: runtime() })).panes[0]
+  const input = { snapshotId: saved.id, paneKey: row.key, observedAt: row.observedAt! }
+  assert.equal((await recheckLaunch(paths, input, config, async () => runtime())).state, 'queued')
+  const next = { ...saved, id: 'next', createdAtMs: 1 }
+  saveSnapshot(paths, next, 3)
+  assert.equal((await recheckLaunch(paths, { ...input, snapshotId: 'next' }, config, async () => runtime())).state, 'stale')
+  const stale = await recheckLaunch(paths, input, config, async () => {
+    markBootPaneClaimed(paths, 'boot', 'other', 'unverified', 'pty-C', launchClaim(server), saved.id)
+    return runtime({ liveProcesses: [live] })
+  })
+  assert.equal(stale.state, 'stale')
 })
