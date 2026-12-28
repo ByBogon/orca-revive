@@ -14,14 +14,21 @@ function literal(value: string): string {
 // saved shell text or queue an agent, expansion, shell chain or acknowledged retry.
 export function powerShellInput(pane: SavedPaneRecord, config: ReviveConfig, cwd: string): string {
   const { argv, executable, command } = pane
-  if (capturePolicy(pane.worktreePath, pane.cwd, config.exclude_roots) !== 'allow' ||
-      !isAbsolute(pane.cwd) || realpathSync(cwd) !== realpathSync(pane.cwd) || pane.isIdleShell || pane.agent ||
+  if (capturePolicy(pane.worktreePath, pane.cwd, config.exclude_roots) !== 'allow') {
+    throw new Error('Cannot prepare input for an excluded or unverified folder.')
+  }
+  // Use the filesystem's own spelling for Windows short paths and Unicode aliases.
+  // Normalizing strings ourselves could match two different directories.
+  if (!isAbsolute(pane.cwd) || realpathSync.native(cwd) !== realpathSync.native(pane.cwd)) {
+    throw new Error('Change to the original directory before preparing PowerShell input.')
+  }
+  if (pane.isIdleShell || pane.agent ||
       pane.autoRestoreBlocked || !executable || !argv?.length || !command || argv[0] !== executable ||
       hasControlCharacters(command) || /[;&|$<>\x60]/.test(command) ||
       JSON.stringify(argv) !== JSON.stringify(splitCommandLine(command)) ||
       !isProgramAllowed(executable, config) || isRecognizedAgentExecutable(executable, config.agent_launchers) ||
       agentCommand(command, argv, config.agent_launchers)) {
-    throw new Error('Choose one allowed, simple non-agent program in its original directory.')
+    throw new Error('Choose one allowed, simple non-agent program.')
   }
   return '& ' + argv.map(literal).join(' ')
 }

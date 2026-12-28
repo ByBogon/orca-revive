@@ -79,6 +79,14 @@ try {
   assert.equal(rows.length, 1)
   assert.equal(rows[0].cwd, worktreePath)
   assert.equal(rows[0].decision, 'not_allowed')
+  assert.deepEqual(result('status').config.allowed_programs, ['npm'])
+  const inputArgs = [cli, 'pwsh-input', '--snapshot', 'second', '--pane', 'term_1']
+  const outside = spawnSync(process.execPath, inputArgs, { cwd: root, env, encoding: 'utf8', timeout: 20000 })
+  assert.equal(outside.status, 1)
+  assert.equal(outside.stdout, '')
+  assert.match(outside.stderr, /original directory/)
+  const inside = execFileSync(process.execPath, inputArgs, { cwd: worktreePath, env, encoding: 'utf8', timeout: 20000 })
+  assert.equal(inside.trim(), "& 'npm' 'run' 'build'")
   if (process.platform === 'win32') {
     const { resolveOrcaBinary } = await import('../../src/core/paths.ts')
     const search = { HOME: root, PATH: root + ';' + worktreePath }
