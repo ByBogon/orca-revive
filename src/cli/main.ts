@@ -35,6 +35,8 @@ const VALUE_FLAGS = new Set([
   '--only',
   '--pane',
   '--shell',
+  '--wsl',
+  '--wsl-user-data',
   '--phase',
   '--command',
   '--cwd',
@@ -48,7 +50,7 @@ const VALUE_FLAGS = new Set([
 const GLOBAL_FLAGS = ['--config-dir', '--state-dir', '--orca-bin', '--json', '--help', '--version']
 const RESTORE_FLAGS = ['--snapshot', '--file', '--worktree', '--pane', '--rehydrate', '--recreate']
 const HOOK_FLAGS = ['--handle', '--cwd', '--runtime-id', '--pty-id', '--pane-key']
-const INSTALL_FLAGS = ['--shell', '--dry-run', '--yes']
+const INSTALL_FLAGS = ['--shell', '--wsl', '--dry-run', '--yes']
 const CLONE_FLAGS = ['--from', '--to', '--new-worktree', '--only', '--pane', '--dry-run', '--yes']
 const OPEN_FLAGS = ['--worktree', '--new-worktree', '--dry-run', '--no-focus', '--yes']
 
@@ -66,6 +68,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['recovery history', [0, []]], ['recovery recheck', [0, ['--snapshot', '--pane']]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
   ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]], ['pwsh-input', [0, ['--snapshot', '--pane']]],
+  ['wsl-hook', [0, ['--phase', '--wsl-user-data']]],
   ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code', '--shell']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
 ])
 
@@ -211,6 +214,8 @@ Commands:
   recovery acknowledge <generation>       Acknowledge an interrupted recovery without retrying
 
   install [--shell zsh|bash|fish|pwsh] [--dry-run] [--yes]
+  install --wsl <distro> --shell bash|zsh|fish [--dry-run] [--yes]
+  uninstall --wsl <distro> --shell bash|zsh|fish [--dry-run] [--yes]
                                           Install shell hooks into rc files
   uninstall [--shell zsh|bash|fish|pwsh] [--dry-run] [--yes]
                                           Remove shell hooks from rc files
@@ -375,6 +380,24 @@ export async function runCli(argv: string[]): Promise<number> {
       return result.counts.error ? 1 : 0
     }
 
+    if (cmd === 'wsl-hook') {
+      const { wslHookEvent } = await import('../core/wsl-hook-event')
+      return await wslHookEvent(paths, getString(flags, '--phase') ?? '', getString(flags, '--wsl-user-data') ?? '', explicitOrcaBin)
+    }
+    if ((cmd === 'install' || cmd === 'uninstall') && flags.has('--wsl')) {
+      const { planWslHook } = await import('../core/wsl-hooks')
+      const dryRun = getBool(flags, '--dry-run')
+      const plan = planWslHook(paths, getString(flags, '--wsl') ?? '', getString(flags, '--shell') ?? '', cmd)
+      const { change } = plan
+      const description = `${change.action} WSL2 hook in ${change.distro} ${change.rcPath}`
+      if (!dryRun && change.action !== 'unchanged') {
+        if (!getBool(flags, '--yes') && !await confirmPrompt(`Proceed to ${description}?`)) return 1
+        plan.apply()
+      }
+      if (asJson) emitJson({ result: { dryRun, changes: [change] } })
+      else process.stdout.write(`${dryRun ? 'Preview: ' : ''}${description}\n`)
+      return 0
+    }
     if (cmd === 'pwsh-input') {
       const id = getString(flags, '--snapshot')
       if (!id || getList(flags, '--pane').length !== 1) throw new Error('Specify one --snapshot ID and one --pane.')

@@ -85,7 +85,7 @@ export function matchTerminals<T extends TerminalIdentity>(
   return matches
 }
 
-type Invocation = Pick<SavedPaneRecord, 'command' | 'argv' | 'executable'> & { cwd?: string }
+type Invocation = Pick<SavedPaneRecord, 'command' | 'argv' | 'executable' | 'wsl'> & { cwd?: string }
 
 // Compare all words, including empty arguments. For expansions and shell syntax
 // require the original spelling. Never put command text or paths in a boot key.
@@ -95,7 +95,7 @@ export function commandClaim(worktreeId: string | undefined, invocation: Invocat
   const words = command ? splitCommandLine(command) : invocation.argv
   if (!words?.length || !words[0]) return
   const key = JSON.stringify([
-    worktreeId, resolve(cwd),
+    worktreeId, invocation.wsl ? [invocation.wsl.distro.toLowerCase(), invocation.wsl.uid, cwd] : resolve(cwd),
     executable || words[0], command && /[|&;<>()$`*?[\]{}~#\\\n]/.test(command) ? command.trim() : words
   ])
   return 'command:' + createHash('sha256').update(key).digest('hex')

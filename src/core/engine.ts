@@ -1,4 +1,4 @@
-import { capturePolicy, permittedSnapshot } from './exclusions'
+import { capturePolicy, permittedSnapshot, wslPolicy } from './exclusions'
 import { assessReadiness } from './readiness'
 import { locationProbe, observedHost } from './location'
 import { execFile } from 'node:child_process'
@@ -17,6 +17,8 @@ import { buildSnapshotFromInputs, captureRuntime, findLiveProcessForTerminal, in
 import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
 import { platformSupport } from './platform'
 import { powerShellAgentArgv, powerShellCommand, validPowerShellArgv } from './pwsh'
+import { guestDirectory, validWsl, validWslArgv, wslEnvironments } from './wsl'
+import type { WslContext } from './types'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
@@ -94,7 +96,7 @@ async function runOrcaJson(
   args: string[],
   timeoutMs = 15_000
 ): Promise<Record<string, unknown>> {
-  const target = process.platform === 'win32' ? ['--environment', 'local'] : []
+  const target = process.platform === 'win32' && args[0] !== 'environment' ? ['--environment', 'local'] : []
   const { stdout } = await execFileAsync(orcaBin, [...args, ...target, '--json'], {
     windowsHide: true,
     timeout: timeoutMs,
@@ -138,6 +140,15 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
       executionHostId: typeof t.executionHostId === 'string' ? t.executionHostId : null
     })).filter((t) => Boolean(t.handle))
 
+    if (process.platform === 'win32' && terminals.some(t => t.executionHostId?.startsWith('runtime:'))) {
+      // Pairing metadata is local to the desktop. A display name alone never identifies a WSL host.
+      const result = await runOrcaJson(orcaBin, ['environment', 'list'], 3000).catch(() => null)
+      const hosts = wslEnvironments(result?.truncated ? undefined : result?.environments)
+      for (const t of terminals) {
+        const distro = hosts.get(t.executionHostId ?? '')
+        if (distro) t.wslDistro = distro
+      }
+    }
     const layoutsRaw = Array.isArray(termRaw.visualLayouts) ? termRaw.visualLayouts : []
     const visualLayouts = layoutsRaw.map((l: Record<string, unknown>) => ({
       worktreeId: String(l.worktreeId ?? ''),
@@ -443,6 +454,7 @@ export async function getReviveStatus(params: {
     ...(latest ? { readiness: assessReadiness(permittedSnapshot(latest, loaded.config.exclude_roots), loaded.config, {
       scope: params.snapshotSelector && latest.id !== inspected.currentId ? 'selected' : 'latest',
       supported: Boolean(install.support?.sendShellCommand || promptReady),
+      wslStartup: powerShellStartup && Boolean(emptyRuntime.daemonGenerationId) && !emptyRuntime.agentListIncomplete,
       powerShellStartup,
       pending: Boolean(journal?.pending || recovery.error || inspected.warning),
       configError: Boolean(loaded.error),
@@ -804,6 +816,7 @@ export async function performDeleteSnapshot(
 
 export function handleHookEvent(params: {
   shell?: 'pwsh'
+  wsl?: WslContext
   argv?: string[]
   excludeRoots?: readonly string[]
   worktreePath?: string
@@ -820,16 +833,20 @@ export function handleHookEvent(params: {
   envHints?: Record<string, string>
   launchers?: ReviveConfig['agent_launchers']
 }): void {
-  if (capturePolicy(params.worktreePath, params.cwd, params.excludeRoots ?? []) !== 'allow') return
+  if (params.wsl) {
+    if (params.shell || !validWsl(params.wsl) || !guestDirectory(params.cwd) ||
+        (params.phase === 'start' && !validWslArgv(params.argv)) ||
+        wslPolicy(params.wsl, params.worktreePath, params.cwd, params.excludeRoots ?? []) !== 'allow') return
+  } else if (capturePolicy(params.worktreePath, params.cwd, params.excludeRoots ?? []) !== 'allow') return
   const nowIso = new Date().toISOString()
   if (params.phase === 'end' && (params.exitCode === 129 || params.exitCode === 137 || params.exitCode === 143)) {
     return
   }
   const powerShell = params.shell === 'pwsh'
   if (powerShell && params.phase === 'start' && !validPowerShellArgv(params.argv)) return
-  const tokens = params.phase === 'end' ? [] : powerShell ? params.argv! :
+  const tokens = params.phase === 'end' ? [] : powerShell || params.wsl ? params.argv! :
     params.command ? splitCommandLine(params.command.trim()) : []
-  const command = powerShell ? powerShellCommand(tokens) : params.command
+  const command = powerShell || params.wsl ? powerShellCommand(tokens) : params.command
   const invocation = tokens.length ? agentCommand(command, tokens, params.launchers) ??
     (powerShell ? agentCommand(undefined, powerShellAgentArgv(tokens, params.launchers), params.launchers) : null) : null
   const envHints = agentProfileHints(invocation?.argv, params.launchers, params.envHints)
@@ -840,6 +857,7 @@ export function handleHookEvent(params: {
 
   savePaneHookRecord(params.paths, {
     ...(powerShell ? { shell: 'pwsh' as const } : {}),
+    ...(params.wsl ? { wsl: params.wsl } : {}),
     handle: params.handle,
     paneKey: params.paneKey,
     ptyId: params.ptyId,

@@ -33,6 +33,16 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: .github/scripts/setup-wsl2.ps1
 
+      - name: Check WSL2 guest recovery on Node 22.15.0
+        run: node .github/scripts/smoke-wsl2.mjs
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Check WSL2 guest recovery on Node 24
+        run: node .github/scripts/smoke-wsl2.mjs
+
       - name: Remove the disposable WSL2 distribution
         if: always()
         run: |

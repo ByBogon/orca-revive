@@ -51,7 +51,16 @@ export type CapturedAgentInfo = {
   title?: string
 }
 
+export type WslContext = {
+  distro: string
+  uid: string
+  shell: 'bash' | 'zsh' | 'fish'
+  installId: string
+  boot: string
+}
+
 export type SavedPaneRecord = {
+  wsl?: WslContext
   handle: string
   ptyId?: string
   incarnationId?: string
@@ -373,6 +382,7 @@ export type ObservedAgentSession = {
 
 export type PaneHookRecord = {
   shell?: 'pwsh'
+  wsl?: WslContext
   handle: string
   paneKey?: string
   ptyId?: string
@@ -505,6 +515,10 @@ export type LockBusyResponse = {
 }
 
 export type LiveTerminalRecord = {
+  /** Distro verified from Orca's public environment metadata for a managed WSL host. */
+  wslDistro?: string
+  /** The shell/CLI may use the raw worktree id where the plugin uses identity:<key>. */
+  rawWorktreeId?: string
   handle: string
   ptyId?: string
   incarnationId?: string

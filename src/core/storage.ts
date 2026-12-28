@@ -17,6 +17,7 @@ import {
 } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { parentDir, sanitizeSlug, spaceNameKey, spaceSlug, type RevivePaths } from './paths'
+import { validWsl } from './wsl'
 import type {
   JournalTargetOutcome,
   LaunchObservation,
@@ -224,6 +225,7 @@ function validWorkspace(ws: SavedWorkspaceRecord): boolean {
   for (const pane of ws.panes) {
     if (!pane || typeof pane.handle !== 'string' || !pane.handle || handles.has(pane.handle) ||
         pane.worktreeId !== ws.worktreeId || typeof pane.cwd !== 'string' || typeof pane.isIdleShell !== 'boolean' ||
+        (pane.wsl !== undefined && !validWsl(pane.wsl)) ||
         [pane.command, pane.executable, pane.ptyId, pane.tabId, pane.leafId].some((field) => field != null && typeof field !== 'string') ||
         (pane.argv != null && (!Array.isArray(pane.argv) || pane.argv.some((arg) => typeof arg !== 'string'))) ||
         (pane.autoRestoreBlocked !== undefined && typeof pane.autoRestoreBlocked !== 'boolean')) return false
@@ -887,7 +889,7 @@ export function loadPaneHookRecords(paths: RevivePaths): Map<string, PaneHookRec
     if (!file.endsWith('.json')) continue
     try {
       const record = readJsonIfExists<PaneHookRecord>(join(paths.panesDir, file))
-      if (record && record.handle) {
+      if (record && record.handle && (record.wsl === undefined || validWsl(record.wsl))) {
         map.set(record.handle, record)
       }
     } catch {

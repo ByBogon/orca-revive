@@ -9,6 +9,7 @@ import {
 } from './agents'
 import { assertCopyAllowed, captureFilter } from './exclusions'
 import { evaluatePolicy } from './readiness'
+import { isWslTerminal } from './wsl'
 import { inspectDirectory, locationProbe, sameLocation } from './location'
 import { destinationSupport } from './platform'
 import { indexActivity, pendingLaunch } from './activity'
@@ -77,6 +78,7 @@ function buildCommandForPane(
 ): { allowed: boolean; isAgent: boolean; command?: string; reason: string } {
   const policy = evaluatePolicy(pane, config)
   const isAgent = Boolean(pane.agent || policy.reasonCode === 'raw_agent')
+  if (pane.wsl) return { allowed: false, isAgent, reason: 'WSL2 recovery requires the original guest shell at its first prompt.' }
   if (!policy.allowed) {
     const name = pane.agent?.launcherExecutable ?? pane.agent?.agent ?? pane.executable
     const reasons = {
@@ -208,7 +210,7 @@ export function previewRestore(params: {
       const { state, location, reason: locationReason } = probe(ws, pane, live)
       const branchChanged = state === 'branch_changed'
       const support = destinationSupport(ws.hostId, live?.executionHostId, destinations.get(ws.worktreeId)?.hostId)
-      const evalResult = support.sendShellCommand
+      const evalResult = support.sendShellCommand || pane.wsl
         ? buildCommandForPane(pane, params.config, target?.cwd || ws.worktreePath)
         : { allowed: false, isAgent: Boolean(pane.agent), reason: support.reason, command: undefined }
       const program = pane.agent
@@ -291,7 +293,8 @@ export function previewRestore(params: {
         ...(location ? { location } : {}),
         locationState: state,
         ...(match?.blocked || live?.connected === false || live?.writable === false || live?.orphaned ||
-          (process.platform === 'win32' && (!live?.connected || !live.writable || !live.ptyId || live.executionHostId !== 'local'))
+          (process.platform === 'win32' && (!live?.connected || !live.writable || !live.ptyId ||
+            (pane.wsl ? !isWslTerminal(live, pane.wsl) : live.executionHostId !== 'local')))
           ? { destinationUnavailable: true } : {}),
         ...(branchChanged || (pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
           ? { requiresSelection: true } : {}),

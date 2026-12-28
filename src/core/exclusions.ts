@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import type { ReviveSnapshot, SavedWorkspaceRecord } from './types'
+import type { ReviveSnapshot, SavedWorkspaceRecord, WslContext } from './types'
+import { guestPath, windowsPath } from './wsl'
 
 export type CapturePolicy = 'allow' | 'exclude' | 'unknown'
 
@@ -67,6 +68,19 @@ export function captureFilter(roots: readonly string[]) {
 
 export function capturePolicy(worktreePath: string | undefined, cwd: string | undefined, roots: readonly string[]): CapturePolicy {
   return captureFilter(roots)(worktreePath, cwd)
+}
+
+// The Windows process must check exclusions in its own filesystem namespace.
+// Only a live guest hook may ask it to resolve WSL UNC paths.
+export function wslPolicy(wsl: WslContext, root: string | undefined, cwd: string, roots: readonly string[]): CapturePolicy {
+  if (!roots.length) return 'allow'
+  const workspace = root && guestPath(root, wsl.distro)
+  const winRoot = workspace && windowsPath(workspace, wsl.distro)
+  const winCwd = windowsPath(cwd, wsl.distro)
+  if (!winRoot || !winCwd || process.platform !== 'win32') return 'unknown'
+  const native = roots.map(r => r.startsWith('/') ? windowsPath(r, wsl.distro) : r)
+  if (native.some(r => !r)) return 'unknown'
+  return capturePolicy(winRoot, winCwd, native as string[])
 }
 
 // This projects an older snapshot into memory only. Existing files remain user-managed.

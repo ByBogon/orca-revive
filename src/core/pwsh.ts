@@ -52,7 +52,7 @@ export function validPowerShellArgv(argv: unknown): argv is string[] {
 /** Shapes the launch only. The worker independently checks the effective policy and live pane. */
 export function powerShellLaunch(pane: SavedPaneRecord, config: ReviveConfig): PowerShellLaunch | null {
   const { agent, argv, cwd, executable, command } = pane
-  if (pane.autoRestoreBlocked || !localFolder(cwd) || !localFolder(pane.worktreePath)) return null
+  if (pane.wsl || pane.autoRestoreBlocked || !localFolder(cwd) || !localFolder(pane.worktreePath)) return null
   if (agent) {
     if (!isValidSessionId(agent.sessionId) || !normalizeAgentName(agent.agent) && !agent.launcherExecutable) return null
     const invocation = agentResumeInvocation(agent, config)
@@ -79,7 +79,7 @@ export function powerShellInput(pane: SavedPaneRecord, config: ReviveConfig, cwd
   if (!isAbsolute(pane.cwd) || realpathSync.native(cwd) !== realpathSync.native(pane.cwd)) {
     throw new Error('Change to the original directory before preparing PowerShell input.')
   }
-  if (pane.isIdleShell || pane.agent ||
+  if (pane.wsl || pane.isIdleShell || pane.agent ||
       pane.autoRestoreBlocked || !executable || !argv?.length || !command || argv[0] !== executable ||
       hasControlCharacters(command) || /[;&|$<>\x60]/.test(command) ||
       JSON.stringify(argv) !== JSON.stringify(splitCommandLine(command)) ||

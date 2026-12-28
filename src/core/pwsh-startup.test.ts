@@ -11,27 +11,97 @@ import type { ReviveSnapshot, RuntimeStateSnapshot, SavedPaneRecord } from './ty
 
 isolateTestHome()
 
-function fixture(change: Partial<SavedPaneRecord> = {}) {
+function fixture(change: Partial<SavedPaneRecord> = {}, cwd = process.env.HOME!, hostId = 'local') {
   const paths = resolvePaths()
-  const cwd = process.env.HOME!
   const pane = { worktreeId: 'w', worktreePath: cwd, handle: 'old', ptyId: 'old-pty', tabId: 'tab',
     leafId: 'leaf', paneIndex: 0, capturedAt: 'now', isIdleShell: false,
     executable: 'npm', command: 'npm run dev', argv: ['npm', 'run', 'dev'], cwd, ...change }
   const snapshot: ReviveSnapshot = { schemaVersion: 1, id: 'last', createdAtMs: 1, createdAt: 'now',
     trigger: 'manual', runtimeId: 'daemon-v1:previous', workspaces: [{ worktreeId: 'w', worktreePath: cwd,
-      hostId: 'local', branch: 'main', name: 'project', panes: [pane] }],
+      hostId, branch: 'main', name: 'project', panes: [pane] }],
     summary: { paneCount: 1, commandPaneCount: 1, agentPaneCount: pane.agent ? 1 : 0, workspaceCount: 1 } }
   saveSnapshot(paths, snapshot, 10)
   const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm', 'codex'], settle_ms: 0 }
   const term = { handle: 'new', ptyId: 'new-pty', worktreeId: 'w', worktreePath: cwd, tabId: 'tab', leafId: 'leaf',
-    connected: true, writable: true, executionHostId: 'local' }
+    connected: true, writable: true, executionHostId: hostId }
   const bootId = 'daemon-v1:current'
   const runtime: RuntimeStateSnapshot = { runtimeId: 'worker', daemonGenerationId: bootId, terminals: [term],
-    workspaces: [{ id: 'w', name: 'project', path: cwd, branch: 'main', kind: 'worktree', hostId: 'local', terminalCount: 1 }],
+    workspaces: [{ id: 'w', name: 'project', path: cwd, branch: 'main', kind: 'worktree', hostId, terminalCount: 1 }],
     visualLayouts: [], observedAgents: [], historySessions: [] }
   const prompt = { handle: term.handle, worktreeId: 'w', paneKey: 'tab:leaf', ptyId: term.ptyId, bootId, cwd }
   return { paths, config, runtime, prompt, term, snapshot }
 }
+
+const wsl = { distro: 'Ubuntu', uid: '1000', installId: '7'.repeat(32), boot: 'a'.repeat(32), shell: 'zsh' as const }
+
+test('WSL snapshots capture only their own verified shell and scrub agent prompt text', async () => {
+  const { buildSnapshotFromInputs } = await import('./capture')
+  const { handleHookEvent } = await import('./engine')
+  const { loadPaneHookRecords } = await import('./storage')
+  const { paths, term, config, runtime } = fixture({}, '/projects/dev', 'runtime:ws')
+  const live = { ...term, wslDistro: 'Ubuntu', rawWorktreeId: 'raw' }
+  runtime.terminals = [live]
+  const event = { paths, wsl, handle: term.handle, runtimeId: runtime.daemonGenerationId,
+    worktreeId: 'raw', cwd: '/projects/dev/sub', phase: 'start' as const }
+  handleHookEvent({ ...event, argv: ['codex', 'resume', 'thread-123', 'private-text'] })
+  const hookRecords = loadPaneHookRecords(paths)
+  const hook = hookRecords.get(term.handle)
+  assert.ok(!JSON.stringify(hook).includes('private-text'))
+  assert.equal(hook?.sessionId, 'thread-123')
+  for (const delta of [{ wslDistro: 'Debian' }, { rawWorktreeId: 'other' }, { writable: false }]) {
+    assert.equal(currentPaneHook({ ...live, ...delta }, runtime, hookRecords), null)
+  }
+  const saved = buildSnapshotFromInputs({ trigger: 'manual', hookRecords, runtime, config })
+  const pane = saved.workspaces[0].panes[0]
+  assert.deepEqual(pane.wsl, wsl)
+  assert.equal(pane.agent?.sessionId, 'thread-123')
+  assert.equal(pane.cwd, event.cwd)
+  assert.ok(!JSON.stringify(saved).includes('private-text'))
+})
+
+test('WSL handle-only prompts require one connected local workspace, stable leaf and matching shell installation', async () => {
+  const { prepareWslStartup, claimStartup, prepareStartup } = await import('./pwsh-startup')
+  const { paths, prompt, term, config, runtime, snapshot } = fixture({ wsl, cwd: '/mnt/c/dev' }, 'C:\\dev')
+  const input = { ...prompt, paneKey: '', worktreeId: '', ptyId: undefined, cwd: '/projects/user', wsl }
+  assert.equal(prepareStartup(paths, prompt, config), null)
+  for (const delta of [{ uid: '1001' }, { distro: 'Debian' }, { installId: '8'.repeat(32) }, { shell: 'bash' as const }]) {
+    assert.equal(prepareWslStartup(paths, { ...input, wsl: { ...wsl, ...delta } }, config).length, 0)
+  }
+  const [plan] = prepareWslStartup(paths, input, DEFAULT_CONFIG)
+  assert.deepEqual(plan.launch, { cwd: '/mnt/c/dev', argv: ['npm', 'run', 'dev'] })
+  assert.ok(!/Ubuntu|dev|npm|user|new/.test(JSON.stringify(plan.request)))
+  for (const terms of [[term, term], [{ ...term, tabId: 'other' }], [{ ...term, leafId: 'other' }],
+    [{ ...term, executionHostId: 'ssh' }], [{ ...term, connected: false }], [{ ...term, worktreePath: 'C:\\Dev' }]]) {
+    assert.equal(claimStartup(paths, plan.request, config, { ...runtime, terminals: terms }), null)
+  }
+  for (const change of [{ auto_restore: false }, { allowed_programs: [] }, { allowed_programs: ['node'] }]) {
+    assert.equal(claimStartup(paths, plan.request, { ...config, ...change }, runtime), null)
+  }
+  assert.equal(claimStartup(paths, plan.request, config, runtime), plan.proof)
+  assert.equal(claimStartup(paths, plan.request, config, runtime), null)
+  saveSnapshot(paths, { ...snapshot, runtimeId: input.bootId, id: 'current' }, 10)
+  assert.equal(prepareWslStartup(paths, input, config).length, 0)
+  const restarted = { ...input, wsl: { ...wsl, boot: 'b'.repeat(32) } }
+  const [next] = prepareWslStartup(paths, restarted, config)
+  assert.equal(claimStartup(paths, next.request, config, runtime), next.proof)
+})
+
+test('managed WSL hosts require a verified distro and all available guest identifiers', async () => {
+  const { prepareWslStartup, claimStartup } = await import('./pwsh-startup')
+  const { paths, prompt, term, config, runtime } = fixture({ wsl }, '/projects/dev', 'runtime:ws')
+  const input = { ...prompt, worktreeId: 'raw', wsl }
+  const [plan] = prepareWslStartup(paths, input, config)
+  const verified = { ...term, wslDistro: 'Ubuntu', rawWorktreeId: 'raw' }
+  for (const change of [{ wslDistro: undefined }, { wslDistro: 'Debian' }, { rawWorktreeId: 'other' }, { ptyId: 'old' }]) {
+    assert.equal(claimStartup(paths, plan.request, config, { ...runtime, terminals: [{ ...verified, ...change }] }), null)
+  }
+  const live = { ...runtime, terminals: [verified] }
+  assert.equal(claimStartup(paths, plan.request, config, { ...live, workspaces: [{ ...live.workspaces[0], branch: 'dev' }] }), null)
+  const pending = beginMutation(paths, 'restore', 'daemon-v1:interrupted', [{ targetKey: 'w::old', worktreeId: 'w' }], 'last')
+  assert.equal(claimStartup(paths, plan.request, config, live), null)
+  acknowledgeRecovery(paths, pending.generation)
+  assert.equal(claimStartup(paths, plan.request, config, live), null)
+})
 
 test('the first PowerShell prompt recovers only its stable pane across a PTY restart and claims once', async () => {
   const { prepareStartup, claimStartup } = await import('./pwsh-startup')

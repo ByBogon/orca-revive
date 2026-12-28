@@ -310,14 +310,21 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     running: s.running
   }))
 
-  const cliTermByHandle = new Map(
-    (cliLayouts?.terminals ?? []).map((t) => [t.handle, t])
-  )
+  const cliTermByHandle = new Map<string, LiveTerminalRecord | null>()
+  for (const t of cliLayouts?.terminals ?? []) cliTermByHandle.set(t.handle, cliTermByHandle.has(t.handle) ? null : t)
   const enrichedTerminals: LiveTerminalRecord[] = terminals.map((term) => {
     const cli = cliTermByHandle.get(term.handle)
-    if (!cli || (cli.worktreeId && cli.worktreeId !== term.worktreeId)) return term
+    if (!cli) return term
+    const raw = cli.worktreeId && cli.worktreeId !== term.worktreeId
+    if (raw && !(process.platform === 'win32' && term.worktreeId.startsWith('identity:') &&
+        term.executionHostId && cli.executionHostId === term.executionHostId &&
+        term.worktreePath && cli.worktreePath === term.worktreePath)) return term
+    if (process.platform === 'win32' && (cli.executionHostId !== term.executionHostId ||
+        cli.worktreePath !== term.worktreePath || !cli.worktreeId)) return term
     return {
       ...term,
+      ...(raw ? { rawWorktreeId: cli.worktreeId } : {}),
+      ...(cli.wslDistro ? { wslDistro: cli.wslDistro } : {}),
       executionHostId: cli.executionHostId ?? term.executionHostId,
       connected: cli.connected,
       writable: cli.writable,

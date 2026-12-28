@@ -16,7 +16,7 @@ export function platformSupport(
     return {
       offlineSnapshots: true, inspectProcesses: false, installHook: true, sendShellCommand: false,
       powerShellStartup: true,
-      reason: 'Windows uses the PowerShell 7 hook at the first prompt. Requires Node.js 22.15+ and local Orca. CMD and WSL are unsupported.'
+      reason: 'Windows recovery uses PowerShell 7 or an installed WSL2 guest hook at the first prompt. Requires Windows Node.js 22.15+ and Orca. CMD and WSL1 are unsupported.'
     }
   }
   const reason = host !== 'local' ? 'Remote or unknown host. Only local workspaces can receive shell commands.'

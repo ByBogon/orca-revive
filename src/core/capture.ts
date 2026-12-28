@@ -1,5 +1,6 @@
-import { captureFilter, permittedSnapshot } from './exclusions'
-import { checkLocation, observedHost } from './location'
+import { captureFilter, permittedSnapshot, wslPolicy } from './exclusions'
+import { checkLocation, locationProbe, observedHost } from './location'
+import { guestDirectory, isWslTerminal } from './wsl'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
@@ -403,7 +404,12 @@ export function currentPaneHook(
   term: LiveTerminalRecord, runtime: RuntimeStateSnapshot, records?: Map<string, PaneHookRecord>
 ): PaneHookRecord | null {
   const hook = records?.get(term.handle)
-  if (!hook || (hook.worktreeId && hook.worktreeId !== term.worktreeId)) return null
+  if (!hook || (hook.worktreeId && hook.worktreeId !== (hook.wsl && term.rawWorktreeId || term.worktreeId))) return null
+  if (hook.wsl && (hook.shell || !isWslTerminal(term, hook.wsl) || !guestDirectory(hook.cwd) ||
+      !runtime.daemonGenerationId || hook.runtimeId !== runtime.daemonGenerationId ||
+      !term.connected || !term.writable || term.orphaned || !term.ptyId || !term.tabId || !term.leafId ||
+      (hook.paneKey && hook.paneKey !== term.tabId + ':' + term.leafId) ||
+      runtime.terminals.filter(t => t.handle === term.handle || t.ptyId === term.ptyId).length !== 1)) return null
   if (hook.shell === 'pwsh' && (!runtime.daemonGenerationId?.startsWith('daemon-v1:') ||
       hook.runtimeId !== runtime.daemonGenerationId || hook.worktreeId !== term.worktreeId ||
       !term.tabId || !term.leafId || hook.paneKey !== term.tabId + ':' + term.leafId ||
@@ -473,7 +479,9 @@ export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly st
     const local = ws?.hostId === 'local' && (!t.executionHostId || t.executionHostId === 'local')
     const process = findLiveProcessForTerminal(t, runtime.liveProcesses)
     const hook = currentPaneHook(t, runtime, hooks)
-    const policies = local ? [
+    const policies = hook?.wsl && ws && ws.hostId === t.executionHostId ? [
+      wslPolicy(hook.wsl, ws.path, hook.cwd, roots), wslPolicy(hook.wsl, t.worktreePath, hook.cwd, roots)
+    ] : local ? [
       check(ws.path, t.worktreePath),
       // Windows has no process inspector. Only a running PowerShell record
       // tied to this boot and exact pane can supply the launch directory.
@@ -490,8 +498,9 @@ export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly st
     return false
   })
   const handles = new Map(terminals.map(t => [t.handle, t.worktreeId]))
-  const workspaces = runtime.workspaces.filter(w => w.hostId === 'local' && check(w.path, w.path) === 'allow' &&
-    (!changed.has(w.id) || visible.has(w.id))).map(w => ({ ...w, terminalCount: visible.get(w.id) ?? 0 }))
+  const workspaces = runtime.workspaces.filter(w => visible.has(w.id) ||
+    (w.hostId === 'local' && check(w.path, w.path) === 'allow' && !changed.has(w.id)))
+    .map(w => ({ ...w, terminalCount: visible.get(w.id) ?? 0 }))
   const ids = new Set(workspaces.map(w => w.id))
   return { excluded, unknown, runtime: {
     ...runtime, workspaces, terminals,
@@ -522,6 +531,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
   const previousPanes = isAuto ? input.previousSnapshot?.workspaces.flatMap((ws) => ws.panes) ?? [] : []
   const previousByTerminal = new Map<LiveTerminalRecord, SavedPaneRecord>()
   if (previousPanes.length) {
+    const probe = locationProbe(input.runtime)
     const prior = new Map(input.previousSnapshot?.workspaces.map(w => [w.worktreeId, w]))
     const mode = process.platform === 'win32' ? 'tab-leaf' : 'standard'
     for (const [pane, match] of matchTerminals(previousPanes, input.runtime.terminals, mode)) {
@@ -529,7 +539,9 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       const live = wsMetaById.get(pane.worktreeId)
       // Never relabel an old command with a new branch while a startup shell is idle.
       if (saved && match.terminal && (!match.terminal.executionHostId || match.terminal.executionHostId === saved.hostId) &&
-          checkLocation(saved, live, pane, 'present') === 'same') previousByTerminal.set(match.terminal, pane)
+          (pane.wsl ? probe(saved, pane, match.terminal).state : checkLocation(saved, live, pane, 'present')) === 'same') {
+        previousByTerminal.set(match.terminal, pane)
+      }
     }
   }
   const interrupted = blockedLaunches(previousPanes, input.acknowledgedPreviousKeys)
@@ -633,9 +645,9 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         observed,
         hook,
         envHints: Object.keys(mergedEnvHints).length > 0 ? mergedEnvHints : undefined,
-        historySessions: input.runtime.historySessions,
+        historySessions: hook?.wsl ? [] : input.runtime.historySessions,
         launchers: input.config.agent_launchers,
-        allowSessionFileLookup: input.allowSessionFileLookup ?? false,
+        allowSessionFileLookup: !hook?.wsl && (input.allowSessionFileLookup ?? false),
         codexIndex,
         pid: liveProc?.foregroundPid,
         startedAtMs: liveProc?.foregroundStartedAtMs
@@ -697,7 +709,8 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       const finalIsIdle = !finalAgent && (!command || isShellExecutable(executable))
       // A timer changes the snapshot ID even when the pane is carried over untouched.
       // Keep the user's acknowledgement with that work across handle and daemon changes.
-      const identity = interrupted.size && launchClaim({ agent: finalAgent, worktreeId: term.worktreeId, cwd, executable, command, argv })
+      const wsl = retainedFromPrevious ? previous?.wsl : hook?.wsl
+      const identity = interrupted.size && launchClaim({ agent: finalAgent, worktreeId: term.worktreeId, cwd, executable, command, argv, wsl })
       const autoRestoreBlocked = identity ? interrupted.has(identity)
         : !finalAgent && previous && !previous.agent && command && command === previous.command && cwd === previous.cwd &&
           (previous.autoRestoreBlocked || input.acknowledgedPreviousKeys?.has(`${previous.worktreeId}::${previous.handle}`))
@@ -717,6 +730,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         title: term.title,
         cwd,
         isIdleShell: finalIsIdle,
+        ...(wsl ? { wsl } : {}),
         ...(!finalIsIdle && executable ? { executable } : {}),
         ...(!finalIsIdle && argv ? { argv: [...argv] } : {}),
         ...(!finalIsIdle && command ? { command } : {}),

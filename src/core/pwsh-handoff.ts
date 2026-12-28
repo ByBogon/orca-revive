@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readdirSync, unlinkSync, watch } from 'node:fs'
 import { join } from 'node:path'
 import type { RevivePaths } from './paths'
 import {
-  claimStartup, currentRequest, prepareStartup, PROMPT_LIFETIME_MS, type PowerShellPrompt, type StartupRequest
+  claimStartup, currentRequest, prepareStartup, prepareWslStartup, PROMPT_LIFETIME_MS, type PowerShellPrompt, type StartupRequest
 } from './pwsh-startup'
 import { atomicWriteJson, ensureDir, loadJournal, loadLatestSnapshot, readJsonIfExists } from './storage'
 import { loadConfigFile } from './toml'
@@ -28,7 +28,8 @@ export async function requestPowerShellStartup(paths: RevivePaths, prompt: Power
   const { config, fileKeys } = loadConfigFile(paths.configFile)
   if ((fileKeys.includes('auto_restore') && !config.auto_restore) ||
       (fileKeys.includes('allowed_programs') && !config.allowed_programs.length)) return null
-  const plan = prepareStartup(paths, prompt, config)
+  const plans = prompt.wsl ? prepareWslStartup(paths, prompt, config) : [prepareStartup(paths, prompt, config)]
+  const plan = plans[0]
   if (!plan) return null
   const dir = join(paths.stateDir, 'pwsh')
   const ready = join(dir, plan.request.nonce + '.ready')
@@ -39,9 +40,10 @@ export async function requestPowerShellStartup(paths: RevivePaths, prompt: Power
     while (Date.now() < deadline && currentRequest(plan.request)) {
       if (existsSync(reply)) {
         const answer = readSmall<{ proof?: string }>(reply)
-        if (answer?.proof !== plan.proof || loadJournal(paths).pending ||
+        const matching = plans.filter(candidate => candidate && answer?.proof === candidate.proof)
+        if (matching.length !== 1 || loadJournal(paths).pending ||
             loadLatestSnapshot(paths)?.id !== plan.request.snapshotId) return null
-        return plan.launch
+        return matching[0]!.launch
       }
       await pause(65)
     }

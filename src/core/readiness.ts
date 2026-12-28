@@ -5,6 +5,7 @@ import {
 } from './agents'
 import { blockedLaunches, launchClaim } from './matching'
 import { powerShellLaunch } from './pwsh'
+import { wslLaunch } from './wsl'
 import type {
   LocationState, PolicyReason, ReadinessReason, ReadinessReport, ReadinessState, ReviveConfig,
   ReviveSnapshot, SavedPaneRecord
@@ -42,6 +43,7 @@ export type ReadinessFacts = {
   scope: ReadinessReport['scope']
   supported: boolean
   powerShellStartup?: boolean
+  wslStartup?: boolean
   pending?: boolean
   configError?: boolean
   acknowledged?: ReadonlySet<string>
@@ -87,8 +89,10 @@ export function assessReadiness(snapshot: ReviveSnapshot, config: ReviveConfig, 
     const destination = facts.destinations.get(key)
     const identity = launchClaim(pane)
     function add(state: ReadinessState, reasonCode: ReadinessReason) {
-      const nextAction = facts.powerShellStartup && reasonCode === 'allowed'
-        ? 'Eligible at the first empty PowerShell 7 prompt.' : advice[reasonCode]
+      const nextAction = reasonCode === 'allowed' && pane.wsl
+        ? `Eligible at the first empty ${pane.wsl.shell} prompt with the same WSL2 hook in ${pane.wsl.distro}.`
+        : facts.powerShellStartup && reasonCode === 'allowed'
+          ? 'Eligible at the first empty PowerShell 7 prompt.' : advice[reasonCode]
       report.rows.push({ key, state, reasonCode, nextAction })
       report.counts[state]++
     }
@@ -96,7 +100,7 @@ export function assessReadiness(snapshot: ReviveSnapshot, config: ReviveConfig, 
     else if (facts.configError) add('blocked', 'config')
     else if (facts.pending) add('blocked', 'pending')
     else if (!policy.allowed) add('blocked', policy.reasonCode)
-    else if (!facts.supported) add('blocked', 'unsupported')
+    else if (pane.wsl ? !facts.wslStartup : !facts.supported) add('blocked', 'unsupported')
     else if (!destination) add('blocked', 'unknown')
     else if (destination.location !== 'same' && destination.location !== 'branch_changed') add('blocked', destination.location)
     else if (destination.unavailable) add('blocked', 'destination_unavailable')
@@ -106,7 +110,7 @@ export function assessReadiness(snapshot: ReviveSnapshot, config: ReviveConfig, 
     else if (!config.auto_restore) add('manual', 'auto_off')
     else if (pane.agent && config.agent_restore_mode === 'manual') add('manual', 'manual_agent')
     else if (facts.powerShellStartup && (!pane.tabId || !pane.leafId || !destination.available)) add('blocked', 'destination_unavailable')
-    else if (facts.powerShellStartup && !powerShellLaunch(pane, config)) add('blocked', 'unsafe_input')
+    else if (pane.wsl ? !wslLaunch(pane, config) : facts.powerShellStartup && !powerShellLaunch(pane, config)) add('blocked', 'unsafe_input')
     else if (!destination.available) add('manual', 'new_tab')
     else if (identity && scheduled.has(identity)) add('manual', 'duplicate')
     else {

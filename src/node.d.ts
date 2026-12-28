@@ -122,6 +122,7 @@ declare module 'node:crypto' {
 
 declare module 'node:child_process' {
   export interface ExecFileOptions {
+    input?: string
     windowsHide?: boolean
     encoding?: 'utf8'
     timeout?: number

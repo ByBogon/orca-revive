@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
+import { guestDirectory, guestPath, isWslTerminal } from './wsl'
 import type {
   DirectoryState, LiveTerminalRecord, LiveWorkspaceSummary, LocationState,
   RecoveryLocation, RuntimeStateSnapshot, SavedPaneRecord, SavedWorkspaceRecord
@@ -47,7 +48,16 @@ export function locationProbe(runtime: RuntimeStateSnapshot) {
     } : undefined
     if (runtime.runtimeId === 'offline' || !live) state = 'unknown'
     else if (terminal?.executionHostId && terminal.executionHostId !== live.hostId) state = 'host_changed'
-    else if (terminal && (terminal.worktreeId !== live.id || !samePath(terminal.worktreePath, live.path))) state = 'path_changed'
+    else if (pane.wsl) {
+      const map = (path: string) => guestPath(path, pane.wsl!.distro)
+      // The guest checks the actual cwd with a physical cd before running the program.
+      if (!terminal || !isWslTerminal(terminal, pane.wsl) || !guestDirectory(pane.cwd)) state = 'unknown'
+      else if (live.hostId !== saved.hostId) state = 'host_changed'
+      else if (terminal.worktreeId !== live.id || pane.worktreeId !== live.id ||
+          [saved.worktreePath, pane.worktreePath, terminal.worktreePath].some(p => map(p) !== map(live.path))) state = 'path_changed'
+      else if ((!live.branch || !saved.branch) && live.kind !== 'folder') state = 'unknown'
+      else state = live.branch === saved.branch ? 'same' : 'branch_changed'
+    } else if (terminal && (terminal.worktreeId !== live.id || !samePath(terminal.worktreePath, live.path))) state = 'path_changed'
     else if (live.hostId === 'local' && saved.hostId === 'local' && state === 'unknown') {
       const root = directory(live.path)
       state = checkLocation(saved, live, pane, root === 'present' ? directory(pane.cwd || live.path) : root)
