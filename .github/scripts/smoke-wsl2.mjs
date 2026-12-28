@@ -144,6 +144,9 @@ async function interactive(shell, stage, onRunning) {
       await onRunning(cwd)
       writeFileSync(gate, 'ok')
       await until(() => log.includes('READY_ORCA'), 'prompt after launch')
+      const { loadPaneHookRecords } = await import('../../src/core/storage.ts')
+      const { resolvePaths } = await import('../../src/core/paths.ts')
+      assert.equal(loadPaneHookRecords(resolvePaths()).get(terminal.handle)?.state, 'idle', 'After command completion')
     } else {
       assert.equal(existsSync(trace), false, 'Unexpected launch')
     }
@@ -216,7 +219,7 @@ try {
       assert.equal(snapshot.workspaces[0].panes[0].wsl.distro, distro)
       assert.equal(snapshot.workspaces[0].panes[0].leafId, 'leaf')
     })
-    assert.equal(loadPaneHookRecords(paths).get(terminal.handle)?.state, 'idle')
+    assert.equal(loadPaneHookRecords(paths).get(terminal.handle)?.state, 'idle', 'After leaving the shell')
     boot()
     await interactive(shell, 'disabled')
     settings.autoRestore = true

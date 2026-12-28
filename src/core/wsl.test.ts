@@ -49,7 +49,8 @@ test('WSL restores only literal arguments and exact agent selectors in a guest s
   const argv = ['npm', 'run', 'dev', '--', '한 글', "can't", '']
   assert.deepEqual(wslArgv(`npm run dev -- '한 글' "can't" ''`), argv)
   for (const bad of [' echo secret', 'npm && echo hi', 'echo $(id)', 'node x > y', 'echo "$HOME"', "node 'a", 'a|b',
-    'foo;bar', 'cmd.exe /c dir', 'wsl.exe', 'bash -c x', 'a\nb', 'foo &', 'echo *', 'X=x npm run dev']) {
+    'foo;bar', 'cmd.exe /c dir', 'wsl.exe', 'bash -c x', 'a\nb', 'foo &', 'echo *', 'X=x npm run dev',
+    'exit 0', 'logout', 'return 1', 'history', 'cd project']) {
     assert.equal(wslArgv(bad), null)
   }
   const pane: SavedPaneRecord = { handle: 'a', capturedAt: 'now', paneIndex: 0, worktreeId: 'w', worktreePath: 'C:\\work',

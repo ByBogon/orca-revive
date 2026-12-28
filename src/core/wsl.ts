@@ -76,7 +76,8 @@ export function validWslArgv(argv: unknown): argv is string[] {
   const name = exe.split('/').pop()!
   if (!/^[A-Za-z0-9_+.][A-Za-z0-9_+.-]*$/.test(name) || name === '.' || name === '..' ||
       (name !== exe && !guestDirectory(exe))) return false
-  return !/^(?:sh|dash|bash|zsh|fish|ksh|csh|env|sudo|doas|su|exec|command|eval|source|wsl|wslhost|cmd|pwsh|powershell|orca-revive)$|\.(?:exe|ps1|cmd|bat|com)$/i.test(name)
+  return !/^(?:sh|dash|bash|zsh|fish|ksh|csh|env|sudo|doas|su|exec|command|eval|source|wsl|wslhost|cmd|pwsh|powershell|orca-revive)$|\.(?:exe|ps1|cmd|bat|com)$/i.test(name) &&
+    !/^(?:exit|logout|return|cd|pushd|popd|builtin|alias|export|declare|set|unset|read|history|trap|wait|jobs|bg|fg|disown)$/.test(name)
 }
 
 // Restrict capture to the shell syntax that all three guest shells interpret
