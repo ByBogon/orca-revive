@@ -48,3 +48,14 @@ test('acknowledged and repeated launch identities are never counted twice', () =
   assert.equal(locked.counts.candidate, 0)
   assert.equal(locked.rows[0].state, 'manual')
 })
+
+test('PowerShell readiness only counts launchable programs with an identified startup pane', () => {
+  const saved = { ...panes[0], worktreePath: process.env.HOME!, cwd: process.env.HOME!, tabId: 'tab', leafId: 'leaf' }
+  const check = (pane: SavedPaneRecord) => assessReadiness({
+    ...snapshot, workspaces: [{ ...snapshot.workspaces[0], panes: [pane] }]
+  }, cfg, { ...facts, powerShellStartup: true }).rows[0]
+  assert.equal(check(saved).state, 'candidate')
+  assert.ok(check(saved).nextAction.includes('PowerShell 7'))
+  assert.equal(check({ ...saved, tabId: undefined }).state, 'blocked')
+  assert.equal(check({ ...saved, command: 'npm run api; exit' }).state, 'blocked')
+})

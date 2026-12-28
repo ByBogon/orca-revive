@@ -256,8 +256,9 @@ export default defineCheck({
           },
           install: {
             ...BASE_INSTALL,
-            support: { offlineSnapshots: true, installHook: false, inspectProcesses: false, sendShellCommand: false,
-              reason: 'Windows supports offline snapshots. Automatic shell recovery and hook installation are unavailable.' }
+            shells: [{ shell: 'pwsh', state: 'missing', rcPath: 'Documents/PowerShell/Microsoft.PowerShell_profile.ps1' }],
+            support: { offlineSnapshots: true, installHook: true, inspectProcesses: false, sendShellCommand: false,
+              powerShellStartup: true, reason: 'Windows uses the PowerShell 7 hook at the first prompt.' }
           },
           spaces: [],
           workspaces: BASE_WORKSPACES,

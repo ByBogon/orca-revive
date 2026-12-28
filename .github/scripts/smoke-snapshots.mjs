@@ -19,6 +19,8 @@ const env = {
   HOME: root,
   SHELL: process.platform === 'win32' ? 'pwsh' : '/bin/bash',
   USERPROFILE: root,
+  APPDATA: join(root, 'AppData', 'Roaming'),
+  ORCA_REVIVE_PWSH_PROFILE: join(root, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1'),
   ZDOTDIR: root,
   XDG_CONFIG_HOME: join(root, 'config'),
   XDG_STATE_HOME: state,
@@ -96,7 +98,11 @@ try {
     copyFileSync(process.execPath, exe)
     assert.equal(resolveOrcaBinary(undefined, search), exe)
     assert.match(rows[0].reason, /Windows/)
-    assert.equal(result('status').install.support.installHook, false)
+    const { support, shells } = result('status').install
+    assert.equal(support.installHook, true)
+    assert.equal(support.powerShellStartup, true)
+    assert.equal(support.sendShellCommand, false)
+    assert.deepEqual(shells.map(shell => shell.shell), ['pwsh'])
   } else {
     assert.match(rows[0].reason, /Orca unavailable/)
   }

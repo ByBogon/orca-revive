@@ -66,6 +66,10 @@ jobs:
       - name: Check offline snapshots on Node 22.15.0
         run: node .github/scripts/smoke-snapshots.mjs
 
+      - name: Check PowerShell startup recovery on Node 22.15.0
+        if: runner.os == 'Windows'
+        run: node .github/scripts/smoke-windows.mjs
+
       - name: Check shell hooks on Node 22.15.0
         if: runner.os != 'Windows'
         env:
@@ -79,6 +83,10 @@ jobs:
 
       - name: Check offline snapshots on Node 24
         run: node .github/scripts/smoke-snapshots.mjs
+
+      - name: Check PowerShell startup recovery on Node 24
+        if: runner.os == 'Windows'
+        run: node .github/scripts/smoke-windows.mjs
 
       - name: Check shell hooks on Node 24
         if: runner.os != 'Windows'

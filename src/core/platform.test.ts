@@ -34,10 +34,23 @@ test('a remote destination never receives a local shell command', () => {
   assert.equal(rows[0].command, undefined)
 })
 
-test('platform support keeps Windows offline features and never guesses a remote shell', async () => {
+test('Windows uses a local PowerShell 7 prompt hook, never direct terminal input or a guessed POSIX shell', async () => {
   const { platformSupport } = await import('./platform')
-  assert.equal(platformSupport('win32', 'pwsh', 'local').installHook, false)
-  assert.equal(platformSupport('win32', 'bash', 'local').sendShellCommand, false)
+  for (const shell of ['pwsh', 'C:\\Program Files\\PowerShell\\7\\PWSH.EXE']) {
+    const local = platformSupport('win32', shell, 'local')
+    assert.equal(local.installHook, true)
+    assert.equal(local.powerShellStartup, true)
+    assert.equal(local.sendShellCommand, false)
+    assert.equal(local.inspectProcesses, false)
+  }
+  for (const shell of ['bash', 'powershell.exe', 'cmd.exe', 'wsl.exe', '']) {
+    const unsupported = platformSupport('win32', shell, 'local')
+    assert.equal(unsupported.sendShellCommand, false)
+    assert.equal(unsupported.installHook, false)
+  }
+  assert.equal(platformSupport('win32', 'pwsh', 'remote').installHook, false)
+  assert.equal(platformSupport('win32', 'pwsh', 'unknown').installHook, false)
+  assert.equal(platformSupport('darwin', 'pwsh', 'local').installHook, false)
   assert.equal(platformSupport('win32', 'pwsh', 'local').offlineSnapshots, true)
   assert.equal(platformSupport('linux', 'bash', 'remote').inspectProcesses, false)
   assert.equal(platformSupport('darwin', '/bin/zsh', 'unknown').sendShellCommand, false)

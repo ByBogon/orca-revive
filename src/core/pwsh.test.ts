@@ -6,6 +6,26 @@ import { DEFAULT_CONFIG } from './toml'
 
 isolateTestHome()
 
+test('startup rebuilds argument arrays, refuses raw agent text and preserves literal Windows paths', async () => {
+  const { powerShellLaunch, powerShellCommand } = await import('./pwsh')
+  const cwd = process.env.HOME!
+  const argv = ['npm', 'run', 'dev', '--', 'C:\\my app\\경로', "can't"]
+  const pane = { handle: 'a', worktreeId: 'w', worktreePath: cwd, cwd, paneIndex: 0, capturedAt: 'now',
+    isIdleShell: false, executable: 'npm', command: powerShellCommand(argv), argv }
+  assert.deepEqual(powerShellLaunch(pane, DEFAULT_CONFIG), { cwd, argv })
+  for (const bad of [
+    { command: 'npm run dev; other' }, { argv: ['npm', 'other'] }, { cwd: 'relative' }, { cwd: '\\\\server\\share' },
+    { argv: undefined }, { executable: 'node' }, { autoRestoreBlocked: true }
+  ]) assert.equal(powerShellLaunch({ ...pane, ...bad }, DEFAULT_CONFIG), null)
+  for (const executable of ['codex.exe', 'CLAUDE.CMD', 'codex.ps1', 'pwsh', 'cmd.exe', 'wsl.exe', 'powershell.exe']) {
+    const words = [executable, 'some-text']
+    assert.equal(powerShellLaunch({ ...pane, executable, command: words.join(' '), argv: words }, DEFAULT_CONFIG), null)
+  }
+  const agent = { agent: 'codex', sessionId: 'thread-123', source: 'orca-live' as const }
+  assert.deepEqual(powerShellLaunch({ ...pane, agent }, DEFAULT_CONFIG), { cwd, argv: ['codex','resume','thread-123'] })
+  assert.equal(powerShellLaunch({ ...pane, agent: { ...agent, sessionId: 'thread;echo' } }, DEFAULT_CONFIG), null)
+})
+
 test('PowerShell input is a selected single program with literal arguments, never a command chain', async () => {
   const { powerShellInput } = await import('./pwsh')
   const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
