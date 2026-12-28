@@ -11,7 +11,7 @@ debounce_ms = 5000
 settle_ms = 2500
 # Shared observation window after dispatch (0 disables checks, capped at 10000 ms).
 timeout_ms = 5000
-# Keep this many unpinned snapshots. Pinned snapshots are extra.
+# Keep this many ordinary snapshots. Pins and one protected snapshot are extra.
 retention = 10
 # With auto_save enabled, the worker also checks for changes at this interval (minimum 1 second).
 interval_seconds = 900

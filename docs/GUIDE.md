@@ -19,6 +19,20 @@
 
 When Orca's UI reloads while `pty-host` stays alive, `resolveDaemonGenerationId()` hashes `<platform>:<bootId>:<ptyHostPid>:<startedAtMs>` into a stable `daemon-v1:<sha256>` ID so boot claims stay valid and nothing relaunches twice. When `pty-host` crashes or the OS reboots, the generation ID changes and `ptyId` (`<worktreeId>@@<hash>`) matches each saved pane to its fresh runtime handle (`term_...`).
 
+## Before restarting
+
+Save a snapshot and open **Next start** or run `orca-revive status --json`. Each saved job appears once. Empty shells do not count. The estimate uses your current policy and available destinations, even if the job is running now. A candidate still needs an idle, matching pane after restart. Choose the blocked count to review the reason and next step. `status --snapshot ID` inspects a retained selection without making it the startup snapshot.
+
+**Setup** shows platform support. Live shell recovery requires local macOS or Linux, Zsh, Bash or Fish, and a verified host and location. If the branch changed, review both names and select that pane individually. For a moved worktree, review a destination in **Worktree Clone**. Revive never changes branches as part of recovery. A changed destination, PTY or boot invalidates prior approval.
+
+To omit private projects, set `exclude_roots` in your local `config.toml`.
+
+```toml
+exclude_roots = ["/work/private", "/work/client data"]
+```
+
+Use existing absolute directories. Revive checks both path components and real paths. With rules enabled, an unresolvable root or unknown working directory can prevent capture. Check the excluded and unknown counts in status. Partial workspace layouts are dropped. The rules cover future saves, hooks, session caches, spaces and reuse of saved commands. Review older files separately. Removing a rule can make old commands eligible again.
+
 ## Choosing what to recover
 
 The **Restore** tab follows the latest save until you choose a historical snapshot. The selection stays on screen across saves until you select the newest entry, save manually, or the selected snapshot is removed. History shows the UTC time and the last six characters of the ID. Recovery and deletion confirmations show the full ID.
@@ -58,9 +72,24 @@ After sending commands or opening tabs, the worker and CLI check for the expecte
 - **Unverified** means Revive could not verify the accepted launch. Inspect the terminal first. Choose its individual row or use `--pane` to retry deliberately.
 - **Failed** can indicate an explicit refusal or a nonzero shell exit observed after a send. Inspect the recovery record before acknowledging it. Acknowledgement sends nothing.
 
+## Check a slow launch
+
+Choose **Check again** on an unverified row or run `orca-revive recovery recheck --snapshot ID --pane HANDLE --json`. This takes a fresh observation without opening a terminal, sending input or changing the journal. A matching PTY can keep its identity across a handle change. **Focus pane** opens a matching tab when available. A stale result means the snapshot, boot or attempt changed. Inspect the latest state. A timeout leaves the launch unverified.
+
+Expand **Recent recoveries** or run `orca-revive recovery history --json` to see up to 20 operation summaries. An acknowledgment updates the same attempt. Rechecking leaves the historical counts unchanged. An interrupted operation still requires explicit acknowledgment.
+
+## Run dependent tasks in stages
+
+1. Select the API and web panes in **Restore** and choose **Run in stages**.
+2. Assign them to separate groups in order. Use up to five groups. Relaunches in existing panes and newly created terminals need separate groups.
+3. Choose **Review stage 1**. Verify its commands and destinations, then confirm that stage. Inspect service readiness yourself. Verification only identifies a running program or session.
+4. Resolve any uncertainty with **Check again** or explicitly **Exclude unverified** before reviewing the next stage. No group starts by itself. A failed recovery with a pending journal stops the plan.
+
+**Cancel stages** drops the remaining draft and leaves open terminals alone. Switching tabs, changing snapshots, restarting or closing the panel also discards it.
+
 ## Keeping and comparing snapshots
 
-Choosing a snapshot changes what you see. To keep it on disk, choose **Pin snapshot**. Revive keeps all pins plus the newest `retention` unpinned snapshots. **Unpin snapshot** makes it eligible for deletion, including pruning on the next save. You can preview deletion without changing anything.
+Choosing a snapshot changes what you see. To keep it on disk, choose **Pin snapshot**. Revive keeps the newest `retention` ordinary snapshots, any pins and at most one automatically protected snapshot. **Unpin snapshot** makes it eligible for deletion, including pruning on the next save. You can preview deletion without changing anything.
 
 ```sh
 orca-revive pin SNAPSHOT_ID
@@ -74,7 +103,14 @@ orca-revive space delete "API 개발" --dry-run
 
 With no arguments, `diff` compares the previous valid record to the latest one. One ID chooses the starting record. Two IDs specify the direction explicitly. In **Compare snapshots**, choose the starting record under **Compare from**. The displayed history entry is the destination. The comparison includes empty workspaces, pane additions and removals, folder changes, launch and session changes and the layout. It omits the raw commands and session IDs. Use **Commands and reasons** for the actual launch text.
 
+Use **Load older snapshots** for each additional 20 entries. `orca-revive list --json` still returns the entire valid history.
+
+An automatic save can protect the previous snapshot if a worktree goes from one or more commands or exact sessions to zero, or from at least four to half or fewer. A manual save and newly excluded jobs do not trigger protection. Further drops preserve the first protected copy. Compare or select that copy manually. The new capture remains the startup target. Pinning the protected copy converts it to a regular pin. **Release protection** or `orca-revive snapshot release ID --yes` makes the copy eligible for later pruning and leaves the file in place.
+
 ## Checking setup and damaged state
+
+Use **Setup → Shareable summary** or `orca-revive doctor --share --json` to review diagnostic codes, environment support and the latest recovery counts locally. Copy the summary yourself after review. Ordinary diagnostics include more detail and can contain paths.
+
 
 **Setup → Run diagnostics** and `orca-revive doctor` check local files and executable availability without invoking Orca, creating directories, modifying hooks, sending commands or clearing recovery evidence. Warnings cover optional setup and conditions such as an active lock. Errors include an invalid configuration, an interrupted recovery or unreadable latest data. The command exits with 1 for an error. With `--json`, read the individual results under `result.checks`.
 
@@ -118,6 +154,19 @@ Run `orca-revive install` (or click **Install CLI & hook** in the **Setup** tab)
 - **Fish:** `${XDG_CONFIG_HOME:-~/.config}/fish/config.fish` — `fish_preexec`, `fish_postexec`, and `fish_prompt`.
 
 All three hooks are no-ops outside Orca terminals (`ORCA_TERMINAL_HANDLE` / `ORCA_PANE_KEY` unset) and ignore shutdown exit statuses `129` (SIGHUP), `137` (SIGKILL), and `143` (SIGTERM).
+
+## PowerShell 7 manual input
+
+This experimental helper uses PSReadLine in the current session only. It leaves your profile untouched. Start in the saved working directory. From a trusted local checkout, load the generated function using an absolute path to the CLI.
+
+```powershell
+$ReviveCli = 'C:\tools\orca-revive\bin\orca-revive.mjs'
+$ReviveInit = node $ReviveCli init pwsh
+if ($LASTEXITCODE -eq 0) { . ([scriptblock]::Create(($ReviveInit -join [Environment]::NewLine))) }
+Set-ReviveInput -Snapshot SNAPSHOT_ID -Pane term_1
+```
+
+At an empty prompt, press **Ctrl+X**, then **Ctrl+R**. Inspect the inserted arguments and press **Enter** to run or **Ctrl+C** to cancel. Each selection is single-use. The helper refuses a conflicting key binding, an occupied prompt, shell chains, agents, excluded paths and unapproved programs. It does not detect running jobs on Windows. Check the destination and existing processes yourself. Windows automatic recovery, CMD hooks and cross-host WSL inspection remain disabled.
 
 ## Custom Agent Launchers (`[[agent_launchers]]`)
 

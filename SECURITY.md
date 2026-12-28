@@ -66,3 +66,11 @@ The rules cover new snapshots, previous-command carryover, shell hook records, a
 ### Diagnostic sharing
 
 `doctor --share --json` and Setup’s **Shareable summary** build a local preview from explicit fields. The preview contains the Revive version, OS family, Node major version, support flags, fixed diagnostic IDs and levels, and optional counts for the most recent recovery. It omits free text, paths, timestamps, commands, session IDs and generation IDs. Revive does not save the preview, change the clipboard, open an issue or send it. Review the text before copying it yourself.
+
+### Recovery records and manual input
+
+The optional snapshot index stores file identity digests and summary metadata without commands, paths or session IDs. The last 20 recovery summaries contain operation identifiers, modes, times, outcomes and counts. Existing snapshots and the pending recovery journal can hold sensitive details. Share only a reviewed diagnostic summary.
+
+Recovery requires a verified local host, matching working directory and a fresh target check. A branch change requires individual review. A stage draft stays in panel memory. Rechecking an uncertain launch never sends input or changes a pending operation.
+
+The experimental PowerShell 7 helper formats one approved program from validated arguments and inserts it into an empty PSReadLine prompt on request. Loading it leaves profiles unchanged. Inspect the command and working directory before pressing Enter. Platform checks keep Windows automatic recovery disabled.

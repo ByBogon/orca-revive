@@ -81,26 +81,36 @@ Automatic saving and restoration default to **off**, with an empty program allow
 
 ### 4. Review and restore individual panes
 
+After **Save now**, read **Next start** to see automatic candidates, manual steps, sessions managed by Orca and blocked commands. Selecting an older snapshot changes the estimate without changing the automatic target. Revive checks the host, folder, branch and terminal again before sending. A changed branch requires an individual review.
+
 **Restore** groups work by workspace. Check the missing, failed and unverified counts first. Expand **No action needed** to find programs already running, including in another tab. Choose a snapshot and check the panes you want. **Commands and reasons** shows the command for each eligible pane and explains why others are blocked. **Relaunch idle panes** sends commands to existing prompts. **Restore missing** creates only the selected missing tabs. Verify the commands and check for unsent input before confirming.
 
 **Agent recovery** in Orca Settings defaults to **Fallback**. The worker waits for Orca at startup and rechecks the exact session before resuming it. Choose **Orca managed** to leave agents to Orca, or **Manual only** to require an individual pane selection. The matching TOML values are `"fallback"`, `"orca"` and `"manual"`. Setting `resume_agents = false` disables all Revive agent launches.
 
-**Awaiting Enter** means a shell has queued input. Inspect that terminal before pressing Enter. **Unverified** means Revive sent a command but could not confirm the expected foreground program or session in the target terminal. Check it before explicitly selecting a retry.
+**Awaiting Enter** means a shell has queued input. Inspect that terminal before pressing Enter. **Unverified** means Revive sent a command but could not confirm the expected foreground program or session in the target terminal. Choose **Check again** to observe the launch without sending another command. **Focus pane** can take you to a match in another tab.
+
+For dependent tasks, select the panes and choose **Run in stages**. Review and confirm each group separately. Check that your service is ready before starting its dependents. **Recent recoveries** shows the last 20 attempts.
 
 For the CLI, take the saved handle from the preview. Repeat `--pane` to select multiple panes. Use the same snapshot ID for both calls if autosave is enabled.
 
 ```sh
 orca-revive list
+orca-revive status --snapshot SNAPSHOT_ID --json
 orca-revive preview --snapshot SNAPSHOT_ID --rehydrate
 orca-revive restore --snapshot SNAPSHOT_ID --rehydrate --pane term_1 --pane term_2
+orca-revive recovery recheck --snapshot SNAPSHOT_ID --pane term_1 --json
+orca-revive recovery history --json
 ```
 
 ### 5. Protect, compare and check saved work
+
+Set `exclude_roots = ["/work/private"]` in your local TOML to omit a directory and its descendants from future capture. Check existing files separately. When an automatic capture loses all or at least half of a worktree’s commands (from four or more for a partial drop), Revive can protect one earlier snapshot for manual comparison.
 
 Use **Pin snapshot** to keep a checkpoint outside the retention limit. Select **Compare snapshots** to review changes to panes, folders, commands, agent sessions and layouts. Comparison results omit command contents and session IDs. **Setup → Run diagnostics** checks local state without contacting Orca or changing files.
 
 ```sh
 orca-revive doctor
+orca-revive doctor --share --json  # review locally before copying
 orca-revive pin SNAPSHOT_ID
 orca-revive diff                   # previous save to latest
 orca-revive diff FROM_ID TO_ID
@@ -151,7 +161,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **Orca `1.4.259` or later** (desktop app; `manifestVersion: 2`, `pluginApi: 1`).
 - **Node.js `22.15` or later** for the standalone `orca-revive` CLI and shell hooks (native TypeScript execution, zero runtime npm dependencies).
 - **macOS and Linux local workspaces** for hookless OS process-tree inspection (`ps`, `lsof`, `sysctl` / `/proc/sys/kernel/random/boot_id`) and Zsh/Bash/Fish hooks. Remote SSH and WSL daemon process trees are not inspected directly.
-- **Native Windows** CI covers offline CLI operations on existing snapshots. Run `node .\bin\orca-revive.mjs list --json` from a checkout. The tests also cover status, pinning, comparison and offline preview. Live recovery on Windows is unverified. PowerShell and CMD have no Revive hooks.
+- **Native Windows** CI covers offline CLI operations on existing snapshots. Run `node .\bin\orca-revive.mjs list --json` from a checkout. The tests also cover status, pinning, comparison and offline preview. Automatic recovery and hook installation are disabled on Windows. The [PowerShell 7 input helper](docs/GUIDE.md#powershell-7-manual-input) is experimental and session-only. CMD and WSL recovery are outside its scope.
 - **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
 
 [Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Releasing](docs/RELEASING.md) · [AI Agent Guide](AGENTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
@@ -165,7 +175,9 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **설정 우선순위**는 파일에 명시한 값이 가장 높습니다. `false`와 빈 목록도 그대로 적용합니다. 플러그인은 생략된 항목을 Orca 설정에서 가져올 수 있고 CLI와 셸 훅은 파일과 기본값을 사용합니다.
 - **에이전트 복구**의 기본 모드인 `fallback`은 Orca가 먼저 복구할 시간을 준 뒤 같은 세션이 실행 중인지 다시 확인합니다. Orca에 모두 맡기려면 `agent_restore_mode = "orca"`, 직접 고른 창만 복구하려면 `"manual"`로 설정하세요.
 - **복구 결과**는 워크스페이스별로 확인하세요. **Awaiting Enter**는 셸에 명령을 입력해 둔 상태이고, **Unverified**는 실행을 확인하지 못한 상태입니다. 먼저 **Focus pane**으로 해당 창을 확인하세요. 같은 워크트리의 다른 탭에서 이미 같은 경로와 인자로 실행 중인 명령은 건너뜁니다.
-- **Windows**에서는 `node .\bin\orca-revive.mjs list --json`처럼 기존 스냅샷을 다루는 CLI 기능을 테스트합니다. Windows에서 실제 프로세스 복구는 검증되지 않았으며 PowerShell·CMD 훅은 제공하지 않습니다. WSL 내부의 프로세스도 외부에서 직접 감지하지 않습니다.
+- **재시작 전**에는 **Next start**에서 자동 복구 후보와 조치가 필요한 창을 확인하세요. **Check again**은 명령을 재전송하지 않습니다. **Run in stages**에서 최대 다섯 묶음으로 나누면 각 단계마다 직접 확인한 뒤 실행합니다.
+- **저장 제외**는 로컬 설정의 `exclude_roots`에 절대 경로를 지정하세요. 기존 파일은 직접 검토해야 합니다. 최근 복구 20건은 **Recent recoveries**에서, 공유할 수 있는 진단 요약은 **Setup → Shareable summary**에서 확인하세요.
+- **Windows**에서는 `node .\bin\orca-revive.mjs list --json`처럼 기존 스냅샷을 다루는 CLI 기능을 테스트합니다. Windows에서 자동 복구와 셸 훅 설치는 꺼져 있습니다. PowerShell 7에서는 선택한 프로그램을 입력창에 넣고 직접 실행하는 실험 기능을 제공합니다. WSL 내부의 프로세스도 외부에서 직접 감지하지 않습니다.
 - **고정과 비교**는 Restore에서 이용할 수 있습니다. **Pin snapshot**으로 고정하면 일반 보관 한도와 별개로 유지됩니다. 삭제하려면 먼저 고정을 해제하세요. `orca-revive diff`는 최근 두 스냅샷을 비교하고 `orca-revive diff 이전ID 이후ID`는 지정한 두 시점을 비교합니다.
 - **환경 진단**은 Setup의 **Run diagnostics** 또는 `orca-revive doctor --json`으로 실행합니다. 파일을 수정하거나 Orca에 접속하지 않습니다. 최신 저장본이 손상되면 경고와 함께 마지막 정상본을 표시하고 자동 실행을 멈춥니다. 정상본 ID를 직접 선택하거나 수동으로 새로 저장하세요.
 - **선택 복구**는 **Restore**에서 스냅샷과 터미널을 고른 뒤 **Commands and reasons**로 실행 명령과 제외 사유를 확인하세요. **Relaunch idle panes**는 비어 있는 기존 셸에만 명령을 보내고 **Restore missing**은 사라진 터미널만 새 탭으로 엽니다. CLI에서는 `--pane term_1 --pane term_2`처럼 여러 번 지정할 수 있습니다.

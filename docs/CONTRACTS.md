@@ -5,7 +5,8 @@
 - **Config directory:** `--config-dir` > `$ORCA_REVIVE_CONFIG_DIR` > `${XDG_CONFIG_HOME:-~/.config}/orca-revive`
   - `config.toml` (symlinked file rejected; symlinked parent directory allowed)
 - **State directory:** `--state-dir` > `$ORCA_REVIVE_STATE_DIR` > `${XDG_STATE_HOME:-~/.local/state}/orca-revive`
-  - `latest.json`
+  - `latest.json` with `id` and optional `protectedId` and `protectionReason` (`empty` or `large_drop`)
+  - `snapshot-index.json`, optional display metadata regenerated during normal saves
   - `snapshots/<snapshot-id>.json`
   - `journal.json`
   - `operation.lock`
@@ -38,10 +39,10 @@ A cached or completed agent must agree with the current provider, session select
 ## Preview and execution
 
 - A panel row key is `<worktreeId>::<saved-handle>`. Treat it as opaque because worktree IDs themselves can contain `::`.
-- `revive.status({ snapshotId })` returns the selected snapshot as `latest` and its decisions in `panes`. The full history remains in `snapshots`. With no selector the newest snapshot is used.
+- `revive.status({ snapshotId })` returns the selected snapshot as `latest` and its decisions in `panes`. The first 20 summaries are in `snapshots`. Request `revive.snapshots.page({ cursor: nextCursor })` until `nextCursor` is null. A removed cursor requires a refresh. The selected snapshot may lie outside this page. With no selector the latest valid snapshot is displayed. CLI `list --json` still returns all valid entries.
 - Status and preview rows can carry `autoRestoreBlocked: true` after an acknowledged interruption. The panel leaves those rows unselected initially. Manual recovery still checks the allowlist and the live destination.
 - `revive.preview` and `revive.restore` take optional `paneKeys`. Omitting the field includes all matching rows. An empty array includes none. A worktree filter and pane selection are intersected.
-- The panel sends the displayed snapshot ID, action-specific keys and `expectedTargets` (key, command, target handle, target PTY and `requiresSelection` when present). Execution checks the current eligible set and identities under the operation lock before creating a journal entry.
+- The panel sends the displayed snapshot ID, action-specific keys and `expectedTargets` (key, command, target handle, target PTY, location with host, worktree path, branch and boot identity, and `requiresSelection` when present). Execution checks the current eligible set and identities under the operation lock before creating a journal entry.
 - The CLI accepts repeatable `--pane <saved-handle>` or a full key. Preview, dry run and execution consult the same local hook records. Invalid or ambiguous handles fail without running commands.
 - Named space and clone plans include `planId`. Sending it as `expectedPlanId` binds confirmation to the source layout, target and command decisions. A changed plan requires a new preview.
 
@@ -49,11 +50,17 @@ A cached or completed agent must agree with the current provider, session select
 - A row can include `recoveryState` (`running`, `managed`, `queued`, `unverified`, `failed`). `focusHandle` can identify another tab running the saved program. Only `targetHandle` and `targetPtyId` participate in dispatch.
 - Restore results include `verified`, `unverified`, `skipped` and `failed`. The legacy `executed` counter is the sum of verified and unverified launches. Only `verified` counts confirmed activity. Outcome `status` records transport progress. An accepted launch adds `verification` with `verified`, `unverified` or `failed`. A failed verification also sets `status` to `failed` and preserves the partial journal.
 
+- `locationState` distinguishes `same`, `branch_changed`, `path_changed`, `host_changed`, `missing` and `unknown`. A changed branch requires an individual selection. Unverified local identity prevents automatic shell execution.
+- `revive.stages.plan` validates a selected snapshot and one to five groups of unique keys in `rehydrate` or `restore` mode. Each group uses the normal `revive.restore` request after confirmation. The draft has no persisted queue.
+- `revive.recovery.recheck({ snapshotId, paneKey, observedAt })` returns `state`, `reasonCode` and an optional `focusHandle`. States are `confirmed`, `elsewhere`, `queued`, `unverified`, `failed` and `stale`. The observation cannot update the journal or dispatch a command.
+
 ## `orca-revive status --json`
 
 Returns `{ "result": ReviveStatusResult }`, or `{ "status": "operation_in_progress" }` when another live process holds `operation.lock`.
 
 Status can include `snapshotWarning` when the last valid record is displayed for inspection. Both `latest` and history entries expose `pinned`. A malformed journal sets `recovery.error` and blocks execution. The plugin reports `config.fileKeys`, `config.settingsKeys` and an optional `config.error`. Explicit TOML wins over plugin settings even when equal to built-in defaults.
+
+Optional `readiness` has a `snapshotId`, `scope` (`latest` or `selected`), counts by `candidate`, `manual`, `managed` and `blocked`, and rows with a key, state, reason code and next action. This estimate is independent of the live recovery decisions. `install.support` describes available platform operations. With `exclude_roots` configured, status includes exclusion and unknown-location counts.
 
 ## Local operations
 
@@ -61,13 +68,18 @@ Status can include `snapshotWarning` when the last valid record is displayed for
 - `pin ID`, `unpin ID` and `diff [FROM] [TO]` also accept a `snapshot` command prefix. They only accept retained IDs. `revive.snapshot.pin({ snapshotId, pinned })` returns the ID, flag and refreshed status. Pinning leaves the latest reference and capture time untouched. Unpinning defers pruning until the next save. A deletion dry run returns `dryRun`, `wouldDelete` and `deleted: false`.
 - `revive.snapshot.diff({ fromId, toId })` and `diff --json` expose both IDs, pane counts (`added`, `removed`, `changed`, `unchanged`), `workspaces`, `panes` and `warnings`. Changes include field names without command or profile values.
 - `revive.doctor` and `doctor --json` return `counts` plus `checks[]` with `id`, `level` (`ok`, `warning`, `error`), `message` and optional `hint`. A completed check with errors still returns a result, with CLI exit code 1.
+- `revive.snapshot.release` and `snapshot release ID --yes` remove automatic protection without deleting a file. Converting to a pin also clears the protection reference. Protection is independent of the active snapshot and of ordinary retention.
+- `revive.doctor.share` and `doctor --share --json` expose only a fixed diagnostic summary. They preserve the regular diagnostic error semantics.
 - A repeat clone with different launch decisions reports `changedPanes` for newly executable or changed commands. Pass `paneHandles` to `revive.clone.plan` and `revive.clone.apply` or repeat CLI `--pane`. Only the chosen commands create fresh tabs. `selectedPanes` records the selection.
 
 ## Snapshot, Journal & Migration Schemas (`schemaVersion: 1`)
 
 - **Snapshot:** `id`, optional `pinned`, `createdAt`, `createdAtMs`, `runtimeId` (daemon generation ID when available), `trigger` (`manual | autosave | hook | timer`), `workspaces[]` (with `panes[]` including optional `autoRestoreBlocked`, `ptyId`, `tabId`, `leafId`, `executable`, `argv`, `command`, `agent` — raw launch `argv`/`command` prompts are scrubbed for recognized agent executables), and `summary`.
 - **Journal (`journal.json`):** `pending` (`generation`, `mode`, `state`, `startedAt`, `runtimeId`, `targets[]`) | `null`, `claims[generationId]`, and `acknowledgedHistory[]`.
+- Optional journal `reports` keep the 20 latest operation summaries, newest first, keyed by generation. Each records mode, start and end time, outcome (`complete`, `partial` or `acknowledged`) and `verified`, `unverified`, `failed`, `skipped` and `notAttempted` counts. A malformed reports section produces `reportsWarning` while a valid pending operation stays locked. `recovery history --json` reads this history.
 - **Migration Ledger (`migrated.json`):** `entries["<sourceWorktreeId>::<targetKey>"]` with `fingerprint`, optional `layoutFingerprint` and `launchFingerprints` (one digest per command, null for a plain shell), `targetWorktreeId`, `targetName`, `copiedAt`, and counts.
+
+The disposable snapshot index stores file identity digests, times, trigger, pin flags and counts. The worker validates file metadata before reuse. Missing, changed or damaged metadata falls back to the original snapshot. Reads never repair this file. Mutations and launches validate original records. Schema 1 files without optional fields remain readable.
 
 An accepted send and its handle/PTY claims share an atomic journal write. A newly created terminal uses the returned handle. Opaque launch keys cover the agent provider, explicit profile and session ID, or the worktree, absolute folder, executable and arguments for an ordinary command. Optional `claims[boot].launches` stores unresolved observations by digest with state, handle, optional PTY and update time. These records contain no command text. A shell handoff reserves the pane and launch key with `queued` or `unverified`. Hooks defer agents without reserving the pane. Unattempted targets after a failure count as skipped in the result and remain planned in the journal. An explicit refusal is a failed target. For a new worktree the initial target is `new:<name>`. Its actual ID replaces the placeholder before any tab is created. An acknowledged recovery can include `snapshotId` and `targetKeys` so later boots skip those automatic retries. Older entries without these optional fields remain readable.
 
