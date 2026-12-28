@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- Group recovery by workspace, highlight missing, failed and unverified panes, and jump to the tab that is already running a program.
+- Choose how Revive handles agents. The default `fallback` mode waits for Orca at startup and checks again before resuming. Use `orca` to leave all agent recovery to Orca or `manual` to select individual panes.
+- Verify the expected foreground command or exact session in the target terminal after dispatch. Review unverified attempts before retrying. Zsh and Fish show **Awaiting Enter** for queued input.
+
+### Fixed
+
+- Skip duplicate launches when the same command and arguments are already running in the same worktree and directory, or an exact agent session is active elsewhere.
+- Preserve recovery decisions across shell hooks and the worker. Existing hook users can update their managed block from Setup to report the shell that queued a command.
+
+### Platform coverage
+
+- Test offline snapshot status, listing, pinning, comparison and preview on Windows, macOS and Linux with Node 22.15 and 24. Native Windows live recovery remains unverified. PowerShell and CMD hooks are unavailable.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
