@@ -51,10 +51,11 @@ if [[ $1 == --inspect || $1 == --probe || $1 == --update ]]; then
         if [[ ! -e $file ]]; then file=/dev/null; fi
         hash=$(sha256sum < "$file")
         hash=${hash%% *}
-        if grep -qE 'orca-revive-wsl' "$file"; then
+        if grep -qE '# (>>> orca-revive-wsl >>>|<<< orca-revive-wsl <<<|orca-revive-wsl-)' "$file"; then
           if [[ $(grep -cFx '# >>> orca-revive-wsl >>>' "$file") == 1 &&
-                $(grep -cFx '# <<< orca-revive-wsl <<<' "$file") == 1 ]]; then
-            install=$(sed -n 's/^# orca-revive-wsl-v1 \([0-9a-f]\{32\}\)$/\1/p' "$file")
+                $(grep -cFx '# <<< orca-revive-wsl <<<' "$file") == 1 &&
+                $(grep -cF '# orca-revive-wsl-' "$file") == 1 ]]; then
+            install=$(sed -n '/^# >>> orca-revive-wsl >>>$/{n;s/^# orca-revive-wsl-v1 \([0-9a-f]\{32\}\)$/\1/p;}' "$file")
             if [[ $install =~ ^[0-9a-f]{32}$ ]]; then
               state=managed
               block=$(sed -n '/^# >>> orca-revive-wsl >>>$/,/^# <<< orca-revive-wsl <<<$/{p;}' "$file" | sha256sum)

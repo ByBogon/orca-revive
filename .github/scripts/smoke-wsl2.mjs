@@ -87,6 +87,7 @@ fi
 if [[ $4 == zsh ]]; then work=$HOME/project; else work=$TRACE/work; fi
 mkdir -p "$work/작업 폴더"
 if [[ $6 == capture ]]; then cd "$work/작업 폴더"; else cd "$work"; fi
+if [[ $6 == failed ]]; then export REVIVE_FIXTURE_FAILURE=1; fi
 case "$4" in
   bash) command='exec /bin/bash --noprofile --rcfile "$HOME/.bashrc" -i' ;;
   zsh) command='exec /usr/bin/zsh -i' ;;
@@ -100,7 +101,7 @@ set -eu
 printf '%s\\0' "$PWD" "$@" >> "$TRACE/result"
 echo REVIVE_RUNNING
 for ((i=0; i<500; ++i)); do
-  if [[ -f $TRACE/release ]]; then exit 0; fi
+  if [[ -f $TRACE/release ]]; then exit "\${REVIVE_FIXTURE_FAILURE:-0}"; fi
   sleep .05
 done
 exit 2
@@ -204,7 +205,7 @@ try {
     boot()
     await activate(host)
     const rc = home + ({ bash: '/.bashrc', zsh: '/.zshrc', fish: '/.config/fish/config.fish' })[shell]
-    const original = '# User 설정\n' + ({ bash: "PS1='READY_ORCA '\n", zsh: "unsetopt ZLE\nPROMPT='READY_ORCA '\n",
+    const original = '# User 설정 (orca-revive-wsl.bash)\n' + ({ bash: "PS1='READY_ORCA '", zsh: "unsetopt ZLE\nPROMPT='READY_ORCA '\n",
       fish: "set -g fish_greeting\nfunction fish_prompt\n  echo -n 'READY_ORCA '\nend\n" })[shell]
     writeFileSync('profile', original)
     bash('cp "$(wslpath -u "$1")" "$2"', join(root, 'profile'), rc)
@@ -231,6 +232,11 @@ try {
     const request = { distro, shell, action: 'install', revision: selected.revision }
     await assert.rejects(() => edit({ ...request, rcPath: '/tmp/unrelated' }))
     if (shell === 'bash') {
+      bash('mv "$1" "$1.original"; ln -s "$1.original" "$1"', rc)
+      assert.equal((await scan({ distro })).shells.find(s => s.shell === shell).state, 'blocked')
+      await assert.rejects(() => edit(request), /changed/)
+      assert.equal(profile(), original)
+      bash('unlink "$1"; mv "$1.original" "$1"', rc)
       bash('printf "# concurrent edit\\n" >> "$1"', rc)
       await assert.rejects(() => edit(request), /changed/)
       assert.equal(profile(), original + '# concurrent edit\n')
@@ -319,6 +325,15 @@ try {
     expectStartup('duplicate')
     assert.ok(Object.keys(loadJournal(paths).claims).some(key => key.startsWith('wsl-v1:')))
     if (shell === 'bash') {
+      boot()
+      bash('mv "$1/bin/revive-task" "$1/bin/disabled"', home)
+      await interactive(shell, 'missing-program')
+      expectStartup('executable')
+      bash('mv "$1/bin/disabled" "$1/bin/revive-task"', home)
+      boot()
+      await interactive(shell, 'failed', async cwd => assert.equal(cwd, savedCwd))
+      expectStartup('failed')
+      console.log('Verified missing executable and failed program diagnostics')
       // The only codex on this PATH is our harmless fixture in this disposable guest.
       bash('cp "$1/bin/revive-task" "$1/bin/codex"', home)
       settings.allowedPrograms = 'codex'
@@ -346,6 +361,7 @@ try {
       settings.allowedPrograms = 'revive-task'
       console.log('Verified guest-only restart, exact agent resume, prompt scrubbing and typed input')
     }
+    if (shell === 'bash') bash('printf "# keep this line\\n" >> "$1"', rc)
     const live = await scan({ distro })
     assert.equal(live.shells.find(s => s.shell === shell).last?.code, 'duplicate')
     console.log('Verified WSL2 startup diagnostics for', shell, 'including skip reasons, authorization, completion and duplicate prevention')
@@ -353,7 +369,7 @@ try {
     const removed = await edit({ distro, shell, action: 'uninstall', revision })
     assert.equal(removed.shells.find(s => s.shell === shell).state, 'missing')
     assert.equal(install(shell, 'uninstall', '--yes').action, 'unchanged')
-    assert.equal(profile(), original)
+    assert.equal(profile(), original + (shell === 'bash' ? '\n# keep this line\n' : ''))
     deactivate()
     console.log('WSL2', shell, 'passed capture, settings, wrong pane, changed PTY, exact argv/cwd, single launch and uninstall')
   }

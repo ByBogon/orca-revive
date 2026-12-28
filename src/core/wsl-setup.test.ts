@@ -34,6 +34,28 @@ test('WSL Setup probes only the chosen live distribution and requires an explici
   }
 })
 
+test('WSL inspection reports interop, node and tty problems without exposing profile contents', async () => {
+  const { parseGuestReport } = await import('./wsl-setup')
+  const paths = resolvePaths()
+  const hash = 'b'.repeat(64)
+  const data = (state: string) => ['Ubuntu', '1000', 'bash', state, '/mnt/c/node.exe', '/mnt/c/Re vive/helper',
+    'bash', '1', '/tmp/test/.bashrc', 'missing', hash, '', '',
+    'zsh', '1', '/tmp/test/.zshrc', 'blocked', '', '', '',
+    'fish', '0', '/tmp/test/.config/fish/config.fish', 'missing', hash, '', '', ''].join('\0')
+  for (const state of ['ready', 'interop', 'missing_node', 'old_node', 'no_stty']) {
+    const result = parseGuestReport(paths, 'Ubuntu', data(state))
+    assert.equal(result.connection, state)
+    assert.equal(result.loginShell, 'bash')
+    assert.deepEqual(result.shells.map(p => [p.shell, p.state]), [['bash', 'missing'], ['zsh', 'blocked']])
+    assert.equal(result.shells[1].revision, '')
+    assert.ok(!JSON.stringify(result).includes(hash))
+  }
+  assert.throws(() => parseGuestReport(paths, 'Other', data('ready')))
+  assert.throws(() => parseGuestReport(paths, 'Ubuntu', data('__proto__')))
+  assert.throws(() => parseGuestReport(paths, 'Ubuntu', data('ready') + 'extra'))
+  assert.throws(() => parseGuestReport(paths, 'Ubuntu', data('ready').replace('1000', 'name')))
+})
+
 test('WSL Setup never accepts a caller-supplied path or an unreviewed or stale profile revision', async () => {
   const { assertWslChange } = await import('./wsl-setup')
   const revision = 'a'.repeat(64)
@@ -68,4 +90,7 @@ test('WSL diagnostics store bounded codes per installation and never raw command
   assert.ok(!file.includes(guest.distro))
   writeFileSync(file, JSON.stringify({ at: saved.at, code: 'private data' }), 'utf8')
   assert.equal(lastWslOutcome(paths, scope), undefined)
+  for (let i = 0; i < 35; i++) recordWslOutcome(paths, { ...guest, uid: String(i) }, 'disabled')
+  assert.equal(readdirSync(dir).length, 32)
+  assert.equal(lastWslOutcome(paths)?.code, 'disabled')
 })

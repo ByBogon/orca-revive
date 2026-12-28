@@ -19,9 +19,14 @@ test('WSL profiles are reversible, isolated by shell and preserve installation i
     assert.equal(wslProfile(params, installed), block)
     assert.equal(editWslProfile(installed, block), installed)
     assert.equal(editWslProfile(installed, null), source)
+    assert.equal(editWslProfile(installed + '# line added later\n', null), source + '\n# line added later\n')
+    const withNewline = editWslProfile(source + '\n', block)
+    assert.equal(editWslProfile(withNewline + '# extra\n', null), source + '\n# extra\n')
+    assert.equal(editWslProfile(editWslProfile('', block) + '# extra\n', null), '# extra\n')
     assert.equal(editWslProfile('', null), '')
     assert.throws(() => editWslProfile('# >>> orca-revive >>>\n# <<< orca-revive <<<', block))
-    for (const bad of [installed + installed, installed.slice(0, -6), source + '\u0000', installed.replace('wsl-v1', 'wsl-v2')]) {
+    for (const bad of [installed + installed, installed.slice(0, -6), source + '\u0000', installed.replace('wsl-v1', 'wsl-v2'),
+      installed + '# orca-revive-wsl-v1 ' + 'a'.repeat(32), installed.replace('wsl >>>\n', 'wsl >>> trailing text\n')]) {
       assert.throws(() => editWslProfile(bad, null))
     }
   }

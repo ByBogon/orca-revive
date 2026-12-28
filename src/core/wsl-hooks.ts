@@ -22,12 +22,19 @@ export function editWslProfile(source: string, block: string | null): string {
     if (source.includes('# orca-revive-wsl-')) throw new Error('Review the incomplete Revive WSL block first.')
     return block ? source + (source ? '\n' : '') + block + '\n' : source
   }
+  const marker = '# orca-revive-wsl-'
   if (at < 0 || end <= at || at !== source.lastIndexOf(START) || end !== source.lastIndexOf(END) ||
-      !ID.test(source.slice(at, end)) || (at && source[at - 1] !== '\n') ||
+      source.indexOf(marker) !== source.lastIndexOf(marker) || !source.startsWith(START + '\n' + marker, at) ||
+      !ID.test(source.slice(at, end)) || (at && source[at - 1] !== '\n') || source[end - 1] !== '\n' ||
       !/^(?:\n|$)/.test(source.slice(end + END.length))) throw new Error('Review the existing Revive WSL markers first.')
   const before = source.slice(0, at)
   const after = source.slice(end + END.length)
-  return block ? before + block + after : before.replace(/\n$/, '') + after.replace(/^\n/, '')
+  if (block) return before + block + after
+  const prefix = before.replace(/\n$/, '')
+  const suffix = after.replace(/^\n/, '')
+  // A file that originally lacked a final newline may now contain additional
+  // settings after the managed block. Never join them onto the previous line.
+  return prefix + (prefix && suffix && !prefix.endsWith('\n') ? '\n' : '') + suffix
 }
 
 type Profile = Pick<WslContext, 'distro' | 'shell' | 'uid'> & {
