@@ -135,13 +135,15 @@ async function interactive(shell, stage, onRunning) {
       log = ''
       child.stdin.write(command + '\r')
     }
-    await until(() => /REVIVE_RUNNING|READY_ORCA/.test(log), 'program or prompt')
+    // Fish redraws its prompt for each word while the PTY is still typing.
+    await until(() => log.includes('REVIVE_RUNNING') || (stage !== 'capture' && log.includes('READY_ORCA')), 'program or prompt')
     if (onRunning) {
       assert.match(log, /REVIVE_RUNNING/, 'Expected a running program')
       assert.ok(existsSync(trace))
       const [cwd, ...args] = readFileSync(trace, 'utf8').split('\0')
       assert.deepEqual(args, [...expected, ''])
       await onRunning(cwd)
+      log = ''
       writeFileSync(gate, 'ok')
       await until(() => log.includes('READY_ORCA'), 'prompt after launch')
       const { loadPaneHookRecords } = await import('../../src/core/storage.ts')
@@ -245,7 +247,11 @@ try {
   deactivate?.()
   if (running) {
     writeFileSync(gate, 'stop')
-    running.kill()
+    if (running.exitCode === null) {
+      running.stdin.end('exit 0\r')
+      for (let tries = 0; tries < 60 && running.exitCode === null; tries++) await pause(100)
+      if (running.exitCode === null) running.kill()
+    }
   }
   process.chdir(repo)
   await pause(250) // Let Windows finish closing the watcher before removing its directory.
