@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -62,7 +62,11 @@ jobs:
         with:
           node-version: '22.15.0'
 
-      - name: Run smoke tests on Node 22.15.0
+      - name: Check offline snapshots on Node 22.15.0
+        run: node .github/scripts/smoke-snapshots.mjs
+
+      - name: Check shell hooks on Node 22.15.0
+        if: runner.os != 'Windows'
         env:
           REQUIRE_ALL_SHELLS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: node .github/scripts/smoke-os-shells.mjs
@@ -72,7 +76,11 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Run smoke tests on Node 24
+      - name: Check offline snapshots on Node 24
+        run: node .github/scripts/smoke-snapshots.mjs
+
+      - name: Check shell hooks on Node 24
+        if: runner.os != 'Windows'
         env:
           REQUIRE_ALL_SHELLS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: node .github/scripts/smoke-os-shells.mjs
