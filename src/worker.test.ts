@@ -1168,3 +1168,14 @@ test('excluded workspace metadata cannot be persisted by activation, events, cac
     await assert.rejects(() => worker.request('revive.space.save', { name: 'private', worktreeId: context.workspaceId }))
   } finally { await worker.deactivate() }
 })
+
+test('worker diagnostic summary uses the installed manifest and omits free text', async () => {
+  const { host } = ordinaryTerminalFixture('')
+  const worker = await mountWorker(main, { host })
+  try {
+    const report = await worker.request('revive.doctor.share')
+    assert.equal(report.version, JSON.parse(readFileSync('orca-plugin.json', 'utf8')).version)
+    assert.equal(JSON.stringify(report).includes(process.env.HOME!), false)
+    assert.ok(report.checks.every(c => Object.keys(c).length === 2))
+  } finally { await worker.deactivate() }
+})

@@ -33,6 +33,7 @@ import type { DiagnosticReport, RecheckResult, MigrationReport, ReviveStatusResu
 
 const historyOpen = atom('historyOpen', false)
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
+const supportText = atom('supportText', '')
 const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
 type Observation = { observedAt: string; result: RecheckResult }
 const observations = atom<Record<string, Observation>>('observations', {})
@@ -251,9 +252,22 @@ async function refreshStatus(snapshotId = read(selectedSnapshotId)): Promise<voi
   }
 }
 
+async function showSupportSummary() {
+  if (read(busyActionAtom)) return
+  if (read(supportText)) { set(supportText, ''); return }
+  set(busyActionAtom, 'share')
+  set(errorAtom, null)
+  try {
+    set(supportText, JSON.stringify(await plugin.request('revive.doctor.share'), null, 2))
+  } catch {
+    set(errorAtom, 'Could not build a local summary. Run diagnostics to review setup.')
+  } finally { set(busyActionAtom, null) }
+}
+
 async function handleDiagnostics(): Promise<void> {
   if (read(busyActionAtom)) return
   set(busyActionAtom, 'doctor')
+  set(supportText, '')
   set(diagnostics, null)
   set(errorAtom, null)
   try {
@@ -312,9 +326,20 @@ function diagnosticsCard(isBusy: boolean) {
   return (
     <Card title="Diagnostics" description="Check local settings, shell integration and saved state. No changes are made.">
       <Stack gap="xs">
-        <Button size="sm" variant="outline" disabled={isBusy} onPress={() => void handleDiagnostics()}>
-          {read(busyActionAtom) === 'doctor' ? 'Checking...' : 'Run diagnostics'}
-        </Button>
+        <Row gap="xs" wrap align="center">
+          <Button size="sm" variant="outline" disabled={isBusy} onPress={() => void handleDiagnostics()}>
+            {read(busyActionAtom) === 'doctor' ? 'Checking...' : 'Run diagnostics'}
+          </Button>
+          <Button size="sm" variant="outline" disabled={isBusy} onPress={() => void showSupportSummary()}>
+            {read(supportText) ? 'Hide summary' : 'Shareable summary'}
+          </Button>
+        </Row>
+        {read(supportText) ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>Review and copy this JSON yourself. Nothing was uploaded or copied.</Text>
+            <Code block>{read(supportText)}</Code>
+          </Stack>
+        ) : null}
         {report ? (
           <Stack gap="xs">
             <Text size="sm">{`${report.counts.ok} OK · ${report.counts.warning} warnings · ${report.counts.error} errors`}</Text>

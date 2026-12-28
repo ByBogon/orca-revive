@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { HostParams, HostResult } from 'orca/host'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
-import { runDiagnostics } from './core/doctor'
+import { buildSupportSummary, runDiagnostics, shareDiagnostics } from './core/doctor'
 import { compareRetained, compareSnapshots } from './core/compare'
 import { captureRuntime, inspectLiveOrcaProcesses } from './core/capture'
 import {
@@ -34,6 +35,7 @@ import {
   pruneObservedSessionEntries,
   saveObservedSessions
 } from './core/storage'
+import { localSupport } from './core/platform'
 import { recheckLaunch } from './core/verification'
 import { DEFAULT_CONFIG, inspectConfigFile, loadConfigFile } from './core/toml'
 import type {
@@ -810,6 +812,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   // Panel request handlers.
+  activeDisposables.push(
+    orca.panels.handle('revive.doctor.share', async () => {
+      const manifest = fileURLToPath(new URL('../orca-plugin.json', import.meta.url))
+      const { version } = JSON.parse(readFileSync(manifest, 'utf8')) as { version: string }
+      if (await readFixture(orca)) {
+        return buildSupportSummary({ checks: [], counts: { ok: 0, warning: 0, error: 0 } }, localSupport(), version)
+      }
+      const paths = resolvePaths()
+      const report = runDiagnostics(paths, { effective: await loadEffectiveConfig(orca, true) })
+      return shareDiagnostics(paths, report, version)
+    })
+  )
+
   activeDisposables.push(
     orca.panels.handle('revive.doctor', async () => {
       const fixture = await readFixture(orca)

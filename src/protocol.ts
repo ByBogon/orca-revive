@@ -12,6 +12,7 @@ import type {
   RecheckInput,
   RecheckResult,
   ReviveStatusResult,
+  SupportSummary,
   SupportedShell
 } from './core/types'
 
@@ -28,6 +29,7 @@ export type {
   RecheckInput,
   RecheckResult,
   ReviveStatusResult,
+  SupportSummary,
   SupportedShell
 }
 
@@ -41,6 +43,7 @@ export type InstallSetupOutput = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'revive.doctor.share': { output: SupportSummary }
     'revive.doctor': {
       output: DiagnosticReport
     }

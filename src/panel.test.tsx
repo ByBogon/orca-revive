@@ -853,3 +853,22 @@ test('recent attempts are collapsed and display aggregate outcomes separately fr
   assert.ok(view.find({ text: /acknowledged/ }))
   assert.deepEqual(view.errors, [])
 })
+
+test('Setup previews the shareable JSON locally only when requested', async () => {
+  let reads = 0
+  const host = mockHost({ requests: {
+    'revive.status': () => sampleStatus(),
+    'revive.doctor.share': () => {
+      reads++
+      return { version: '1.2.3', os: 'macOS', nodeMajor: 24,
+        support: { inspectProcesses: true, offlineSnapshots: true, installHook: true, sendShellCommand: true }, checks: [] }
+    }
+  } })
+  view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'setup')
+  assert.equal(reads, 0)
+  await view.press({ text: 'Shareable summary' })
+  assert.equal(reads, 1)
+  assert.ok(view.find({ text: /nodeMajor/ }))
+  assert.deepEqual(view.errors, [])
+})

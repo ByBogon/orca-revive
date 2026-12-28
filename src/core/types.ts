@@ -609,3 +609,12 @@ export type DiagnosticReport = {
   checks: DiagnosticCheck[]
   counts: Record<DiagnosticCheck['level'], number>
 }
+
+export type SupportSummary = {
+  version: string
+  os: string
+  nodeMajor: number
+  support: Omit<PlatformSupport, 'reason'>
+  checks: Pick<DiagnosticCheck, 'id' | 'level'>[]
+  latest?: Pick<RecoveryReport, 'verified' | 'unverified' | 'skipped' | 'failed' | 'notAttempted'>
+}

@@ -53,7 +53,7 @@ const OPEN_FLAGS = ['--worktree', '--new-worktree', '--dry-run', '--no-focus', '
 
 // Validate the complete invocation before reading the host or acquiring a mutation lock.
 const COMMANDS = new Map<string, [number, string[], number?]>([
-  ['doctor', [0, []]], ['status', [0, ['--snapshot']]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
+  ['doctor', [0, ['--share']]], ['status', [0, ['--snapshot']]], ['list', [0, []]], ['save', [0, []]], ['autosave', [0, ['--force']]],
   ['preview', [0, RESTORE_FLAGS]], ['restore', [0, [...RESTORE_FLAGS, '--yes', '--dry-run']]],
   ['diff', [0, [], 2]], ['snapshot diff', [0, [], 2]],
   ['snapshot release', [1, ['--yes']]],
@@ -180,7 +180,7 @@ Global Options:
   -v, --version             Show version
 
 Commands:
-  doctor                                  Check local setup and saved state without making changes
+  doctor [--share]                        Check local setup or show a shareable summary
   status [--snapshot <id>]                Show next-start estimates, recovery and hook status
   save                                    Capture a manual snapshot now
   autosave [--force]                      Capture an automatic snapshot (respects debounce_ms)
@@ -352,9 +352,13 @@ export async function runCli(argv: string[]): Promise<number> {
 
   try {
     if (cmd === 'doctor') {
-      const { runDiagnostics } = await import('../core/doctor')
+      const { runDiagnostics, shareDiagnostics } = await import('../core/doctor')
       const result = runDiagnostics(paths, { orcaBin: explicitOrcaBin })
-      if (asJson) emitJson({ result })
+      if (getBool(flags, '--share')) {
+        const summary = shareDiagnostics(paths, result, VERSION)
+        if (asJson) emitJson({ result: summary })
+        else process.stdout.write(JSON.stringify(summary, null, 2) + '\n')
+      } else if (asJson) emitJson({ result })
       else {
         for (const check of result.checks) {
           process.stdout.write(`[${check.level}] ${check.id} — ${check.message}\n`)

@@ -5,7 +5,7 @@ import { inspectHookStatus } from './hooks'
 import { resolveOrcaBinary, resolveReviveBinary, type RevivePaths } from './paths'
 import { inspectLatestSnapshot, isLockHeld, listNamedSpaces, listSnapshots, loadJournal, loadMigrationLedger } from './storage'
 import { loadConfigFile } from './toml'
-import type { DiagnosticCheck, DiagnosticReport, ReviveConfig } from './types'
+import type { DiagnosticCheck, DiagnosticReport, PlatformSupport, RecoveryReport, ReviveConfig, SupportSummary } from './types'
 
 function checkStateDirectory(path: string): boolean {
   // Check the nearest existing parent on a fresh installation, without writing a probe.
@@ -85,11 +85,12 @@ export function runDiagnostics(paths: RevivePaths, options: {
   else add('lock', 'ok', 'No operation lock.')
 
   try {
-    const { pending } = loadJournal(paths)
+    const { pending, reportsWarning } = loadJournal(paths)
     if (pending) {
       add('journal', busy ? 'warning' : 'error', 'Recovery is pending for ' + pending.targets.length + ' target(s).',
         'Run orca-revive recovery inspect. Check the affected terminals before acknowledging.')
-    } else add('journal', 'ok', 'No pending recovery.')
+    } else if (reportsWarning) add('journal', 'warning', reportsWarning)
+    else add('journal', 'ok', 'No pending recovery.')
   } catch {
     add('journal', 'error', 'Cannot read the recovery journal.', 'Preserve journal.json and review its contents before attempting recovery.')
   }
@@ -122,4 +123,41 @@ export function runDiagnostics(paths: RevivePaths, options: {
     add('clones', 'error', 'Unable to read the migration ledger.', 'Review migrated.json before copying any more tabs.')
   }
   return { checks, counts }
+}
+
+const sharedChecks = new Set([
+  'node', 'orca', 'platform', 'cli', 'hooks', 'config', 'state', 'lock', 'journal', 'snapshots', 'spaces', 'clones'
+])
+
+// Explicit allowlist. A future field added to a local report must stay local by default.
+export function buildSupportSummary(
+  report: DiagnosticReport, support: PlatformSupport, version: string, latest?: RecoveryReport
+): SupportSummary {
+  const summary: SupportSummary = {
+    version: /^\d+\.\d+\.\d+$/.test(version) ? version : 'unknown',
+    os: process.platform === 'darwin' ? 'macOS' : process.platform === 'linux' ? 'Linux' :
+      process.platform === 'win32' ? 'Windows' : 'other',
+    nodeMajor: Number(process.version?.match(/^v?(\d+)/)?.[1] ?? 0),
+    support: {
+      offlineSnapshots: support.offlineSnapshots === true,
+      inspectProcesses: support.inspectProcesses === true,
+      installHook: support.installHook === true,
+      sendShellCommand: support.sendShellCommand === true
+    },
+    checks: report.checks.filter(c => sharedChecks.has(c.id) && ['ok', 'warning', 'error'].includes(c.level))
+      .map(c => ({ id: c.id, level: c.level }))
+  }
+  if (latest) {
+    const { verified, unverified, skipped, failed, notAttempted } = latest
+    if ([verified, unverified, skipped, failed, notAttempted].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      summary.latest = { verified, unverified, skipped, failed, notAttempted }
+    }
+  }
+  return summary
+}
+
+export function shareDiagnostics(paths: RevivePaths, report: DiagnosticReport, version: string): SupportSummary {
+  let latest
+  try { latest = loadJournal(paths).reports?.[0] } catch { /* The journal check already reports unreadable state. */ }
+  return buildSupportSummary(report, localSupport(), version, latest)
 }

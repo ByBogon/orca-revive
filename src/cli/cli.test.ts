@@ -589,3 +589,18 @@ test('hook event recording requires a verified allowed workspace as well as an a
   event('term_1', root)
   assert.equal(existsSync(record('term_1')), true)
 })
+
+test('doctor --share is read-only and has the same exit status on a damaged setup', () => {
+  const marker = 'private-user-or-session'
+  const root = process.env.HOME!
+  const missing = join(root, marker)
+  const normal = doctorCli('--orca-bin', missing)
+  const shared = doctorCli('--share', '--orca-bin', missing)
+  assert.equal(shared.code, normal.code)
+  assert.equal(shared.code, 1)
+  assert.deepEqual(Object.keys(shared.report).sort(), ['checks', 'nodeMajor', 'os', 'support', 'version'])
+  assert.equal(shared.report.version, JSON.parse(readFileSync('orca-plugin.json', 'utf8')).version)
+  assert.equal(shared.output.includes(marker) || shared.output.includes(root) || /message|hint|startedAt/.test(shared.output), false)
+  assert.ok(shared.report.checks.some((c: { id: string; level: string }) => c.id === 'orca' && c.level === 'error'))
+  assert.equal(existsSync(process.env.ORCA_REVIVE_STATE_DIR!), false)
+})
