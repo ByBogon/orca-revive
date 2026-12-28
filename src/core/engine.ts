@@ -387,6 +387,7 @@ export async function getReviveStatus(params: {
     : inspectConfigFile(params.paths.configFile)
   const snapshots = listSnapshots(params.paths)
   const inspected = inspectLatestSnapshot(params.paths, snapshots)
+  const protection = inspectProtection(params.paths)
   const latest = params.snapshotSelector
     ? snapshots.find((item) => item.snapshot.id === params.snapshotSelector)?.snapshot ?? null
     : inspected.snapshot
@@ -419,7 +420,7 @@ export async function getReviveStatus(params: {
   })
 
   return {
-    protection: inspectProtection(params.paths),
+    ...(protection ? { protection } : {}),
     ...(latest ? { readiness: assessReadiness(latest, loaded.config, {
       scope: params.snapshotSelector && latest.id !== inspected.snapshot?.id ? 'selected' : 'latest',
       supported: localSupport(params.env).sendShellCommand,

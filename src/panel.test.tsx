@@ -822,7 +822,9 @@ test('protected comparison leaves the selected snapshot intact and release waits
     },
     'revive.snapshot.release': ({ snapshotId }) => {
       releases++
-      return { released: snapshotId, status: { ...current, protection: undefined } }
+      const status = { ...current }
+      delete status.protection
+      return { released: snapshotId, status }
     }
   } })
   view = await mount(panel, { host })
@@ -832,6 +834,7 @@ test('protected comparison leaves the selected snapshot intact and release waits
   assert.equal(releases, 0)
   await view.press({ text: 'Confirm release' })
   assert.equal(releases, 1)
+  assert.deepEqual(view.refusals, [])
   assert.equal(view.find({ text: 'Release protection' }), null)
   assert.deepEqual(view.errors, [])
 })
