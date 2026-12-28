@@ -62,7 +62,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['space list', [0, []]], ['space save', [1, ['--worktree']]], ['space preview', [1, []]],
   ['space open', [1, OPEN_FLAGS]], ['space restore', [1, OPEN_FLAGS]], ['space delete', [1, ['--dry-run']]],
   ['clone', [0, CLONE_FLAGS]], ['migrate', [0, CLONE_FLAGS]],
-  ['recovery recheck', [0, ['--snapshot', '--pane']]],
+  ['recovery history', [0, []]], ['recovery recheck', [0, ['--snapshot', '--pane']]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
   ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]], ['pwsh-input', [0, ['--snapshot', '--pane']]],
   ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
@@ -205,6 +205,7 @@ Commands:
                                           Copy tabs, splits, folders, commands & agents to another worktree
 
   recovery inspect                        Inspect pending recovery evidence
+  recovery history                        Review up to 20 recent recovery summaries
   recovery recheck --snapshot <id> --pane <handle>   Check one launch without sending anything
   recovery acknowledge <generation>       Acknowledge an interrupted recovery without retrying
 
@@ -636,6 +637,18 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'recovery') {
+      if (sub === 'history') {
+        const { reports = [], reportsWarning } = loadJournal(paths)
+        if (asJson) emitJson({ result: { reports, ...(reportsWarning ? { warning: reportsWarning } : {}) } })
+        else {
+          if (reportsWarning) process.stdout.write(reportsWarning + '\n')
+          if (!reports.length && !reportsWarning) process.stdout.write('No recent recoveries.\n')
+          for (const r of reports) process.stdout.write(
+            `${r.finishedAt} ${r.mode} · ${r.outcome} · ${r.verified} verified · ${r.unverified} unverified · ` +
+            `${r.failed} failed · ${r.skipped} skipped · ${r.notAttempted} not attempted\n`)
+        }
+        return 0
+      }
       if (sub === 'recheck') {
         const snapshotId = getString(flags, '--snapshot')
         if (!snapshotId || getList(flags, '--pane').length !== 1) {

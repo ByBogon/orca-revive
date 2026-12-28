@@ -397,7 +397,11 @@ export async function getReviveStatus(params: {
   let recovery: ReviveStatusResult['recovery']
   try {
     journal = loadJournal(params.paths)
-    recovery = { pending: journal.pending, acknowledgedCount: journal.acknowledgedHistory.length }
+    recovery = {
+      pending: journal.pending, acknowledgedCount: journal.acknowledgedHistory.length,
+      ...(journal.reports ? { reports: journal.reports } : {}),
+      ...(journal.reportsWarning ? { reportsWarning: journal.reportsWarning } : {})
+    }
   } catch (err) {
     recovery = { pending: null, acknowledgedCount: 0, error: (err as Error).message }
   }

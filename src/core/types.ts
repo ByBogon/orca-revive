@@ -256,7 +256,22 @@ export type LaunchObservation = {
   updatedAt: string
 }
 
+export type RecoveryReport = {
+  generation: string
+  mode: PendingRecovery['mode']
+  startedAt: string
+  finishedAt: string
+  outcome: 'complete' | 'partial' | 'acknowledged'
+  verified: number
+  unverified: number
+  failed: number
+  skipped: number
+  notAttempted: number
+}
+
 export type RecoveryJournal = {
+  reports?: RecoveryReport[]
+  reportsWarning?: string
   schemaVersion: 1
   pending: PendingRecovery | null
   claims: Record<string, {
@@ -443,6 +458,8 @@ export type ReviveStatusResult = {
   }[]
   panes: PanePreviewRow[]
   recovery: {
+    reports?: RecoveryReport[]
+    reportsWarning?: string
     error?: string
     pending: PendingRecovery | null
     acknowledgedCount: number

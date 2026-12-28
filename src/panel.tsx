@@ -1200,6 +1200,22 @@ export default function Panel() {
                 ) : null}
               </Stack>
             </Card>
+            {status.recovery.reportsWarning ? (
+              <Text size="xs">{status.recovery.reportsWarning}</Text>
+            ) : null}
+            {status.recovery.reports?.length ? (
+              <Collapsible title="Recent recoveries">
+                <Stack gap="sm">
+                  <Text size="xs" muted>Results at the end of each attempt. Later checks leave these counts unchanged.</Text>
+                  {status.recovery.reports.map(r => (
+                    <Stack key={r.generation} gap="xs">
+                      <Text size="sm">{`${r.mode} · ${r.outcome} · ${r.finishedAt.slice(0, 19).replace('T', ' ')}Z`}</Text>
+                      <Text size="xs">{`${r.verified} verified · ${r.unverified} unverified · ${r.failed} failed · ${r.skipped} skipped · ${r.notAttempted} not attempted`}</Text>
+                    </Stack>
+                  ))}
+                </Stack>
+              </Collapsible>
+            ) : null}
           </Stack>
         </Tab>
 

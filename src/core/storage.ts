@@ -1,4 +1,5 @@
 import { isRecognizedAgentExecutable, isValidSessionId } from './agents'
+import { readReports, recordReport } from './reports'
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
@@ -497,6 +498,7 @@ export function loadJournal(paths: RevivePaths): RecoveryJournal {
             (entry.targetKeys === undefined || Array.isArray(entry.targetKeys)))))) {
       return {
         schemaVersion: 1, pending: existing.pending, claims: existing.claims ?? {},
+        ...readReports(existing.reports),
         acknowledgedHistory: existing.acknowledgedHistory ?? []
       }
     }
@@ -588,6 +590,7 @@ export function recordTargetProgress(
   }
   if (status === 'failed') {
     journal.pending.state = 'partial'
+    recordReport(journal, 'partial')
   }
   atomicWriteJson(paths.journalFile, journal, true)
 }
@@ -649,6 +652,7 @@ export function completeMutation(
   const journal = loadJournal(paths)
   if (!journal.pending || journal.pending.generation !== generation) return
   const hasFailure = journal.pending.targets.some((t) => t.status === 'failed')
+  recordReport(journal, hasFailure ? 'partial' : 'complete')
   if (hasFailure) {
     journal.pending.state = 'partial'
     atomicWriteJson(paths.journalFile, journal, true)
@@ -703,6 +707,7 @@ export function acknowledgeRecovery(paths: RevivePaths, generation: string): Rec
       `Pending recovery generation mismatch: expected "${journal.pending.generation}", got "${generation}".`
     )
   }
+  recordReport(journal, 'acknowledged')
   const { runtimeId, mode, targets, snapshotId } = journal.pending
   journal.acknowledgedHistory.push({
     generation: journal.pending.generation,

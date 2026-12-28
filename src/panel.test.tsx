@@ -838,3 +838,18 @@ test('protected comparison leaves the selected snapshot intact and release waits
   assert.equal(view.find({ text: 'Release protection' }), null)
   assert.deepEqual(view.errors, [])
 })
+
+test('recent attempts are collapsed and display aggregate outcomes separately from live state', async () => {
+  const status = sampleStatus()
+  status.recovery.reports = [{ generation: 'gen-1', mode: 'rehydrate', startedAt: '2026-12-26T01:02:03.000Z',
+    finishedAt: '2026-12-26T01:03:02.000Z', outcome: 'acknowledged', verified: 3, unverified: 1,
+    failed: 1, skipped: 0, notAttempted: 2 }]
+  const host = mockHost({ requests: { 'revive.status': () => status } })
+  view = await mount(panel, { host })
+  assert.equal(view.find({ text: /2 not attempted/ }), null)
+  await view.toggle({ type: 'Collapsible', label: 'Recent recoveries' })
+  assert.ok(view.find({ text: /3 verified/ }))
+  assert.ok(view.find({ text: /2 not attempted/ }))
+  assert.ok(view.find({ text: /acknowledged/ }))
+  assert.deepEqual(view.errors, [])
+})
