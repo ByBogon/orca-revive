@@ -550,7 +550,7 @@ test('ptyId-first matching survives daemon handle rotation, guards duplicate age
     assert.equal(badRow?.decision, 'not_allowed')
     assert.match(badRow?.reason ?? '', /control characters/)
 
-    // When agent is no longer running, hook rehydrate matches by ptyId even with rotated handle.
+    // The hook defers to the settled worker, including after a handle rotation.
     const cmd = handleHookRehydrate({
       paths,
       config: cfg,
@@ -559,8 +559,13 @@ test('ptyId-first matching survives daemon handle rotation, guards duplicate age
       runtimeId: 'daemon-v1:testboot',
       cwd: '/ws/main'
     })
-    assert.equal(cmd, 'claude --resume sess-pty-999999')
-    // Second call in same daemon generation returns null (already claimed).
+    assert.equal(cmd, null)
+    assert.equal(loadJournal(paths).claims['daemon-v1:testboot'], undefined)
+    const settled = previewRestore({
+      snapshot: saved.snapshot, runtime: { ...afterCrash, historySessions: [] }, config: cfg, onlyUnclaimedForBoot: true
+    })
+    assert.equal(settled.rows.find((row) => row.handle === 'term_old_1')?.command, 'claude --resume sess-pty-999999')
+    assert.equal(settled.counts.willResumeAgent, 1)
     assert.equal(
       handleHookRehydrate({
         paths,
@@ -1390,7 +1395,7 @@ test('a successful pane is never sent twice after acknowledging a partial restor
     const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
     const before = runtimeWithDevServer()
     const first = before.liveProcesses![0]
-    before.liveProcesses!.push({ ...first, handle: 'term_2', tty: 'ttys002', shellPid: 200, shellPgid: 200, tpgid: 201 })
+    before.liveProcesses!.push({ ...first, handle: 'term_2', cwd: '/ws/main/ui', tty: 'ttys002', shellPid: 200, shellPgid: 200, tpgid: 201 })
     await performSave({ paths, config, runtime: before, trigger: 'manual' })
 
     const runtime = makeRuntime({
@@ -1530,7 +1535,7 @@ test('the hook cannot claim a pane while another operation owns the journal', as
     assert.equal(result.locked && result.value, null)
     assert.equal(loadJournal(paths).claims['boot-hook'], undefined)
     assert.equal(handleHookRehydrate(hook), 'cd /ws/main/api && npm run dev')
-    assert.equal(loadJournal(paths).claims['boot-hook'].panes['pty-1'], 'relaunched')
+    assert.equal(loadJournal(paths).claims['boot-hook'].panes['pty-1'], 'unverified')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1541,7 +1546,7 @@ test('a successful send is durable before the next send and acknowledgement does
   try {
     const config = { ...DEFAULT_CONFIG, auto_restore: true, allowed_programs: ['npm'] }
     const before = runtimeWithDevServer()
-    before.liveProcesses!.push({ ...before.liveProcesses![0], handle: 'term_2' })
+    before.liveProcesses!.push({ ...before.liveProcesses![0], handle: 'term_2', cwd: '/ws/main/ui' })
     await performSave({ paths, config, runtime: before, trigger: 'manual' })
     const runtime = makeRuntime({ daemonGenerationId: 'boot-2', observedAgents: [] })
     runtime.terminals[0].ptyId = 'pty-1'
@@ -2239,7 +2244,7 @@ test('early stop reports every eligible pane including the one not attempted', a
   try {
     const config = { ...DEFAULT_CONFIG, allowed_programs: ['npm'] }
     const runtime = runtimeWithDevServer()
-    runtime.liveProcesses!.push({ ...runtime.liveProcesses![0], handle: 'term_2' })
+    runtime.liveProcesses!.push({ ...runtime.liveProcesses![0], handle: 'term_2', cwd: '/ws/main/ui' })
     await performSave({ paths, config, runtime, trigger: 'manual' })
     const result = await performRestore({
       paths, config, mode: 'rehydrate', runtime: makeRuntime({ observedAgents: [] }),
@@ -2305,7 +2310,7 @@ test('a reused handle cannot displace a stronger PTY match by appearing first or
   assert.match(weaker.rows[0].reason, /conflict|other|ambiguous|stronger/)
 })
 
-test('the hook honors an acknowledged agent across automatic captures and accepts a fresh manual save', async () => {
+test('agent fallback honors acknowledged automatic captures and accepts a fresh manual save', async () => {
   const { root, paths } = tempPaths()
   try {
     const config = { ...DEFAULT_CONFIG, auto_restore: true, auto_save: true, allowed_programs: ['claude'] }
@@ -2326,7 +2331,12 @@ test('the hook honors an acknowledged agent across automatic captures and accept
     const hook = { paths, config, handle: 'new-2', ptyId: 'keep-me', cwd: '/ws/main' }
     assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'third' }), null)
     await performSave({ paths, config, runtime: old, trigger: 'manual' })
-    assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'fourth' }), 'claude --resume sess-claude-123456')
+    assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'fourth' }), null)
+    assert.equal(loadJournal(paths).claims.third.panes['keep-me'], 'acknowledged')
+    assert.equal(loadJournal(paths).claims.fourth, undefined)
+    const next = previewRestore({ config, runtime: idle, snapshot: loadLatestSnapshot(paths), onlyUnclaimedForBoot: true })
+    assert.equal(next.counts.willResumeAgent, 1)
+    assert.equal(next.rows[0].command, 'claude --resume sess-claude-123456')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -2363,7 +2373,7 @@ test('pure Korean spaces round-trip and ambiguous names never choose the first p
   }
 })
 
-test('a boot claims an agent session once across shell hooks and the worker', async () => {
+test('hooks defer duplicate sessions and the worker claims exactly one launch after settling', async () => {
   const { root, paths } = tempPaths()
   try {
     const runtime = makeRuntime()
@@ -2371,7 +2381,8 @@ test('a boot claims an agent session once across shell hooks and the worker', as
     runtime.observedAgents.push({ ...runtime.observedAgents[0], terminalId: 'term_2' })
     await performSave({ paths, config, runtime, trigger: 'manual' })
     const hook = { paths, config, cwd: '/ws/main', runtimeId: 'shared-boot' }
-    assert.equal(handleHookRehydrate({ ...hook, handle: 'term_1' }), 'claude --resume sess-claude-123456')
+    assert.equal(handleHookRehydrate({ ...hook, handle: 'term_1' }), null)
+    assert.equal(loadJournal(paths).claims['shared-boot'], undefined)
     const sent: string[] = []
     await performRestore({
       paths, config, mode: 'rehydrate', onlyUnclaimedForBoot: true,
@@ -2381,8 +2392,9 @@ test('a boot claims an agent session once across shell hooks and the worker', as
         async createTerminal() { throw new Error('unexpected creation') }
       }
     })
-    assert.deepEqual(sent, [])
-    assert.ok(handleHookRehydrate({ ...hook, runtimeId: 'hook-only', handle: 'term_2' }))
+    assert.deepEqual(sent, [' claude --resume sess-claude-123456'])
+    assert.ok(Object.keys(loadJournal(paths).claims['shared-boot'].panes).some((k) => k.startsWith('session:')))
+    assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'hook-only', handle: 'term_2' }), null)
     assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'hook-only', handle: 'term_1' }), null)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -2563,7 +2575,7 @@ test('a damaged or missing latest record never quietly substitutes an older snap
       }
       await assert.rejects(() => performRestore({ ...restore, onlyUnclaimedForBoot: true }), /latest/i)
       assert.deepEqual(calls, [])
-      await performRestore({ ...restore, snapshotSelector: first.snapshot.id })
+      await performRestore({ ...restore, snapshotSelector: first.snapshot.id, paneKeys: ['repo::/ws/main::term_1'] })
       assert.deepEqual(calls, ['term_1'])
     }
     const fresh = await performSave({ ...base, trigger: 'manual', nowMs: 3000 })
@@ -2637,7 +2649,11 @@ test('acknowledgement also blocks duplicate sessions on other handles, while a n
     assert.equal(handleHookRehydrate({ ...hook, handle: 'moved', runtimeId: 'boot-3' }), null)
     moved.observedAgents[0].sessionId = 'genuinely-new-123456'
     await performSave({ config, runtime: moved, paths, trigger: 'timer' })
-    assert.equal(handleHookRehydrate({ ...hook, handle: 'moved', runtimeId: 'boot-4' }), 'claude --resume genuinely-new-123456')
+    assert.equal(handleHookRehydrate({ ...hook, handle: 'moved', runtimeId: 'boot-4' }), null)
+    assert.equal(loadJournal(paths).claims['boot-4'], undefined)
+    const next = previewRestore({ config, runtime: live, snapshot: loadLatestSnapshot(paths), onlyUnclaimedForBoot: true })
+    assert.equal(next.counts.willResumeAgent, 1)
+    assert.equal(next.rows.find((r) => r.handle === 'moved')?.command, 'claude --resume genuinely-new-123456')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

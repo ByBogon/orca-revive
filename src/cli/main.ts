@@ -1,7 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { resolveDaemonGenerationId, resolvePaths, resolveReviveBinary } from '../core/paths'
 import {
-  acknowledgedPaneKeys,
   inspectSnapshotDeletion,
   listNamedSpaces,
   loadNamedSpace,
@@ -62,7 +61,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['clone', [0, CLONE_FLAGS]], ['migrate', [0, CLONE_FLAGS]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
   ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]],
-  ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, HOOK_FLAGS]]
+  ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
 ])
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -148,7 +147,7 @@ function selectedPaneKeys(snapshot: ReviveSnapshot, flags: ParsedArgs['flags']):
 
 function printPreview(rows: PanePreviewRow[]): void {
   for (const row of rows) {
-    process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
+    process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.recoveryState ?? row.decision} (${row.reason})${row.focusHandle ? ' [' + row.focusHandle + ']' : ''}${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
     if (row.command && ['will_relaunch', 'will_resume_agent', 'pane_missing'].includes(row.decision)) {
       process.stdout.write(`    ${row.command}\n`)
     }
@@ -281,13 +280,13 @@ function printStatusHuman(status: ReviveStatusResult): void {
   if (status.panes.length > 0) {
     process.stdout.write('\nRestore preview\n')
     for (const row of status.panes) {
-      process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.decision} (${row.reason})${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
+      process.stdout.write(`  - ${row.handle} [${row.program}] ${row.cwd} -> ${row.recoveryState ?? row.decision} (${row.reason})${row.focusHandle ? ' [' + row.focusHandle + ']' : ''}${row.autoRestoreBlocked ? ' [manual retry only]' : ''}\n`)
     }
   }
   process.stdout.write(
     `\nConfig: ${status.config.path} (${status.config.exists ? 'present' : 'defaults'})\n` +
       `  auto_save=${status.config.auto_save} auto_restore=${status.config.auto_restore} ` +
-      `resume_agents=${status.config.resume_agents} retention=${status.config.retention}\n` +
+      `resume_agents=${status.config.resume_agents} agent_restore_mode=${status.config.agent_restore_mode} retention=${status.config.retention}\n` +
       `  allowed_programs=${status.config.allowed_programs.length > 0 ? status.config.allowed_programs.join(', ') : 'none'}\n`
   )
   process.stdout.write('\nShell hooks:\n')
@@ -394,7 +393,11 @@ export async function runCli(argv: string[]): Promise<number> {
       const ptyId = getString(flags, '--pty-id') || process.env.ORCA_PTY_ID
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
       const { handleHookRehydrate } = await import('../core/engine')
+      const { inspectLiveOrcaProcesses } = await import('../core/capture')
+      const shell = getString(flags, '--shell') ?? process.env.SHELL?.split('/').pop()
       const relaunch = handleHookRehydrate({
+        queued: shell === 'zsh' || shell === 'fish',
+        readLiveProcesses: inspectLiveOrcaProcesses,
         paths,
         config,
         handle,
@@ -677,7 +680,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const preview = previewRestore({
         snapshot, runtime, config, mode, paneKeys, worktreeFilter, hookRecords: loadPaneHookRecords(paths),
-        acknowledgedKeys: acknowledgedPaneKeys(loadJournal(paths), snapshot.id)
+        journal: loadJournal(paths)
       })
       if (cmd === 'preview' || getBool(flags, '--dry-run')) {
         if (asJson) emitJson({ result: preview })
@@ -715,8 +718,13 @@ export async function runCli(argv: string[]): Promise<number> {
         emitJson({ result: res.result })
       } else {
         process.stdout.write(
-          `Restore (${res.result.mode}) complete: ${res.result.executed} executed, ${res.result.skipped} skipped, ${res.result.failed} failed.\n`
+          `Restore (${res.result.mode}) · ${res.result.verified} verified, ${res.result.unverified} unverified, ${res.result.skipped} skipped, ${res.result.failed} failed.\n`
         )
+        for (const item of res.result.outcomes) {
+          if (item.status === 'failed' || item.verification === 'unverified') {
+            process.stdout.write(`  - ${item.handle ?? item.targetKey} · ${item.detail}\n`)
+          }
+        }
       }
       return res.result.failed > 0 ? 1 : 0
     }

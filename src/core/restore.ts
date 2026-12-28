@@ -1,24 +1,22 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import {
-  agentBootClaim,
+  agentRestoreMode,
   agentCommand,
-  agentProfileHints,
-  agentSessionKey,
   buildAgentResumeCommand,
   canUseOrcaAgentResume,
-  extractAgentSessionFromArgv,
   hasControlCharacters,
   isAgentAllowed,
   isProgramAllowed,
   isRecognizedAgentExecutable,
   isValidSessionId,
-  normalizeAgentName,
   orcaResumeAgentId,
   shellQuote
 } from './agents'
+import { indexActivity, pendingLaunch } from './activity'
 import { currentPaneHook, findLiveProcessForTerminal } from './capture'
-import { blockedSessions, matchTerminals, selectWorkspace } from './matching'
+import { verifyLaunches } from './verification'
+import { blockedLaunches, launchClaim, matchTerminals, selectWorkspace } from './matching'
 import { type RevivePaths } from './paths'
 import {
   acknowledgedPaneKeys,
@@ -26,11 +24,11 @@ import {
   completeMutation,
   loadJournal,
   loadMigrationLedger,
+  loadPaneHookRecords,
   recordTargetProgress,
   saveMigrationLedger
 } from './storage'
 import type {
-  CapturedAgentInfo,
   ConfirmedPane,
   JournalTargetOutcome,
   LiveTerminalRecord,
@@ -40,6 +38,7 @@ import type {
   NamedSpace,
   PaneHookRecord,
   PanePreviewRow,
+  RecoveryJournal,
   RestoreMode,
   RestorePreviewResult,
   RestoreResult,
@@ -53,6 +52,7 @@ import type {
 } from './types'
 
 export interface RestoreExecutor {
+  readRuntimeState?(): Promise<RuntimeStateSnapshot>
   sendText(terminalId: string, text: string, enter: boolean): Promise<void>
   createTerminal(params: { workspaceId: string; title?: string; command?: string }): Promise<{ terminalId: string }>
   splitTerminal?(params: {
@@ -85,11 +85,11 @@ function buildCommandForPane(
         (!pane.agent.profileDir || !isAbsolute(pane.agent.profileDir))) {
       return { allowed: false, isAgent: true, reason: 'agent profile directory is missing or not absolute' }
     }
-    if (!config.resume_agents) {
+    if (agentRestoreMode(config) === 'orca') {
       return {
         allowed: false,
         isAgent: true,
-        reason: 'resume_agents is false'
+        reason: config.resume_agents ? 'agent recovery is managed by Orca' : 'resume_agents is false'
       }
     }
     if (!isAgentAllowed(pane.agent, config)) {
@@ -160,34 +160,6 @@ function buildCommandForPane(
   }
 }
 
-// Resolve active sessions once per plan. Comparing a substring of a process
-// command can mistake unrelated text or a longer ID for the saved session.
-function runningAgentSessions(runtime: RuntimeStateSnapshot, config: ReviveConfig) {
-  const running = new Map<string, Set<string>>()
-  function add(sessionId: string, provider?: string | null) {
-    if (!running.has(sessionId)) running.set(sessionId, new Set())
-    const agent = normalizeAgentName(provider)
-    // Some hosts only report a session ID. Keep those matches conservative.
-    running.get(sessionId)!.add(agent ? orcaResumeAgentId(agent) : '*')
-  }
-  for (const s of runtime.historySessions) if (s.running) add(s.sessionId, s.agent)
-  for (const a of runtime.observedAgents) {
-    if (!a.cached && a.sessionId && a.state && a.state !== 'done') add(a.sessionId, a.agent)
-  }
-  for (const proc of runtime.liveProcesses ?? []) {
-    if (proc.isIdle) continue
-    const invocation = agentCommand(proc.command, proc.argv, config.agent_launchers)
-    if (!invocation) continue
-    const hints = agentProfileHints(invocation.argv, config.agent_launchers, proc.envHints)
-    const hit = extractAgentSessionFromArgv(invocation.argv, config.agent_launchers, hints)
-    if (hit) add(hit.sessionId, hit.agent)
-  }
-  return (agent: CapturedAgentInfo) => {
-    const providers = running.get(agent.sessionId)
-    return providers?.has('*') || providers?.has(orcaResumeAgentId(agent.agent))
-  }
-}
-
 function inspectTarget(
   term: LiveTerminalRecord,
   runtime: RuntimeStateSnapshot,
@@ -215,7 +187,8 @@ function isPaneClaimedForBoot(
   claimedPanes?: Record<string, string>
 ): boolean {
   if (!claimedPanes) return false
-  if (pane.agent && claimedPanes[agentBootClaim(pane.agent)]) return true
+  const key = launchClaim(pane)
+  if (key && claimedPanes[key]) return true
   if (pane.ptyId && claimedPanes[pane.ptyId]) return true
   if (live?.ptyId && claimedPanes[live.ptyId]) return true
   if (live?.handle && claimedPanes[live.handle]) return true
@@ -233,6 +206,7 @@ export function previewRestore(params: {
   hookRecords?: Map<string, PaneHookRecord>
   onlyUnclaimedForBoot?: boolean
   claimedPanesForBoot?: Record<string, string>
+  journal?: RecoveryJournal
   acknowledgedKeys?: Set<string>
 }): RestorePreviewResult {
   const mode = params.mode ?? 'rehydrate'
@@ -240,6 +214,7 @@ export function previewRestore(params: {
     total: 0,
     willRelaunch: 0,
     willResumeAgent: 0,
+    manualOnly: 0,
     notAllowed: 0,
     paneBusy: 0,
     paneMissing: 0,
@@ -267,9 +242,16 @@ export function previewRestore(params: {
   const destinations = new Set(params.runtime.workspaces.map((w) => w.id))
   const panes = workspaces.flatMap((ws) => ws.panes)
   const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals)
-  const interruptedSessions = blockedSessions(panes, params.acknowledgedKeys)
-  const sessions = new Map<string, PanePreviewRow>()
-  const running = runningAgentSessions(params.runtime, params.config)
+  const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
+  const boot = params.journal?.claims[bootId]
+  const acknowledged = params.acknowledgedKeys ?? (params.journal && acknowledgedPaneKeys(params.journal, params.snapshot.id))
+  const interrupted = blockedLaunches(panes, acknowledged)
+  const scheduled = new Map<string, PanePreviewRow>()
+  const running = indexActivity(params.runtime, params.config, params.hookRecords)
+  const agentMode = agentRestoreMode(params.config)
+  const pending = params.journal?.pending
+  const failures = new Set(pending?.snapshotId === params.snapshot.id
+    ? pending.targets.filter((t) => t.status === 'failed').map((t) => t.targetKey) : [])
   for (const ws of workspaces) {
     if (filter && filter.id !== ws.worktreeId) continue
     for (const pane of ws.panes) {
@@ -283,28 +265,38 @@ export function previewRestore(params: {
         ? pane.agent.launcherExecutable ?? pane.agent.agent
         : pane.executable ?? 'shell'
 
-      const autoRestoreBlocked = pane.autoRestoreBlocked || params.acknowledgedKeys?.has(key) ||
-        (pane.agent && interruptedSessions.has(agentSessionKey(pane.agent)))
+      const identity = launchClaim(pane)
+      const autoRestoreBlocked = pane.autoRestoreBlocked || acknowledged?.has(key) || (identity && interrupted.has(identity))
+      const active = running(pane)
+      const last = pendingLaunch(identity ? boot?.launches?.[identity] : undefined, params.runtime, params.hookRecords)
+      let recoveryState: PanePreviewRow['recoveryState']
       let decision: PanePreviewRow['decision']
       let reason = evalResult.reason
 
       if (!pane.agent && (pane.isIdleShell || !pane.command)) {
         decision = 'nothing_to_relaunch'
         reason = 'nothing to relaunch'
+      } else if (active) {
+        decision = 'pane_busy'
+        recoveryState = 'running'
+        reason = pane.agent ? 'agent session already running in Orca' :
+          active.handle === live?.handle ? 'command already running in this pane' : 'command already running in another pane'
       } else if (!evalResult.allowed) {
         decision = 'not_allowed'
+        if (pane.agent && agentMode === 'orca') recoveryState = 'managed'
+      } else if (last?.state === 'queued') {
+        decision = 'pane_busy'
+        recoveryState = 'queued'
+        reason = 'input queued in the shell. Press Enter or clear the line there.'
       } else if (params.onlyUnclaimedForBoot && autoRestoreBlocked) {
         decision = 'pane_busy'
         reason = 'interrupted recovery acknowledged for this snapshot'
       } else if (
         params.onlyUnclaimedForBoot &&
-        isPaneClaimedForBoot(pane, live, params.claimedPanesForBoot)
+        isPaneClaimedForBoot(pane, live, params.claimedPanesForBoot ?? boot?.panes)
       ) {
         decision = 'pane_busy'
         reason = 'already claimed for this boot'
-      } else if (pane.agent && running(pane.agent)) {
-        decision = 'pane_busy'
-        reason = 'agent session already running in Orca'
       } else if (match?.blocked || target?.blocked) {
         decision = 'pane_busy'
         reason = match?.blocked ?? target!.blocked!
@@ -312,6 +304,16 @@ export function previewRestore(params: {
         decision = 'not_allowed'
         reason = params.runtime.runtimeId === 'offline' ? 'Orca unavailable. Cannot verify workspace.' :
           'workspace not found. Choose an existing destination before restoring.'
+      } else if (pane.agent && (params.runtime.agentListIncomplete || live?.agentIdentity)) {
+        decision = 'pane_busy'
+        reason = params.runtime.agentListIncomplete ? 'Orca agent list unavailable or incomplete' : 'Orca reports an agent in this pane'
+      } else if (pane.agent && agentMode === 'manual' && (!selected || params.onlyUnclaimedForBoot)) {
+        decision = 'manual_only'
+        reason = 'manual agent recovery. Select this pane individually to resume.'
+      } else if ((last?.state === 'unverified' || last?.state === 'failed') && !selected) {
+        decision = 'manual_only'
+        reason = last.state === 'failed' ? 'last attempt failed. Check the pane before retrying.' :
+          'sent but running state unverified. Check the pane before retrying.'
       } else if (mode === 'rehydrate' && !live) {
         decision = 'pane_missing'
         reason = 'pane is gone'
@@ -320,7 +322,17 @@ export function previewRestore(params: {
         if (mode === 'restore' && !live) reason = `${reason} (new tab)`
       }
 
+      if (!recoveryState && (failures.has(key) || last?.state === 'failed')) recoveryState = 'failed'
+      if (!recoveryState && last?.state === 'unverified') recoveryState = 'unverified'
+      const focusHandle = active ? params.runtime.terminals.find((t) => t.handle === active.handle &&
+        (!active.worktreeId || t.worktreeId === active.worktreeId) &&
+        (!active.ptyId || !t.ptyId || t.ptyId === active.ptyId))?.handle : (last && params.runtime.terminals.find((t) =>
+        t.handle === last.handle && (!last.ptyId || !t.ptyId || last.ptyId === t.ptyId))?.handle)
       const row: PanePreviewRow = {
+        ...((pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
+          ? { requiresSelection: true } : {}),
+        ...(recoveryState ? { recoveryState } : {}),
+        ...(focusHandle ? { focusHandle } : {}),
         key,
         ...(autoRestoreBlocked ? { autoRestoreBlocked: true } : {}),
         handle: pane.handle,
@@ -337,16 +349,15 @@ export function previewRestore(params: {
         ...(live ? { targetHandle: live.handle } : {}),
         ...(live?.ptyId ? { targetPtyId: live.ptyId } : {})
       }
-      if (pane.agent && (decision === 'will_resume_agent' || decision === 'pane_missing')) {
-        const session = agentSessionKey(pane.agent)
-        const prior = sessions.get(session)
+      if (identity && (decision === 'will_resume_agent' || decision === 'will_relaunch' || decision === 'pane_missing')) {
+        const prior = scheduled.get(identity)
         if (prior) {
           // Prefer an existing idle terminal to creating an extra tab.
           const duplicate = !prior.targetHandle && row.targetHandle ? prior : row
           duplicate.decision = 'pane_busy'
-          duplicate.reason = 'agent session already scheduled in another pane'
+          duplicate.reason = pane.agent ? 'agent session already scheduled in another pane' : 'command already scheduled in another pane'
         }
-        if (row.decision !== 'pane_busy') sessions.set(session, row)
+        if (row.decision !== 'pane_busy') scheduled.set(identity, row)
       }
       rows.push(row)
     }
@@ -358,6 +369,7 @@ export function previewRestore(params: {
     switch (row.decision) {
       case 'will_relaunch': counts.willRelaunch += 1; break
       case 'will_resume_agent': counts.willResumeAgent += 1; break
+      case 'manual_only': counts.manualOnly += 1; break
       case 'pane_busy': counts.paneBusy += 1; break
       case 'pane_missing': counts.paneMissing += 1; break
       case 'not_allowed': counts.notAllowed += 1; break
@@ -379,6 +391,7 @@ export function buildSinglePaneHookRelaunch(
   config: ReviveConfig,
   currentCwd: string
 ): { shouldRelaunch: boolean; command?: string; reason: string } {
+  if (pane.agent) return { shouldRelaunch: false, reason: 'agent recovery waits for Orca' }
   const result = buildCommandForPane(pane, config, currentCwd)
   if (!result.allowed || !result.command) {
     return { shouldRelaunch: false, reason: result.reason }
@@ -386,15 +399,17 @@ export function buildSinglePaneHookRelaunch(
   return { shouldRelaunch: true, command: result.command, reason: result.reason }
 }
 
+function matchesConfirmation(row: PanePreviewRow, expected: ConfirmedPane | undefined): boolean {
+  return Boolean(expected && expected.command === row.command &&
+    Boolean(expected.requiresSelection) === Boolean(row.requiresSelection) &&
+    expected.targetHandle === row.targetHandle && expected.targetPtyId === row.targetPtyId)
+}
+
 export function checkedActions(rows: PanePreviewRow[], expectedTargets?: ConfirmedPane[]): PanePreviewRow[] {
   const actions = rows.filter((row) => row.decision === 'will_relaunch' || row.decision === 'will_resume_agent')
   if (expectedTargets) {
     const expected = new Map(expectedTargets.map((target) => [target.key, target]))
-    if (actions.length !== expected.size || actions.some((row) => {
-      const target = expected.get(row.key)
-      return !target || target.command !== row.command ||
-        target.targetHandle !== row.targetHandle || target.targetPtyId !== row.targetPtyId
-    })) {
+    if (actions.length !== expected.size || actions.some((row) => !matchesConfirmation(row, expected.get(row.key)))) {
       throw new Error('Restore targets or commands changed. Refresh the preview and confirm again.')
     }
   }
@@ -416,23 +431,25 @@ export async function runRestore(params: {
   claimedPanesForBoot?: Record<string, string>
 }): Promise<RestoreResult> {
   const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
-  const journal = params.onlyUnclaimedForBoot ? loadJournal(params.paths) : null
-  const claimedPanesForBoot = params.claimedPanesForBoot ?? journal?.claims[bootId]?.panes
-
-  const preview = previewRestore({
-    snapshot: params.snapshot,
-    runtime: params.runtime,
-    config: params.config,
-    mode: params.mode,
-    worktreeFilter: params.worktreeFilter,
-    paneKeys: params.paneKeys,
-    hookRecords: params.hookRecords,
-    onlyUnclaimedForBoot: params.onlyUnclaimedForBoot,
-    claimedPanesForBoot,
-    acknowledgedKeys: journal ? acknowledgedPaneKeys(journal, params.snapshot.id) : undefined
-  })
-
-  const actionable = checkedActions(preview.rows, params.expectedTargets)
+  const journal = loadJournal(params.paths)
+  let runtime = params.runtime
+  const preview = previewRestore({ ...params, journal })
+  let actionable = checkedActions(preview.rows, params.expectedTargets)
+  // Agent recovery gives Orca the first chance to reclaim a session. Recheck
+  // while holding the operation lock, immediately before the first dispatch.
+  if (params.executor.readRuntimeState && actionable.some((r) => r.decision === 'will_resume_agent')) {
+    const fresh = await params.executor.readRuntimeState()
+    if ((fresh.daemonGenerationId ?? fresh.runtimeId) !== bootId) {
+      throw new Error('Orca restarted. Refresh the preview before restoring.')
+    }
+    runtime = fresh
+    const initial = new Map(actionable.map((row) => [row.key, row]))
+    const freshPlan = previewRestore({ ...params, runtime, journal, hookRecords: loadPaneHookRecords(params.paths) })
+    // A second observation may remove actions. Never pick up an extra pane that
+    // became idle after the original plan or silently swap its destination.
+    actionable = checkedActions(freshPlan.rows, params.expectedTargets)
+      .filter((row) => matchesConfirmation(row, initial.get(row.key)))
+  }
 
   const pending = beginMutation(
     params.paths,
@@ -450,109 +467,53 @@ export async function runRestore(params: {
 
   const outcomes: JournalTargetOutcome[] = []
   const claimedPanes: Record<string, string> = {}
-  let executed = 0
   let skipped = preview.rows.length - actionable.length
   let failed = 0
 
   const saved = new Map<string, SavedPaneRecord>(params.snapshot.workspaces.flatMap((ws) =>
     ws.panes.map((pane) => [`${ws.worktreeId}::${pane.handle}`, pane] as const)))
   for (const [index, row] of actionable.entries()) {
-    const paneInfo = saved.get(row.key)
-    const command = row.command
-    if (!command) {
-      recordTargetProgress(params.paths, pending.generation, row.key, 'skipped', 'empty command')
-      outcomes.push({
-        targetKey: row.key,
-        handle: row.handle,
-        worktreeId: row.worktreeId,
-        status: 'skipped',
-        detail: 'empty command',
-        updatedAt: new Date().toISOString()
-      })
-      skipped += 1
-      continue
-    }
-
+    const paneInfo = saved.get(row.key)!
+    const command = row.command!
+    const updatedAt = new Date().toISOString()
     try {
-      if (params.mode === 'rehydrate' || (params.mode === 'restore' && row.targetHandle)) {
-        const target = row.targetHandle
-        if (!target) {
-          throw new Error('Missing live target terminal handle')
-        }
-        // Leading space avoids polluting shell history when HIST_IGNORE_SPACE / ignorespace is enabled.
-        await params.executor.sendText(target, ` ${command}`, true)
-        recordTargetProgress(params.paths, pending.generation, row.key, 'sent', `sent to ${target}`, {
-          claim: row.decision, agentClaim: paneInfo?.agent && agentBootClaim(paneInfo.agent)
-        })
-        outcomes.push({
-          targetKey: row.key,
-          handle: target,
-          worktreeId: row.worktreeId,
-          command,
-          status: 'sent',
-          detail: `sent to ${target}`,
-          updatedAt: new Date().toISOString()
-        })
-        executed += 1
-      } else {
-        const useResumeApi =
-          paneInfo?.agent &&
-          (!paneInfo.cwd || paneInfo.cwd === paneInfo.worktreePath) &&
-          !paneInfo.agent.profileExplicit &&
-          !paneInfo.agent.launcherExecutable &&
+      let handle = row.targetHandle
+      let status: JournalTargetOutcome['status'] = 'sent'
+      if (handle) {
+        // Leading space keeps relaunches out of history on shells with ignorespace enabled.
+        await params.executor.sendText(handle, ` ${command}`, true)
+      } else if (params.mode === 'rehydrate') {
+        throw new Error('Missing live target terminal handle')
+      } else if (paneInfo.agent && (!paneInfo.cwd || paneInfo.cwd === paneInfo.worktreePath) &&
+          !paneInfo.agent.profileExplicit && !paneInfo.agent.launcherExecutable &&
           !params.config.agent_extra_args[paneInfo.agent.agent]?.length &&
-          canUseOrcaAgentResume(paneInfo.agent.agent) &&
-          typeof params.executor.resumeAgent === 'function'
-
-        if (useResumeApi && paneInfo?.agent && params.executor.resumeAgent) {
-          const res = await params.executor.resumeAgent({
-            workspaceId: row.worktreeId,
-            agent: orcaResumeAgentId(paneInfo.agent.agent),
-            sessionId: paneInfo.agent.sessionId
-          })
-          recordTargetProgress(
-            params.paths,
-            pending.generation,
-            row.key,
-            res.started ? 'created' : 'skipped',
-            res.started ? `resumed in ${res.terminalId}` : 'session already running'
-          )
-          outcomes.push({
-            targetKey: row.key,
-            handle: res.terminalId,
-            worktreeId: row.worktreeId,
-            command,
-            status: res.started ? 'created' : 'skipped',
-            detail: res.started ? `resumed in ${res.terminalId}` : 'session already running',
-            updatedAt: new Date().toISOString()
-          })
-          if (res.started) executed += 1
-          else skipped += 1
-        } else {
-          const created = await params.executor.createTerminal({
-            workspaceId: row.worktreeId,
-            title: row.tabTitle,
-            command
-          })
-          recordTargetProgress(
-            params.paths,
-            pending.generation,
-            row.key,
-            'created',
-            `created ${created.terminalId}`
-          )
-          outcomes.push({
-            targetKey: row.key,
-            handle: created.terminalId,
-            worktreeId: row.worktreeId,
-            command,
-            status: 'created',
-            detail: `created ${created.terminalId}`,
-            updatedAt: new Date().toISOString()
-          })
-          executed += 1
-        }
+          canUseOrcaAgentResume(paneInfo.agent.agent) && params.executor.resumeAgent) {
+        const res = await params.executor.resumeAgent({
+          workspaceId: row.worktreeId,
+          agent: orcaResumeAgentId(paneInfo.agent.agent),
+          sessionId: paneInfo.agent.sessionId
+        })
+        handle = res.terminalId
+        status = res.started ? 'created' : 'skipped'
+      } else {
+        const created = await params.executor.createTerminal({
+          workspaceId: row.worktreeId, title: row.tabTitle, command
+        })
+        handle = created.terminalId
+        status = 'created'
       }
+      const detail = status === 'skipped' ? 'session already running' : `${status} ${handle}`
+      recordTargetProgress(params.paths, pending.generation, row.key, status, detail, {
+        claim: row.decision,
+        launchKey: launchClaim(paneInfo),
+        createdHandle: status === 'created' ? handle : undefined,
+        verification: status === 'skipped' ? undefined : 'unverified'
+      })
+      outcomes.push({
+        targetKey: row.key, handle, ptyId: row.targetPtyId, worktreeId: row.worktreeId,
+        command, status, detail, updatedAt
+      })
+      if (status === 'skipped') skipped += 1
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
       recordTargetProgress(params.paths, pending.generation, row.key, 'failed', detail)
@@ -579,8 +540,23 @@ export async function runRestore(params: {
     }
   }
 
+  await verifyLaunches({
+    read: params.executor.readRuntimeState?.bind(params.executor),
+    bootId, config: params.config, outcomes, saved, hooks: () => loadPaneHookRecords(params.paths)
+  })
+  let verified = 0
+  let unverified = 0
+  for (const item of outcomes) {
+    if (!item.verification) continue
+    if (item.verification === 'verified') verified += 1
+    if (item.verification === 'unverified') unverified += 1
+    if (item.verification === 'failed') failed += 1
+    recordTargetProgress(params.paths, pending.generation, item.targetKey, item.status, item.detail, {
+      launchKey: launchClaim(saved.get(item.targetKey)!), verification: item.verification
+    })
+  }
   if (params.onlyUnclaimedForBoot && !params.worktreeFilter && !params.paneKeys && failed === 0) {
-    for (const term of params.runtime.terminals) {
+    for (const term of runtime.terminals) {
       claimedPanes[term.handle] = 'boot_seen'
       if (term.ptyId) claimedPanes[term.ptyId] = 'boot_seen'
     }
@@ -591,7 +567,9 @@ export async function runRestore(params: {
     mode: params.mode,
     generation: pending.generation,
     snapshotId: params.snapshot.id,
-    executed,
+    executed: verified + unverified,
+    verified,
+    unverified,
     skipped,
     failed,
     outcomes
@@ -703,27 +681,38 @@ function commandForCopy(
   if (params.targetWorktreeId !== ws.worktreeId && cwd) {
     const suffix = relative(ws.worktreePath, cwd)
     if (!isAbsolute(ws.worktreePath) || !isAbsolute(cwd) || isAbsolute(suffix) || suffix === '..' || suffix.startsWith('..' + sep)) {
-      return { reason: 'working directory is outside the source worktree', command: undefined, atRoot: false }
+      return { reason: 'working directory is outside the source worktree', command: undefined, atRoot: false, cwd }
     }
     // A newly allocated worktree may initially have only an ID. Its terminal starts at the new root.
     cwd = !suffix ? targetPath : targetPath ? join(targetPath, suffix) : `./${suffix}`
   }
   const result = buildCommandForPane({ ...pane, cwd }, params.config, targetPath)
-  return { reason: result.reason, command: result.command, atRoot: !cwd || cwd === targetPath }
+  return { reason: result.reason, command: result.command, cwd, atRoot: !cwd || cwd === targetPath }
 }
 
-function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string) {
-  const sessions = new Set<string>()
-  const running = runningAgentSessions(params.runtime, params.config)
+function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string, targetId?: string) {
+  const scheduled = new Set<string>()
+  const { runtime, config } = params
+  const hooks = loadPaneHookRecords(params.paths)
+  const running = indexActivity(runtime, config, hooks)
+  const boot = loadJournal(params.paths).claims[runtime.daemonGenerationId ?? runtime.runtimeId]
   return new Map(ws.panes.map((pane) => {
     const launch = commandForCopy(pane, ws, params, targetPath)
-    if (pane.agent && launch.command) {
-      const key = agentSessionKey(pane.agent)
-      if (running(pane.agent) || sessions.has(key)) {
+    if (launch.command) {
+      const destination = targetId ? { ...pane, worktreeId: targetId, cwd: launch.cwd } : pane
+      const key = launchClaim(destination) ?? launchClaim(pane)
+      const subject = pane.agent ? 'agent session' : 'command'
+      const checkLive = Boolean(pane.agent || targetId)
+      let blocked: string | undefined
+      if (pane.agent && agentRestoreMode(config) === 'manual') blocked = 'manual agent recovery only'
+      else if (pane.agent && runtime.agentListIncomplete) blocked = 'Orca agent list unavailable or incomplete'
+      else if (checkLive && running(destination)) blocked = subject + ' is already running'
+      else if (key && checkLive && pendingLaunch(boot?.launches?.[key], runtime, hooks)) blocked = subject + ' awaiting review'
+      else if (key && scheduled.has(key)) blocked = subject + ' already scheduled in another pane'
+      if (blocked) {
         launch.command = undefined
-        launch.reason = sessions.has(key) ? 'agent session already scheduled in another pane' : 'agent session is already running'
-      }
-      sessions.add(key)
+        launch.reason = blocked
+      } else if (key) scheduled.add(key)
     }
     return [pane.handle, launch] as const
   }))
@@ -790,7 +779,7 @@ function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
       row.reason = `already copied to ${entry.targetName}`
     }
   }
-  const launches = copyLaunches(ws, params, target?.path ?? '')
+  const launches = copyLaunches(ws, params, target?.path ?? '', target?.id)
   const fingerprints = launchFingerprints(ws, launches, params.config)
   if (row.action === 'unchanged') {
     const prior = entry?.launchFingerprints
@@ -961,7 +950,7 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
       targetPath = created.workspacePath ?? ''
     }
 
-    const launches = copyLaunches(ws, params, targetPath)
+    const launches = copyLaunches(ws, params, targetPath, targetId)
     const createdTerminals = await copyTerminals(params, ws, targetId, launches, plan.warnings, row.selectedPanes)
     if (!space) {
       const ledger = loadMigrationLedger(paths)

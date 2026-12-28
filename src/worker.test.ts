@@ -1006,7 +1006,7 @@ test('only absent configuration keys inherit settings and an invalid file disabl
   ].join('\n'))
   const host = mockHost({
     settings: { autoSave: true, retention: 7, allowedPrograms: 'top', autoRestore: true,
-      resumeAgents: false, matchProgramBasename: true },
+      resumeAgents: false, matchProgramBasename: true, agentRestoreMode: 'manual' },
     results: {
       'workspace.list': { workspaces: [], truncated: false },
       'agents.list': { agents: [] }, 'agent.listSessions': { sessions: [], truncated: false }
@@ -1017,10 +1017,15 @@ test('only absent configuration keys inherit settings and an invalid file disabl
     const { config } = await worker.request('revive.status')
     assert.equal(config.auto_save, false)
     assert.equal(config.resume_agents, true)
+    assert.equal(config.agent_restore_mode, 'manual')
     assert.equal(config.retention, 10)
     assert.equal(config.match_program_basename, false)
     assert.equal(config.auto_restore, true)
     assert.deepEqual(config.allowed_programs, ['top'])
+    writeFileSync(paths.configFile, 'resume_agents = true\nagent_restore_mode = "fallback"\n')
+    assert.equal((await worker.request('revive.status')).config.agent_restore_mode, 'fallback')
+    writeFileSync(paths.configFile, 'resume_agents = false\nagent_restore_mode = "manual"\n')
+    assert.equal((await worker.request('revive.status')).config.agent_restore_mode, 'orca')
     writeFileSync(paths.configFile, 'auto_save = typo\n')
     const invalid = await worker.request('revive.status')
     assert.equal(invalid.config.auto_save, false)
@@ -1088,6 +1093,31 @@ test('a malformed journal is visible in Setup and blocks mutations rather than l
     assert.equal(JSON.stringify(diagnostics).includes('private-test-fragment'), false)
     await assert.rejects(() => worker.request('revive.save'), /journal/i)
     assert.equal(readFileSync(paths.journalFile, 'utf8'), malformed)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a live Orca session without a terminal prevents a second resume without being saved as a pane', async () => {
+  let detached = false
+  const { host, paths } = ordinaryTerminalFixture('allowed_programs = ["codex"]\n', {
+    'agents.list': () => ({ agents: [{
+      agent: 'codex', terminalId: detached ? null : 'term_rotated_1', sessionId: 'sess-native-123456',
+      title: 'Test', state: 'working', stateStartedAt: Date.now()
+    }] })
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('revive.save')
+    assert.equal(listSnapshots(paths)[0].snapshot.summary.agentPaneCount, 1)
+    detached = true
+    const status = await worker.request('revive.status', { snapshotId: saved.snapshotId })
+    assert.equal(status.panes[0].recoveryState, 'running')
+    assert.equal(status.panes[0].focusHandle, undefined)
+    const result = await worker.request('revive.restore', { mode: 'restore' })
+    assert.equal(result.result.skipped, 1)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(host.callsOf('agent.resume').length, 0)
   } finally {
     await worker.deactivate()
   }

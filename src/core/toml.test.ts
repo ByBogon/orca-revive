@@ -133,3 +133,15 @@ test('refuses symlinked config.toml while returning defaults when missing', () =
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('agent recovery modes are explicit, round-trip and default to fallback', () => {
+  assert.equal(parseConfigToml('resume_agents = true').agent_restore_mode, 'fallback')
+  for (const mode of ['orca', 'manual', 'fallback']) {
+    const config = parseConfigToml('agent_restore_mode = "' + mode + '"')
+    assert.equal(config.agent_restore_mode, mode)
+    assert.deepEqual(parseConfigToml(formatConfigToml(config)), config)
+  }
+  for (const value of ['"auto"', 'true', '"manual only"']) {
+    assert.throws(() => parseConfigToml('agent_restore_mode = ' + value), /agent_restore_mode/)
+  }
+})

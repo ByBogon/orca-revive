@@ -153,7 +153,8 @@ test('CLI runs end-to-end save, status, preview, space, and restore JSON contrac
       [CLI_BIN, '--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, 'restore', '--snapshot', saveForRestore.result.snapshot.id, '--yes'],
       { encoding: 'utf8' }
     )
-    assert.match(confirmedOut, /Restore \(restore\) complete/)
+    assert.match(confirmedOut, /Restore \(restore\).*0 verified, 1 unverified/)
+    assert.match(confirmedOut, /term_1.*unverified/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

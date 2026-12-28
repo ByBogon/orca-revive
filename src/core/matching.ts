@@ -1,4 +1,6 @@
-import { agentSessionKey } from './agents'
+import { createHash } from 'node:crypto'
+import { isAbsolute, resolve } from 'node:path'
+import { agentBootClaim, splitCommandLine } from './agents'
 import type { LiveTerminalRecord, LiveWorkspaceSummary, SavedPaneRecord } from './types'
 
 type Workspace = Pick<LiveWorkspaceSummary, 'id' | 'name' | 'branch' | 'path'>
@@ -81,13 +83,34 @@ export function matchTerminals<T extends TerminalIdentity>(
   return matches
 }
 
-// A duplicate or moved copy of a session is the same interrupted recovery.
-export function blockedSessions(panes: SavedPaneRecord[], acknowledged?: ReadonlySet<string>): Set<string> {
-  const sessions = new Set<string>()
+type Invocation = Pick<SavedPaneRecord, 'command' | 'argv' | 'executable'> & { cwd?: string }
+
+// Compare all words, including empty arguments. For expansions and shell syntax
+// require the original spelling. Never put command text or paths in a boot key.
+export function commandClaim(worktreeId: string | undefined, invocation: Invocation): string | undefined {
+  const { cwd, command, executable } = invocation
+  if (!worktreeId || !cwd || !isAbsolute(cwd)) return
+  const words = command ? splitCommandLine(command) : invocation.argv
+  if (!words?.length || !words[0]) return
+  const key = JSON.stringify([
+    worktreeId, resolve(cwd),
+    executable || words[0], command && /[|&;<>()$`*?[\]{}~#\\\n]/.test(command) ? command.trim() : words
+  ])
+  return 'command:' + createHash('sha256').update(key).digest('hex')
+}
+
+export function launchClaim(pane: Invocation & Pick<SavedPaneRecord, 'agent' | 'worktreeId'>): string | undefined {
+  return pane.agent ? agentBootClaim(pane.agent) : commandClaim(pane.worktreeId, pane)
+}
+
+// Moving or duplicating a blocked launch does not authorize an automatic retry.
+export function blockedLaunches(panes: SavedPaneRecord[], acknowledged?: ReadonlySet<string>): Set<string> {
+  const blocked = new Set<string>()
   for (const pane of panes) {
-    if (pane.agent && (pane.autoRestoreBlocked || acknowledged?.has(`${pane.worktreeId}::${pane.handle}`))) {
-      sessions.add(agentSessionKey(pane.agent))
+    if (pane.autoRestoreBlocked || acknowledged?.has(`${pane.worktreeId}::${pane.handle}`)) {
+      const key = launchClaim(pane)
+      if (key) blocked.add(key)
     }
   }
-  return sessions
+  return blocked
 }

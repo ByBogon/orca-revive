@@ -7,7 +7,7 @@ import type { HookFileStatus, HookInstallStatus, SupportedShell } from './types'
 export const HOOK_BLOCK_START = '# >>> orca-revive >>>'
 export const HOOK_BLOCK_END = '# <<< orca-revive <<<'
 
-const HOOK_VERSION_MARKER = '# orca-revive-hook-v1'
+const HOOK_VERSION_MARKER = '# orca-revive-hook-v2'
 
 export function generateHookBlock(shell: SupportedShell, binPath?: string | null): string {
   const resolver = binPath
@@ -80,7 +80,7 @@ if [[ -z "\${__ORCA_REVIVE_LOADED:-}" ]]; then
     if [[ -z "\${__ORCA_REVIVE_INIT_DONE:-}" ]]; then
       typeset -g __ORCA_REVIVE_INIT_DONE=1
       local relaunch
-      relaunch="$("$__ORCA_REVIVE_BIN" hook-rehydrate --cwd "$PWD" --pty-id "\${ORCA_PTY_ID:-}" --pane-key "\${ORCA_PANE_KEY:-}" 2>/dev/null)"
+      relaunch="$("$__ORCA_REVIVE_BIN" hook-rehydrate --shell zsh --cwd "$PWD" --pty-id "\${ORCA_PTY_ID:-}" --pane-key "\${ORCA_PANE_KEY:-}" 2>/dev/null)"
       if [[ -n "$relaunch" ]]; then
         print -z -- " $relaunch"
       fi
@@ -126,10 +126,12 @@ if [ -z "\${__ORCA_REVIVE_LOADED:-}" ]; then
     if [ -z "\${__ORCA_REVIVE_INIT_DONE:-}" ]; then
       __ORCA_REVIVE_INIT_DONE=1
       local relaunch
-      relaunch="$("$__ORCA_REVIVE_BIN" hook-rehydrate --cwd "$PWD" --pty-id "\${ORCA_PTY_ID:-}" --pane-key "\${ORCA_PANE_KEY:-}" 2>/dev/null)"
+      relaunch="$("$__ORCA_REVIVE_BIN" hook-rehydrate --shell bash --cwd "$PWD" --pty-id "\${ORCA_PTY_ID:-}" --pane-key "\${ORCA_PANE_KEY:-}" 2>/dev/null)"
       if [ -n "$relaunch" ]; then
         history -s -- "$relaunch" >/dev/null 2>&1 || true
         eval "$relaunch"
+        exit_code=$?
+        ( "$__ORCA_REVIVE_BIN" hook-event --phase end --exit-code "$exit_code" --cwd "$PWD" --pty-id "\${ORCA_PTY_ID:-}" --pane-key "\${ORCA_PANE_KEY:-}" >/dev/null 2>&1 ) &
       fi
       __ORCA_REVIVE_IN_CMD=1
       return 0
@@ -180,7 +182,7 @@ if not set -q __ORCA_REVIVE_LOADED
   function __orca_revive_first_prompt --on-event fish_prompt
     if not set -q __ORCA_REVIVE_INIT_DONE
       set -g __ORCA_REVIVE_INIT_DONE 1
-      set -l relaunch ("$__ORCA_REVIVE_BIN" hook-rehydrate --cwd "$PWD" --pty-id "$ORCA_PTY_ID" --pane-key "$ORCA_PANE_KEY" 2>/dev/null)
+      set -l relaunch ("$__ORCA_REVIVE_BIN" hook-rehydrate --shell fish --cwd "$PWD" --pty-id "$ORCA_PTY_ID" --pane-key "$ORCA_PANE_KEY" 2>/dev/null)
       if test -n "$relaunch"
         commandline -r -- " $relaunch"
       end

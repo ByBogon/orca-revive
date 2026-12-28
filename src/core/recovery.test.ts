@@ -1,0 +1,378 @@
+import { assert, test } from 'orca/testing'
+import { isolateTestHome } from '../../tests/isolated-home'
+import { commandClaim, launchClaim } from './matching'
+import { getReviveStatus, handleHookEvent, handleHookRehydrate, performAcknowledgeRecovery, performSave } from './engine'
+import { resolvePaths } from './paths'
+import { planClone, previewRestore, runRestore, type RestoreExecutor } from './restore'
+import { beginMutation, loadJournal, loadPaneHookRecords, saveSnapshot } from './storage'
+import { DEFAULT_CONFIG } from './toml'
+import type { DetectedLiveProcess, ReviveConfig, ReviveSnapshot, RuntimeStateSnapshot, SavedPaneRecord } from './types'
+
+isolateTestHome()
+
+const config: ReviveConfig = { ...DEFAULT_CONFIG, allowed_programs: ['npm', 'codex'], auto_restore: true }
+const ws = { worktreeId: 'app', worktreePath: '/app' }
+const server: SavedPaneRecord = {
+  ...ws, handle: 'server', ptyId: 'pty-A', cwd: '/app/api', paneIndex: 0, capturedAt: new Date(0).toISOString(),
+  isIdleShell: false, command: 'npm run dev', executable: 'npm', argv: ['npm', 'run', 'dev']
+}
+const agent: SavedPaneRecord = {
+  ...ws, handle: 'agent', ptyId: 'pty-B', cwd: '/app', paneIndex: 1, capturedAt: server.capturedAt,
+  isIdleShell: false, executable: 'codex', command: 'codex',
+  agent: { agent: 'codex', sessionId: 'session-exact-111', source: 'orca-live' }
+}
+const live: DetectedLiveProcess = {
+  ...server, tty: 'tty1', shellPid: 3, shellPgid: 3, tpgid: 4, isIdle: false, isStartup: false
+}
+const other = { ...ws, handle: 'other', ptyId: 'pty-C' }
+const noDispatch: RestoreExecutor = {
+  async sendText() { throw new Error('unexpected send') },
+  async createTerminal() { throw new Error('unexpected creation') }
+}
+
+function snapshot(...panes: SavedPaneRecord[]): ReviveSnapshot {
+  return {
+    schemaVersion: 1, runtimeId: 'before', id: 'saved', trigger: 'manual', createdAt: server.capturedAt, createdAtMs: 0,
+    workspaces: [{ ...ws, name: 'Application', branch: 'main', panes }],
+    summary: {
+      workspaceCount: 1, commandPaneCount: panes.length, paneCount: panes.length, agentPaneCount: panes.filter((p) => p.agent).length
+    }
+  }
+}
+
+function runtime(overrides: Partial<RuntimeStateSnapshot> = {}): RuntimeStateSnapshot {
+  return {
+    runtimeId: 'boot', workspaces: [{ id: 'app', path: '/app', branch: 'main', kind: 'worktree', name: 'App', terminalCount: 3 }],
+    terminals: [server, agent, other], visualLayouts: [], observedAgents: [], historySessions: [], ...overrides
+  }
+}
+
+test('command identity respects complete arguments, worktree, directory, shell syntax and quoted words', () => {
+  const key = launchClaim(server)
+  assert.ok(key?.startsWith('command:'))
+  assert.equal(key?.includes('npm'), false)
+  assert.equal(commandClaim('app', { ...server, cwd: '/app/api/', command: 'npm  run "dev"' }), key)
+  for (const change of [
+    { command: 'npm run dev -- --port 8000' }, { command: 'npm run dev ""' }, { cwd: '/app/ui' },
+    { executable: '/opt/bin/npm' }, { command: 'npm run developer' }, { cwd: undefined }
+  ]) assert.notEqual(commandClaim('app', { ...server, ...change }), key)
+  assert.notEqual(commandClaim('other', server), key)
+  assert.notEqual(commandClaim('app', { ...server, command: 'npm run "$TASK"' }),
+    commandClaim('app', { ...server, command: "npm run '$TASK'" }))
+})
+
+test('an exact foreground command elsewhere suppresses a send and new tab, with the real focus handle', () => {
+  const saved = snapshot(server)
+  for (const mode of ['rehydrate', 'restore', 'recreate'] as const) {
+    const preview = (change: Partial<DetectedLiveProcess>) => previewRestore({
+      snapshot: saved, config, mode, runtime: runtime({ liveProcesses: [{ ...live, ...other, ...change }] })
+    }).rows[0]
+    const row = preview({})
+    assert.equal(row.recoveryState, 'running')
+    assert.equal(row.decision, 'pane_busy')
+    assert.equal(row.focusHandle, 'other')
+    for (const change of [
+      { isIdle: true }, { isStartup: true }, { cwd: '/app/web' }, { worktreeId: 'other' },
+      { command: 'npm run dev -- --port 4001' }
+    ]) assert.equal(preview(change).decision, 'will_relaunch')
+  }
+})
+
+test('a fresh hook identifies transformed foreground argv while old boots and idle shells do not', () => {
+  const hook = { ...server, ...other, agent: undefined, updatedAt: new Date().toISOString(), state: 'running' as const, runtimeId: 'boot' }
+  const process = { ...live, ...other, command: 'node dev.js', executable: 'node' }
+  const check = (runtimeId: string, isIdle = false) => previewRestore({
+    snapshot: snapshot(server), config, hookRecords: new Map([[other.handle, { ...hook, runtimeId }]]),
+    runtime: runtime({ liveProcesses: [{ ...process, isIdle }] })
+  }).rows[0]
+  assert.equal(check('boot').focusHandle, 'other')
+  assert.equal(check('previous').decision, 'will_relaunch')
+  assert.equal(check('boot', true).decision, 'will_relaunch')
+})
+
+test('same-plan command dedup prefers an existing pane, respecting explicit selections', () => {
+  const saved = snapshot({ ...server, handle: 'gone', ptyId: 'gone' }, server)
+  const options = { snapshot: saved, config, runtime: runtime(), mode: 'restore' as const }
+  const plan = previewRestore(options)
+  assert.deepEqual(plan.rows.map((r) => r.decision), ['pane_busy', 'will_relaunch'])
+  assert.equal(plan.counts.willRelaunch, 1)
+  assert.equal(previewRestore({ ...options, paneKeys: ['app::gone'] }).rows[0].decision, 'will_relaunch')
+})
+
+test('startup queues once across tabs, keeps the snapshot while waiting, and clears on a prompt event', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server, { ...server, ...other })
+  saveSnapshot(paths, saved, 10)
+  const hook = { paths, config, runtimeId: 'boot', queued: true, ...server }
+  assert.equal(handleHookRehydrate(hook), 'npm run dev')
+  assert.equal(handleHookRehydrate({ ...hook, ...other }), null)
+  const boot = loadJournal(paths).claims.boot
+  assert.equal(boot.panes[server.ptyId!], 'queued')
+  assert.equal(boot.panes[launchClaim(server)!], 'queued')
+  assert.equal(JSON.stringify(boot).includes('npm run dev'), false)
+  const state = runtime({ liveProcesses: [{ ...live, isIdle: true }] })
+  const status = await getReviveStatus({ paths, config, runtime: state })
+  assert.equal(status.panes[0].recoveryState, 'queued')
+  const result = await runRestore({ paths, snapshot: saved, config, runtime: state, mode: 'restore', executor: noDispatch })
+  assert.equal(result.executed + result.failed, 0)
+  const timer = await performSave({ paths, config, runtime: state, trigger: 'timer', force: true })
+  assert.ok(timer.ok && timer.snapshot.workspaces[0].panes.find((p) => p.handle === 'server')?.command === server.command)
+  handleHookEvent({ ...hook, phase: 'end', exitCode: 0 })
+  const cleared = previewRestore({ snapshot: saved, runtime: state, config, journal: loadJournal(paths), hookRecords: loadPaneHookRecords(paths) })
+  assert.equal(cleared.rows[0].decision, 'will_relaunch')
+})
+
+test('hook checks the live foreground process before queueing a duplicate in another tab', () => {
+  const paths = resolvePaths()
+  saveSnapshot(paths, snapshot(server), 10)
+  const relaunch = handleHookRehydrate({
+    paths, config, ...server, runtimeId: 'boot', queued: true, readLiveProcesses: () => [{ ...live, ...other }]
+  })
+  assert.equal(relaunch, null)
+  assert.equal(loadJournal(paths).claims.boot.panes.server, 'already-running')
+})
+
+test('the three agent recovery modes and the legacy off switch apply to both existing and missing panes', () => {
+  const plan = (mode: ReviveConfig['agent_restore_mode'], selected: boolean, missing: boolean, enabled = true) =>
+    previewRestore({
+      config: { ...config, agent_restore_mode: mode, resume_agents: enabled },
+      snapshot: snapshot(agent), mode: 'restore', paneKeys: selected ? ['app::agent'] : undefined,
+      runtime: runtime({ terminals: missing ? [] : [agent] })
+    }).rows[0]
+  for (const missing of [true, false]) {
+    assert.equal(plan('orca', true, missing).recoveryState, 'managed')
+    assert.equal(plan('orca', true, missing).command, undefined)
+    assert.equal(plan('manual', false, missing).decision, 'manual_only')
+    assert.equal(plan('manual', true, missing).decision, 'will_resume_agent')
+    assert.equal(plan('manual', true, missing).requiresSelection, true)
+    assert.equal(plan('fallback', false, missing).decision, 'will_resume_agent')
+    assert.equal(plan('fallback', true, missing, false).command, undefined)
+  }
+  const row = previewRestore({ config, snapshot: snapshot(agent), runtime: runtime({ agentListIncomplete: true }) }).rows[0]
+  assert.equal(row.decision, 'pane_busy')
+  assert.match(row.reason, /incomplete/)
+})
+
+test('manual mode excludes bulk operations and rechecks the individual confirmation', async () => {
+  const paths = resolvePaths()
+  const mode = { ...config, agent_restore_mode: 'manual' as const }
+  const base = { paths, config: mode, snapshot: snapshot(agent), runtime: runtime(), mode: 'rehydrate' as const, executor: noDispatch }
+  const bulk = await runRestore(base)
+  assert.equal(bulk.skipped, 1)
+  assert.equal(bulk.failed, 0)
+  const paneKeys = ['app::agent']
+  const expectedTargets = previewRestore({ ...base, config }).rows
+  await assert.rejects(() => runRestore({ ...base, paneKeys, expectedTargets }), /confirm again/)
+  assert.equal(loadJournal(paths).pending, null)
+  const calls: string[] = []
+  await runRestore({ ...base, paneKeys, executor: { ...noDispatch, async sendText(id) { calls.push(id) } } })
+  assert.deepEqual(calls, ['agent'])
+})
+
+test('Orca starting the exact session between planning and dispatch cancels fallback', async () => {
+  const paths = resolvePaths()
+  const result = await runRestore({
+    paths, config, snapshot: snapshot(agent), runtime: runtime(), mode: 'rehydrate', onlyUnclaimedForBoot: true,
+    executor: { ...noDispatch, async readRuntimeState() {
+      return runtime({ observedAgents: [{
+        terminalId: other.handle, workspaceId: 'app', agent: 'codex', sessionId: agent.agent!.sessionId,
+        state: 'running', updatedAt: Date.now()
+      }] })
+    } }
+  })
+  assert.equal(result.executed + result.failed, 0)
+  assert.equal(result.skipped, 1)
+  assert.equal(loadJournal(paths).pending, null)
+})
+
+test('accepted sends are verified only on the exact destination with a matching command', async () => {
+  const paths = resolvePaths()
+  const cases: Array<[Partial<RuntimeStateSnapshot>, boolean]> = [
+    [{ liveProcesses: [live] }, true],
+    [{ liveProcesses: [{ ...live, ...other }] }, false],
+    [{ liveProcesses: [{ ...live, ptyId: 'changed' }] }, false],
+    [{ runtimeId: 'new-boot', liveProcesses: [live] }, false],
+    [{ liveProcesses: [{ ...live, command: 'npm run other' }] }, false],
+    [{ liveProcesses: [{ ...live, isIdle: true }] }, false],
+    [{}, false]
+  ]
+  for (const [after, succeeds] of cases) {
+    const result = await runRestore({
+      paths, config: { ...config, timeout_ms: 120 }, snapshot: snapshot(server),
+      paneKeys: ['app::server'], runtime: runtime(), mode: 'rehydrate',
+      executor: { ...noDispatch, async sendText() {}, async readRuntimeState() { return runtime(after) } }
+    })
+    assert.equal(result.verified, succeeds ? 1 : 0)
+    assert.equal(result.unverified, succeeds ? 0 : 1)
+    assert.equal(result.outcomes[0].verification, succeeds ? 'verified' : 'unverified')
+    assert.equal(result.failed, 0)
+    assert.equal(loadJournal(paths).pending, null)
+  }
+  const next = { paths, config, snapshot: snapshot(server), runtime: runtime(), mode: 'rehydrate' as const }
+  assert.equal(previewRestore({ ...next, journal: loadJournal(paths) }).rows[0].recoveryState, 'unverified')
+  const bulk = await runRestore({ ...next, executor: noDispatch })
+  assert.equal(bulk.skipped, 1)
+  assert.equal(bulk.failed, 0)
+})
+
+test('a delayed process and a new agent tab are verified together without resending', async () => {
+  const paths = resolvePaths()
+  const sent: string[] = []
+  let reads = 0
+  const newTab = { ...ws, handle: 'new', ptyId: 'pty-new' }
+  const result = await runRestore({
+    paths, config: { ...config, timeout_ms: 2000 }, runtime: runtime({ terminals: [server] }),
+    snapshot: snapshot(server, agent), mode: 'restore',
+    executor: {
+      async sendText(id) { sent.push(id) },
+      async createTerminal() { sent.push('created'); return { terminalId: newTab.handle } },
+      async readRuntimeState() {
+        reads++
+        if (!sent.length) return runtime({ terminals: [server] })
+        return runtime({
+          terminals: [server, newTab], liveProcesses: [{ ...live, isIdle: reads < 3 }],
+          observedAgents: [{ workspaceId: 'app', terminalId: newTab.handle, agent: 'codex',
+            sessionId: agent.agent!.sessionId, state: 'running', updatedAt: Date.now() }]
+        })
+      }
+    }
+  })
+  assert.deepEqual(sent, ['server', 'created'])
+  assert.equal(result.verified, 2)
+  assert.equal(result.unverified, 0)
+  assert.equal(result.outcomes[1].handle, 'new')
+  assert.equal(loadJournal(paths).claims.boot.panes.new, 'will_resume_agent')
+  assert.equal(loadJournal(paths).pending, null)
+})
+
+test('a nonzero prompt after a send remains a partial recovery until acknowledged', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 10)
+  const result = await runRestore({
+    paths, config, runtime: runtime(), snapshot: saved, mode: 'rehydrate',
+    executor: { ...noDispatch, async sendText() {}, async readRuntimeState() {
+      handleHookEvent({ paths, ...server, runtimeId: 'boot', phase: 'end', exitCode: 127 })
+      return runtime({ liveProcesses: [{ ...live, isIdle: true }] })
+    } }
+  })
+  assert.equal(result.verified, 0)
+  assert.equal(result.failed, 1)
+  assert.match(result.outcomes[0].detail!, /127/)
+  assert.equal(loadJournal(paths).pending?.state, 'partial')
+  assert.equal((await getReviveStatus({ paths, config, runtime: runtime() })).panes[0].recoveryState, 'failed')
+  await assert.rejects(() => runRestore({ paths, config, runtime: runtime(), snapshot: saved,
+    mode: 'rehydrate', executor: noDispatch }), /pending/i)
+})
+
+test('observer failure never retries an accepted send or reports a verified process', async () => {
+  const paths = resolvePaths()
+  let sends = 0
+  const result = await runRestore({
+    paths, config, runtime: runtime(), snapshot: snapshot(server), mode: 'rehydrate',
+    executor: { ...noDispatch, async sendText() { sends++ }, async readRuntimeState() { throw new Error('offline') } }
+  })
+  assert.equal(sends, 1)
+  assert.equal(result.unverified, 1)
+  assert.equal(result.verified, 0)
+  assert.equal(loadJournal(paths).pending, null)
+})
+
+test('a queued command follows its PTY after a handle rotates and does not re-enter an active shell', () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server)
+  saveSnapshot(paths, saved, 10)
+  handleHookRehydrate({ paths, config, runtimeId: 'boot', queued: true, ...server })
+  const rotated = { ...server, handle: 'rotated' }
+  const options = { config, snapshot: saved, journal: loadJournal(paths) }
+  const before = previewRestore({ ...options, runtime: runtime({ terminals: [rotated] }) }).rows[0]
+  assert.equal(before.recoveryState, 'queued')
+  assert.equal(before.focusHandle, 'rotated')
+  const after = previewRestore({
+    ...options, runtime: runtime({ terminals: [rotated], liveProcesses: [{ ...live, handle: 'rotated', command: 'node server.js' }] })
+  }).rows[0]
+  assert.equal(after.recoveryState, 'unverified')
+  assert.equal(after.decision, 'pane_busy')
+})
+
+test('a fallback recheck cannot acquire a previously busy pane or a detached native chat', async () => {
+  const after = runtime({ detachedAgents: [{ sessionId: agent.agent!.sessionId, agent: 'codex' }] })
+  const saved = snapshot(server, agent)
+  const plan = previewRestore({ runtime: after, config, snapshot: saved })
+  assert.equal(plan.rows[1].recoveryState, 'running')
+  assert.equal(plan.rows[1].focusHandle, undefined)
+  const paths = resolvePaths()
+  const result = await runRestore({
+    paths, config, snapshot: saved, mode: 'rehydrate', onlyUnclaimedForBoot: true,
+    runtime: runtime({ liveProcesses: [live] }), executor: { ...noDispatch, async readRuntimeState() { return after } }
+  })
+  assert.equal(result.skipped, 2)
+  assert.equal(result.failed, 0)
+})
+
+test('acknowledging a partial launch blocks the same command in another tab across automatic saves', async () => {
+  const paths = resolvePaths()
+  const saved = snapshot(server, { ...server, ...other })
+  saveSnapshot(paths, saved, 10)
+  const pending = beginMutation(paths, 'rehydrate', 'previous', [{
+    targetKey: 'app::server', worktreeId: ws.worktreeId, handle: server.handle
+  }], saved.id)
+  performAcknowledgeRecovery(paths, pending.generation)
+  const options = { paths, runtime: runtime(), config, snapshot: saved }
+  const before = previewRestore({ ...options, journal: loadJournal(paths), onlyUnclaimedForBoot: true })
+  assert.equal(before.counts.willRelaunch, 0)
+  const hook = { config, paths, runtimeId: 'boot', ...other, cwd: server.cwd }
+  assert.equal(handleHookRehydrate(hook), null)
+  assert.equal(loadJournal(paths).claims.boot.panes.other, 'acknowledged')
+  const timer = await performSave({ ...options, runtime: runtime({ terminals: [other], liveProcesses: [{ ...live, ...other }] }),
+    trigger: 'timer', force: true })
+  assert.ok(timer.ok && timer.snapshot.workspaces[0].panes[0].autoRestoreBlocked)
+  assert.equal(handleHookRehydrate({ ...hook, runtimeId: 'next' }), null)
+})
+
+test('clone compares programs in the remapped folder and leaves manual agents as blank shells', () => {
+  const paths = resolvePaths()
+  const destination = { worktreeId: 'feature', worktreePath: '/feature', handle: 'dest', ptyId: 'dest-pty' }
+  const base = runtime()
+  const plan = (cwd: string) => planClone({
+    paths, config: { ...config, agent_restore_mode: 'manual' }, targetWorktreeId: 'feature',
+    sourceWorkspace: snapshot(server, agent).workspaces[0],
+    runtime: {
+      ...base, terminals: [...base.terminals, destination], liveProcesses: [live, { ...live, ...destination, cwd }],
+      workspaces: [...base.workspaces, { ...base.workspaces[0], id: 'feature', path: '/feature', name: 'feature' }]
+    }
+  }).rows[0].notes.join('\n')
+  assert.match(plan('/feature/api'), /command is already running/)
+  assert.match(plan('/feature/api'), /manual agent recovery only/)
+  assert.match(plan('/feature/web'), /cd \/feature\/api && npm run dev/)
+})
+
+test('the startup hook recognizes a transformed process in another saved PTY in the same worktree', () => {
+  const paths = resolvePaths()
+  saveSnapshot(paths, snapshot(server, { ...server, ...other }), 10)
+  handleHookEvent({ paths, ...other, phase: 'start', cwd: server.cwd, command: server.command, runtimeId: 'boot' })
+  const launch = handleHookRehydrate({
+    paths, config, ...server, runtimeId: 'boot', queued: true,
+    readLiveProcesses: () => [{
+      ...live, ...other, worktreeId: undefined, executable: 'node', command: 'node server.js', argv: ['node', 'server.js']
+    }]
+  })
+  assert.equal(launch, null)
+  assert.equal(loadJournal(paths).claims.boot.panes.server, 'already-running')
+})
+
+test('a queued command cannot preserve a different command saved later on the same terminal', async () => {
+  const paths = resolvePaths()
+  saveSnapshot(paths, snapshot(server), 10)
+  handleHookRehydrate({ paths, config, ...server, runtimeId: 'boot', queued: true })
+  const manual = await performSave({
+    paths, config, runtime: runtime({ terminals: [server],
+      liveProcesses: [{ ...live, command: 'npm run other', argv: ['npm', 'run', 'other'] }] }), trigger: 'manual'
+  })
+  assert.ok(manual.ok && manual.snapshot.workspaces[0].panes[0].command === 'npm run other')
+  const timer = await performSave({
+    paths, config, runtime: runtime({ terminals: [server], liveProcesses: [{ ...live, isIdle: true }] }),
+    trigger: 'timer', force: true
+  })
+  assert.ok(timer.ok && timer.snapshot.workspaces[0].panes[0].isIdleShell)
+})

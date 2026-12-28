@@ -346,11 +346,15 @@ export function isProgramAllowed(
   return false
 }
 
+export function agentRestoreMode(config: ReviveConfig) {
+  return config.resume_agents ? config.agent_restore_mode : 'orca'
+}
+
 export function isAgentAllowed(
   info: CapturedAgentInfo,
   config: ReviveConfig
 ): boolean {
-  if (!config.resume_agents) return false
+  if (agentRestoreMode(config) === 'orca') return false
   if (config.allowed_programs.includes('*')) return true
   const exe = info.launcherExecutable ?? info.agent
   if (isProgramAllowed(exe, config)) return true

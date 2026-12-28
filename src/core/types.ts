@@ -16,6 +16,7 @@ export type SupportedAgent =
 export type SnapshotTrigger = 'manual' | 'autosave' | 'hook' | 'timer'
 
 export type RestoreMode = 'rehydrate' | 'restore' | 'recreate'
+export type AgentRestoreMode = 'orca' | 'fallback' | 'manual'
 
 export type AgentLauncherRule = {
   agent: string
@@ -34,6 +35,7 @@ export type ReviveConfig = {
   allowed_programs: string[]
   match_program_basename: boolean
   resume_agents: boolean
+  agent_restore_mode: AgentRestoreMode
   agent_extra_args: Record<string, string[]>
   agent_launchers: AgentLauncherRule[]
 }
@@ -149,6 +151,7 @@ export type NamedSpace = {
 export type PaneRestoreDecision =
   | 'will_relaunch'
   | 'will_resume_agent'
+  | 'manual_only'
   | 'not_allowed'
   | 'pane_busy'
   | 'pane_missing'
@@ -156,6 +159,9 @@ export type PaneRestoreDecision =
 
 export type PanePreviewRow = {
   autoRestoreBlocked?: boolean
+  requiresSelection?: boolean
+  recoveryState?: 'running' | 'managed' | 'queued' | 'unverified' | 'failed'
+  focusHandle?: string
   key: string
   handle: string
   ptyId?: string
@@ -173,7 +179,7 @@ export type PanePreviewRow = {
   targetPtyId?: string
 }
 
-export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId'>
+export type ConfirmedPane = Pick<PanePreviewRow, 'key' | 'command' | 'targetHandle' | 'targetPtyId' | 'requiresSelection'>
 
 export type RestorePreviewResult = {
   snapshotId: string | null
@@ -184,6 +190,7 @@ export type RestorePreviewResult = {
     total: number
     willRelaunch: number
     willResumeAgent: number
+    manualOnly: number
     notAllowed: number
     paneBusy: number
     paneMissing: number
@@ -198,6 +205,7 @@ export type JournalTargetOutcome = {
   worktreeId: string
   command?: string
   status: 'planned' | 'sent' | 'created' | 'skipped' | 'failed'
+  verification?: 'verified' | 'unverified' | 'failed'
   detail?: string
   updatedAt: string
 }
@@ -223,10 +231,21 @@ export type AcknowledgedRecovery = {
   targetKeys?: string[]
 }
 
+export type LaunchObservation = {
+  state: 'queued' | 'unverified' | 'verified' | 'failed'
+  handle: string
+  ptyId?: string
+  updatedAt: string
+}
+
 export type RecoveryJournal = {
   schemaVersion: 1
   pending: PendingRecovery | null
-  claims: Record<string, { claimedAt: string; panes: Record<string, string> }>
+  claims: Record<string, {
+    claimedAt: string
+    panes: Record<string, string>
+    launches?: Record<string, LaunchObservation>
+  }>
   acknowledgedHistory: AcknowledgedRecovery[]
 }
 
@@ -335,6 +354,7 @@ export type ReviveConfigSummary = {
   interval_seconds?: number
   auto_restore: boolean
   resume_agents: boolean
+  agent_restore_mode?: AgentRestoreMode
   match_program_basename: boolean
   retention: number
   allowed_programs: string[]
@@ -461,6 +481,9 @@ export type RuntimeStateSnapshot = {
   runtimeId: string
   daemonGenerationId?: string
   liveProcesses?: DetectedLiveProcess[]
+  agentListIncomplete?: boolean
+  /** Duplicate suppression only. These are never attached to a saved terminal. */
+  detachedAgents?: Array<{ agent: string | null; sessionId: string }>
   workspaces: LiveWorkspaceSummary[]
   terminals: LiveTerminalRecord[]
   visualLayouts: Array<{
@@ -484,7 +507,10 @@ export type RestoreResult = {
   mode: RestoreMode
   generation: string
   snapshotId: string
+  /** Accepted sends and tab creations, retained for older JSON clients. */
   executed: number
+  verified: number
+  unverified: number
   skipped: number
   failed: number
   outcomes: JournalTargetOutcome[]

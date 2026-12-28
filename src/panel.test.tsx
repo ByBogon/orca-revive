@@ -154,7 +154,7 @@ test('renders restore tab, confirms relaunch in two steps, and handles spaces/cl
             mode: 'rehydrate',
             generation: 'gen-1',
             snapshotId: 'snap-002',
-            executed: 2,
+            executed: 2, verified: 2, unverified: 0,
             skipped: 0,
             failed: 0,
             outcomes: []
@@ -337,7 +337,7 @@ test('relaunch uses the snapshot shown in the decision table after autosave', as
           status: current,
           result: {
             mode, generation: 'gen-test', snapshotId: submitted,
-            executed: 1, skipped: 0, failed: 0, outcomes: []
+            executed: 1, verified: 1, unverified: 0, skipped: 0, failed: 0, outcomes: []
           }
         }
       }
@@ -368,7 +368,7 @@ test('panel submits only checked eligible panes, with exact commands and a fresh
       return {
         status,
         result: { mode: input.mode, generation: 'g', snapshotId: status.latest!.id,
-          executed: 1, skipped: 0, failed: 0, outcomes: [] }
+          executed: 1, verified: 1, unverified: 0, skipped: 0, failed: 0, outcomes: [] }
       }
     }
   } })
@@ -407,7 +407,7 @@ test('Restore missing confirms only selected missing tabs and cancels on a new s
       return {
         status,
         result: { mode: input.mode, generation: 'g', snapshotId: input.snapshotId!,
-          executed: 1, skipped: 0, failed: 0, outcomes: [] }
+          executed: 1, verified: 1, unverified: 0, skipped: 0, failed: 0, outcomes: [] }
       }
     }
   } })
@@ -688,4 +688,76 @@ test('workspace selectors distinguish projects with the same display name', asyn
   await view.select({ type: 'Tabs' }, 'clone')
   const tree = JSON.stringify(view.tree())
   assert.ok(tree.includes('app · /app') && tree.includes('app · /other-app'))
+})
+
+test('manual-only and unverified panes require an individual choice even with bulk selection', async () => {
+  const state = sampleStatus()
+  state.panes[0] = {
+    ...state.panes[0], decision: 'manual_only', requiresSelection: true,
+    reason: 'manual agent recovery. Select this pane individually to resume.'
+  }
+  const requests: string[][] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => state,
+    'revive.restore': (request) => {
+      requests.push(request.paneKeys!)
+      assert.equal(request.expectedTargets![0].requiresSelection, true)
+      return {
+        status: state, result: { mode: 'rehydrate' as const, generation: 'gen', snapshotId: 'snap-001',
+          executed: 1, verified: 0, unverified: 1, skipped: 0, failed: 0, outcomes: [] }
+      }
+    }
+  } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /1 of 2 eligible panes selected/ }))
+  await view.press({ text: 'Clear selection' })
+  await view.press({ text: 'Select ready' })
+  assert.ok(view.find({ text: /1 of 2 eligible panes selected/ }))
+  await view.press({ text: 'Clear selection' })
+  await view.press({ text: 'Select claude · term_1' })
+  await view.press({ text: 'Relaunch idle panes' })
+  await view.press({ text: 'Confirm Relaunch' })
+  assert.deepEqual(requests, [['ws::term_1']])
+  assert.ok(view.find({ text: /0 verified · 1 unverified/ }))
+  state.panes[0].recoveryState = 'unverified'
+  await view.press({ text: 'Refresh' })
+  assert.ok(view.find({ text: /0 of 2 eligible panes selected/ }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('recovery groups preserve selections in other workspaces and collapse active sessions', async () => {
+  const state = sampleStatus()
+  state.panes.push({ ...state.panes[1], worktreeId: 'second', workspaceName: 'Second',
+    key: 'second::terminal', handle: 'terminal', targetHandle: 'terminal' })
+  state.panes[0] = {
+    ...state.panes[0], decision: 'pane_busy', recoveryState: 'running', focusHandle: 'actual-tab',
+    reason: 'agent session already running in Orca'
+  }
+  const focused: string[] = []
+  const host = mockHost({ requests: {
+    'revive.status': () => state,
+    'revive.terminal.focus': ({ terminalId }) => { focused.push(terminalId); return { focused: true } }
+  } })
+  view = await mount(panel, { host })
+  assert.deepEqual(view.rowsOf({ label: 'Recovery · ws' }), ['ws::term_2'])
+  await view.selectRows({ label: 'Recovery · ws' }, [])
+  assert.deepEqual(view.valueOf({ label: 'Recovery · second' }), ['second::terminal'])
+  assert.ok(view.find({ text: /1 of 2 eligible panes selected/ }))
+  assert.equal(view.find({ text: 'Focus pane' }), null)
+  await view.toggle({ type: 'Collapsible', label: 'No action needed (1)' })
+  await view.press({ text: 'Focus pane' })
+  assert.deepEqual(focused, ['actual-tab'])
+  assert.deepEqual(view.errors, [])
+})
+
+test('a queued shell is focusable and excluded from restore while waiting for Enter', async () => {
+  const state = sampleStatus()
+  state.panes = [{ ...state.panes[1], decision: 'pane_busy', recoveryState: 'queued', reason: 'input queued' }]
+  const host = mockHost({ requests: { 'revive.status': () => state } })
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: /Check the queued input/ }))
+  assert.ok(view.find({ text: 'Check ssh · term_2' }))
+  assert.equal(view.find({ text: 'Relaunch idle panes' })?.disabled, true)
+  assert.equal(view.find({ text: 'Restore missing' })?.disabled, true)
+  assert.deepEqual(view.errors, [])
 })

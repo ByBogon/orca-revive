@@ -2,16 +2,16 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
 import {
-  agentBootClaim,
-  agentSessionKey,
+  agentRestoreMode,
   agentForExecutable,
   agentProfileHints,
   agentCommand,
   extractAgentSessionFromArgv,
   splitCommandLine
 } from './agents'
-import { buildSnapshotFromInputs, inspectLiveOrcaProcesses } from './capture'
-import { blockedSessions, selectWorkspace } from './matching'
+import { indexActivity, pendingLaunch } from './activity'
+import { buildSnapshotFromInputs, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
+import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
@@ -147,7 +147,7 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
       const [statusRaw, termData, agentRaw, worktreeRaw] = await Promise.all([
         runOrcaJson(orcaBin, ['status']).catch(() => ({})),
         readTerminalLayouts(),
-        runOrcaJson(orcaBin, ['agent', 'list']).catch(() => ({ agents: [] })),
+        runOrcaJson(orcaBin, ['agent', 'list']).catch(() => ({ agents: [], truncated: true })),
         runOrcaJson(orcaBin, ['worktree', 'list']).catch(() => ({ worktrees: [] }))
       ])
 
@@ -205,8 +205,8 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
 
       const agentsList = Array.isArray(agentRaw.agents) ? agentRaw.agents : []
       const observedAgents: ObservedAgentSession[] = []
+      const detachedAgents: RuntimeStateSnapshot['detachedAgents'] = []
       for (const item of agentsList as Array<Record<string, unknown>>) {
-        if (item.kind === 'chat') continue
         const paneKey = typeof item.paneKey === 'string' ? item.paneKey : ''
         const terminalId = typeof item.terminalHandle === 'string'
           ? item.terminalHandle
@@ -215,16 +215,18 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
             : paneKey
               ? (handleByPaneKey.get(paneKey) ?? '')
               : ''
-        if (!terminalId) continue
+        const agent = typeof item.agent === 'string' ? item.agent : null
+        const sessionId = typeof item.sessionId === 'string' ? item.sessionId :
+          typeof item.providerSessionId === 'string' ? item.providerSessionId : null
+        if (item.kind === 'chat' || !terminalId) {
+          if (sessionId && item.state !== 'done') detachedAgents.push({ agent, sessionId })
+          continue
+        }
         observedAgents.push({
           terminalId,
           workspaceId: typeof item.worktreeId === 'string' ? item.worktreeId : null,
-          agent: typeof item.agent === 'string' ? item.agent : null,
-          sessionId: typeof item.sessionId === 'string'
-            ? item.sessionId
-            : typeof item.providerSessionId === 'string'
-              ? item.providerSessionId
-              : null,
+          agent,
+          sessionId,
           title: typeof item.title === 'string' ? item.title : null,
           state: typeof item.state === 'string' ? item.state : null,
           updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now()
@@ -237,11 +239,13 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
       return {
         runtimeId,
         daemonGenerationId,
+        agentListIncomplete: !Array.isArray(agentRaw.agents) || Boolean(agentRaw.truncated),
         liveProcesses,
         workspaces: [...wsMap.values()],
         terminals,
         visualLayouts,
         observedAgents,
+        detachedAgents,
         historySessions: []
       }
     },
@@ -325,6 +329,7 @@ export function configSummary(
     interval_seconds: config.interval_seconds,
     auto_restore: config.auto_restore,
     resume_agents: config.resume_agents,
+    agent_restore_mode: agentRestoreMode(config),
     match_program_basename: config.match_program_basename,
     retention: config.retention,
     allowed_programs: [...config.allowed_programs],
@@ -376,11 +381,10 @@ export async function getReviveStatus(params: {
   const latest = params.snapshotSelector
     ? snapshots.find((item) => item.snapshot.id === params.snapshotSelector)?.snapshot ?? null
     : inspected.snapshot
-  let acknowledgedKeys: Set<string> | undefined
+  let journal: ReturnType<typeof loadJournal> | undefined
   let recovery: ReviveStatusResult['recovery']
   try {
-    const journal = loadJournal(params.paths)
-    if (latest) acknowledgedKeys = acknowledgedPaneKeys(journal, latest.id)
+    journal = loadJournal(params.paths)
     recovery = { pending: journal.pending, acknowledgedCount: journal.acknowledgedHistory.length }
   } catch (err) {
     recovery = { pending: null, acknowledgedCount: 0, error: (err as Error).message }
@@ -401,7 +405,7 @@ export async function getReviveStatus(params: {
     runtime: emptyRuntime,
     config: loaded.config,
     mode: 'rehydrate',
-    acknowledgedKeys,
+    journal,
     hookRecords
   })
 
@@ -500,7 +504,14 @@ export async function performSave(params: {
     const persistedObserved = loadObservedSessions(params.paths)
     const mergedRuntime = mergeObservedAgents(params.runtime, persistedObserved)
     const bootId = mergedRuntime.daemonGenerationId ?? mergedRuntime.runtimeId
-    const claimed = journal.claims[bootId]?.panes ?? {}
+    const boot = journal.claims[bootId]
+    const claimed = boot?.panes ?? {}
+    const awaitingLaunch = new Map<string, string>()
+    for (const [key, observation] of Object.entries(boot?.launches ?? {})) {
+      const pending = pendingLaunch(observation, mergedRuntime, hookRecords)
+      if (!pending) continue
+      awaitingLaunch.set(pending.ptyId ?? pending.handle, key)
+    }
 
     const snapshot = buildSnapshotFromInputs({
       runtime: mergedRuntime,
@@ -510,6 +521,7 @@ export async function performSave(params: {
       acknowledgedPreviousKeys: previous ? acknowledgedPaneKeys(journal, previous.id) : undefined,
       hookRecords,
       claimedPanesForRuntime: claimed,
+      awaitingLaunch,
       nowMs,
       allowSessionFileLookup: true
     })
@@ -642,7 +654,9 @@ export function performPreviewSpace(params: {
     snapshot: fakeSnapshot,
     runtime: params.runtime,
     config: params.config,
-    mode: 'recreate'
+    mode: 'recreate',
+    journal: loadJournal(params.paths),
+    hookRecords: loadPaneHookRecords(params.paths)
   })
 }
 
@@ -796,6 +810,8 @@ export function handleHookEvent(params: {
 }
 
 type HookRehydrateParams = {
+  queued?: boolean
+  readLiveProcesses?: typeof inspectLiveOrcaProcesses
   paths: RevivePaths
   worktreeId?: string
   config: ReviveConfig
@@ -817,16 +833,16 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   if (journal.pending) return null
   const claims = journal.claims[params.runtimeId]?.panes
   if (claims?.[params.handle] || (params.ptyId && claims?.[params.ptyId])) return null
-  const claim = (decision: string, agentClaim?: string) =>
-    markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, agentClaim)
+  const claim = (decision: string, launchKey?: string) =>
+    markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, launchKey)
   const latest = loadLatestSnapshot(params.paths)
   if (!latest) {
     claim('no-snapshot')
     return null
   }
-  const panes = latest.workspaces
-    .filter((ws) => !params.worktreeId || ws.worktreeId === params.worktreeId)
-    .flatMap((ws) => ws.panes)
+  const allPanes = latest.workspaces.flatMap((ws) => ws.panes)
+  const panes = allPanes
+    .filter((pane) => !params.worktreeId || pane.worktreeId === params.worktreeId)
     .filter((pane) => !params.ptyId || !pane.ptyId || params.ptyId === pane.ptyId)
   const byPty = params.ptyId ? panes.filter((pane) => pane.ptyId === params.ptyId) : []
   const byHandle = panes.filter((pane) => pane.handle === params.handle)
@@ -842,17 +858,37 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     return null
   }
   const acknowledged = acknowledgedPaneKeys(journal, latest.id)
+  const key = launchClaim(matched)
   if (matched.autoRestoreBlocked || acknowledged.has(`${matched.worktreeId}::${matched.handle}`) ||
-      (matched.agent && blockedSessions(latest.workspaces.flatMap((ws) => ws.panes), acknowledged).has(agentSessionKey(matched.agent)))) {
+      (key && blockedLaunches(allPanes, acknowledged).has(key))) {
     claim('acknowledged')
     return null
   }
-  const agentClaim = matched.agent ? agentBootClaim(matched.agent) : undefined
-  if (agentClaim && claims?.[agentClaim]) {
-    claim('session-claimed')
+  // A shell cannot see native agent restoration. Leave the pane unclaimed
+  // for the worker, which checks Orca after the startup settle interval.
+  if (matched.agent) return null
+  const decision = buildSinglePaneHookRelaunch(matched, params.config, params.cwd)
+  if (!decision.shouldRelaunch || !decision.command) {
+    claim('skipped')
     return null
   }
-  const decision = buildSinglePaneHookRelaunch(matched, params.config, params.cwd)
-  claim(decision.shouldRelaunch ? 'relaunched' : 'skipped', decision.shouldRelaunch ? agentClaim : undefined)
-  return decision.shouldRelaunch ? (decision.command ?? null) : null
+  if (key && claims?.[key]) {
+    claim('command-claimed')
+    return null
+  }
+  const processes = params.readLiveProcesses?.() ?? []
+  // Only the candidate lookup is restricted to this PTY. A different tab
+  // may have already started the program, even under a changed process title.
+  const terminals: LiveTerminalRecord[] = allPanes.filter((pane) => findLiveProcessForTerminal(pane, processes))
+  const runtime: RuntimeStateSnapshot = {
+    runtimeId: params.runtimeId, daemonGenerationId: params.runtimeId,
+    terminals, liveProcesses: processes, workspaces: [], visualLayouts: [],
+    observedAgents: [], historySessions: []
+  }
+  if (indexActivity(runtime, params.config, loadPaneHookRecords(params.paths))(matched)) {
+    claim('already-running')
+    return null
+  }
+  claim(params.queued ? 'queued' : 'unverified', key)
+  return decision.command
 }

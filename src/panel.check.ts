@@ -11,6 +11,7 @@ const BASE_CONFIG = {
   interval_seconds: 900,
   auto_restore: true,
   resume_agents: true,
+  agent_restore_mode: 'fallback',
   match_program_basename: true,
   retention: 10,
   allowed_programs: ['ssh', 'top', 'claude', 'codex', 'omp'],
@@ -153,7 +154,14 @@ export default defineCheck({
               agentPaneCount: 0
             }
           ],
-          panes: READY_PANES,
+          panes: [
+            { ...READY_PANES[0], decision: 'pane_busy', recoveryState: 'running', reason: 'agent session already running in Orca' },
+            { ...READY_PANES[1], decision: 'manual_only', recoveryState: 'unverified', requiresSelection: true,
+              reason: 'Check this terminal before retrying.' },
+            { ...READY_PANES[2], worktreeId: BASE_WORKSPACES[1].id, workspaceName: BASE_WORKSPACES[1].name,
+              cwd: BASE_WORKSPACES[1].path, key: BASE_WORKSPACES[1].id + '::term_3',
+              program: 'top', command: 'top', decision: 'pane_missing', reason: 'pane is gone' }
+          ],
           recovery: { pending: null, acknowledgedCount: 1 },
           config: BASE_CONFIG,
           install: BASE_INSTALL,
@@ -195,7 +203,7 @@ export default defineCheck({
             }
           },
           snapshots: [],
-          panes: READY_PANES,
+          panes: [READY_PANES[0], { ...READY_PANES[1], recoveryState: 'failed' }, READY_PANES[2]],
           recovery: {
             pending: {
               generation: 'gen-2026-12-27-abc123',
@@ -205,7 +213,7 @@ export default defineCheck({
               runtimeId: 'rt-check',
               targets: [
                 { targetKey: 'repo::/projects/app::term_1', handle: 'term_1', worktreeId: 'repo::/projects/app',
-                  status: 'sent', updatedAt: new Date(NOW - 119_000).toISOString() },
+                  status: 'sent', verification: 'verified', updatedAt: new Date(NOW - 119_000).toISOString() },
                 { targetKey: 'repo::/projects/app::term_2', handle: 'term_2', worktreeId: 'repo::/projects/app',
                   status: 'failed', updatedAt: new Date(NOW - 118_000).toISOString() }
               ]

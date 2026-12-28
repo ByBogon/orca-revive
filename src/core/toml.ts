@@ -20,6 +20,7 @@ export const DEFAULT_CONFIG: ReviveConfig = {
   allowed_programs: [],
   match_program_basename: false,
   resume_agents: true,
+  agent_restore_mode: 'fallback',
   agent_extra_args: {},
   agent_launchers: []
 }
@@ -34,7 +35,8 @@ const KNOWN_TOP_KEYS = new Set([
   'interval_seconds',
   'allowed_programs',
   'match_program_basename',
-  'resume_agents'
+  'resume_agents',
+  'agent_restore_mode'
 ])
 
 const KNOWN_LAUNCHER_KEYS = new Set(['agent', 'executable', 'match_env'])
@@ -432,6 +434,11 @@ function parseConfigDocument(source: string) {
           throw new ConfigValidationError(`Line ${lineIdx + 1}: "${key}" must be a boolean`)
         }
         config[key] = value
+      } else if (key === 'agent_restore_mode') {
+        if (value !== 'orca' && value !== 'fallback' && value !== 'manual') {
+          throw new ConfigValidationError(`Line ${lineIdx + 1}: "${key}" must be "orca", "fallback" or "manual"`)
+        }
+        config.agent_restore_mode = value
       } else if (key === 'allowed_programs') {
         config.allowed_programs = assertStringArray(value, key)
       } else if (key === 'retention') {
@@ -525,7 +532,8 @@ export function formatConfigToml(config: ReviveConfig): string {
     `interval_seconds = ${config.interval_seconds}`,
     `allowed_programs = [${config.allowed_programs.map(escapeTomlString).join(', ')}]`,
     `match_program_basename = ${config.match_program_basename}`,
-    `resume_agents = ${config.resume_agents}`
+    `resume_agents = ${config.resume_agents}`,
+    `agent_restore_mode = ${escapeTomlString(config.agent_restore_mode)}`
   ]
 
   const extraAgents = Object.keys(config.agent_extra_args).sort()

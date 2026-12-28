@@ -16,6 +16,7 @@ import { isAbsolute, join } from 'node:path'
 import { parentDir, sanitizeSlug, spaceNameKey, spaceSlug, type RevivePaths } from './paths'
 import type {
   JournalTargetOutcome,
+  LaunchObservation,
   LockBusyResponse,
   MigrationLedger,
   NamedSpace,
@@ -417,7 +418,11 @@ export function loadJournal(paths: RevivePaths): RecoveryJournal {
     if (existing?.schemaVersion === 1 && (existing.pending === null || validPending(existing.pending)) &&
         (existing.claims === undefined || (existing.claims && typeof existing.claims === 'object' &&
           !Array.isArray(existing.claims) && Object.values(existing.claims).every((item) =>
-            item?.panes && typeof item.panes === 'object' && !Array.isArray(item.panes)))) &&
+            item?.panes && typeof item.panes === 'object' && !Array.isArray(item.panes) &&
+            (item.launches === undefined || (item.launches && typeof item.launches === 'object' &&
+              !Array.isArray(item.launches) && Object.values(item.launches).every((launch) =>
+                launch && typeof launch.handle === 'string' && typeof launch.updatedAt === 'string' &&
+                ['queued', 'unverified', 'verified', 'failed'].includes(launch.state))))))) &&
         (existing.acknowledgedHistory === undefined || (Array.isArray(existing.acknowledgedHistory) &&
           existing.acknowledgedHistory.every((entry) => entry && typeof entry.generation === 'string' &&
             (entry.targetKeys === undefined || Array.isArray(entry.targetKeys)))))) {
@@ -477,7 +482,13 @@ export function recordTargetProgress(
   targetKey: string,
   status: JournalTargetOutcome['status'],
   detail?: string,
-  progress: { claim?: string; agentClaim?: string; worktreeId?: string } = {}
+  progress: {
+    claim?: string
+    launchKey?: string
+    worktreeId?: string
+    createdHandle?: string
+    verification?: JournalTargetOutcome['verification']
+  } = {}
 ): void {
   const journal = loadJournal(paths)
   if (!journal.pending || journal.pending.generation !== generation) throw new Error('Recovery generation changed')
@@ -485,15 +496,25 @@ export function recordTargetProgress(
   if (!target) throw new Error('Recovery target missing')
   target.status = status
   target.detail = detail
+  if (progress.verification) target.verification = progress.verification
+  if (progress.createdHandle) {
+    target.handle = progress.createdHandle
+    delete target.ptyId
+  }
   if (progress.worktreeId) target.worktreeId = progress.worktreeId
   target.updatedAt = new Date().toISOString()
-  if (status === 'sent' && progress.claim) {
+  if ((status === 'sent' || status === 'created') && progress.claim) {
     // Commit both identities in the same write as the send outcome, even if a later send fails.
     const panes = claimsFor(journal, journal.pending.runtimeId)
     if (target.handle) panes[target.handle] = progress.claim
     if (target.ptyId) panes[target.ptyId] = progress.claim
-    if (progress.agentClaim) panes[progress.agentClaim] = progress.claim
+    if (progress.launchKey) panes[progress.launchKey] = progress.claim
     pruneJournal(journal, journal.pending.runtimeId)
+  }
+  if (progress.launchKey && target.handle && progress.verification) {
+    rememberLaunch(journal, journal.pending.runtimeId, progress.launchKey, {
+      state: progress.verification, handle: target.handle, ptyId: target.ptyId, updatedAt: target.updatedAt
+    })
   }
   if (status === 'failed') {
     journal.pending.state = 'partial'
@@ -535,6 +556,14 @@ function claimsFor(journal: RecoveryJournal, runtimeId: string): Record<string, 
   return journal.claims[runtimeId].panes
 }
 
+function rememberLaunch(journal: RecoveryJournal, boot: string, key: string, observation: LaunchObservation) {
+  claimsFor(journal, boot)
+  const launches = journal.claims[boot].launches ??= {}
+  // Only unresolved observations need to outlive a completed recovery.
+  if (observation.state === 'verified') delete launches[key]
+  else launches[key] = observation
+}
+
 export function completeMutation(
   paths: RevivePaths,
   generation: string,
@@ -558,13 +587,20 @@ export function completeMutation(
 }
 
 export function markBootPaneClaimed(
-  paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, agentClaim?: string
+  paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, launchKey?: string
 ): void {
   const journal = loadJournal(paths)
   const panes = claimsFor(journal, runtimeId)
   panes[paneKey] = decision
   if (ptyId) panes[ptyId] = decision
-  if (agentClaim) panes[agentClaim] = decision
+  if (launchKey) {
+    panes[launchKey] = decision
+    if (decision === 'queued' || decision === 'unverified') {
+      rememberLaunch(journal, runtimeId, launchKey, {
+        state: decision, handle: paneKey, ptyId, updatedAt: new Date().toISOString()
+      })
+    }
+  }
   pruneJournal(journal, runtimeId)
   atomicWriteJson(paths.journalFile, journal, true)
 }

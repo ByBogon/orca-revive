@@ -135,9 +135,18 @@
       {
         "key": "resumeAgents",
         "title": "Resume agents",
-        "description": "Resume exact saved AI coding agent conversations instead of plain agent commands.",
+        "description": "Allow Revive to resume exact sessions. Turning this off leaves all agents to Orca.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "agentRestoreMode",
+        "title": "Agent recovery",
+        "description": "Fallback waits for Orca at startup. Manual requires an individual pane selection. Orca handles all agent recovery in Orca managed mode.",
+        "type": "string",
+        "default": "fallback",
+        "enum": ["fallback", "orca", "manual"],
+        "enumLabels": ["Fallback (recommended)", "Orca managed", "Manual only"]
       },
       {
         "key": "retention",

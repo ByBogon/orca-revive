@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename } from 'node:path'
-import { agentCommand, agentSessionKey, type CodexSessionIndex, isRecognizedAgentExecutable, resolveCapturedAgent, splitCommandLine } from './agents'
-import { blockedSessions, matchTerminals } from './matching'
+import { agentCommand, type CodexSessionIndex, isRecognizedAgentExecutable, resolveCapturedAgent, splitCommandLine } from './agents'
+import { blockedLaunches, launchClaim, matchTerminals } from './matching'
 import { generateSnapshotId } from './storage'
 import type {
   DetectedLiveProcess,
@@ -444,6 +444,7 @@ export type CaptureSnapshotInput = {
   previousSnapshot?: ReviveSnapshot | null
   hookRecords?: Map<string, PaneHookRecord>
   claimedPanesForRuntime?: Record<string, string>
+  awaitingLaunch?: ReadonlyMap<string, string>
   acknowledgedPreviousKeys?: ReadonlySet<string>
   nowMs?: number
   allowSessionFileLookup?: boolean
@@ -469,7 +470,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       if (match.terminal) previousByTerminal.set(match.terminal, pane)
     }
   }
-  const interruptedSessions = blockedSessions(previousPanes, input.acknowledgedPreviousKeys)
+  const interrupted = blockedLaunches(previousPanes, input.acknowledgedPreviousKeys)
 
   const grouped = new Map<string, LiveTerminalRecord[]>()
   for (const term of input.runtime.terminals) {
@@ -587,14 +588,14 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         input.claimedPanesForRuntime?.[claimKey] || input.claimedPanesForRuntime?.[term.handle]
       )
       const hookFromCurrentBoot = hook?.runtimeId === bootId
+      const awaiting = input.awaitingLaunch?.get(claimKey)
       if (
         isAuto &&
-        input.config.auto_restore &&
-        !bootClaimed &&
-        (!hookFromCurrentBoot || liveProc?.isStartup) &&
         (isIdleShell || liveProc?.isStartup) &&
         previous &&
-        (previous.command || previous.agent)
+        (previous.command || previous.agent) &&
+        ((input.config.auto_restore && !bootClaimed && (!hookFromCurrentBoot || liveProc?.isStartup)) ||
+          (awaiting && awaiting === launchClaim(previous)))
       ) {
         cwd = previous.cwd || cwd
         command = previous.command
@@ -633,9 +634,9 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
       const finalIsIdle = !finalAgent && (!command || isShellExecutable(executable))
       // A timer changes the snapshot ID even when the pane is carried over untouched.
       // Keep the user's acknowledgement with that work across handle and daemon changes.
-      const autoRestoreBlocked = finalAgent
-        ? interruptedSessions.has(agentSessionKey(finalAgent))
-        : previous && !previous.agent && command && command === previous.command && cwd === previous.cwd &&
+      const identity = interrupted.size && launchClaim({ agent: finalAgent, worktreeId: term.worktreeId, cwd, executable, command, argv })
+      const autoRestoreBlocked = identity ? interrupted.has(identity)
+        : !finalAgent && previous && !previous.agent && command && command === previous.command && cwd === previous.cwd &&
           (previous.autoRestoreBlocked || input.acknowledgedPreviousKeys?.has(`${previous.worktreeId}::${previous.handle}`))
 
       panes.push({

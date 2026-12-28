@@ -86,7 +86,28 @@ function errorMessage(err: unknown): string {
   return String(err)
 }
 
+function opensTab(row: Pane): boolean {
+  return row.decision === 'pane_missing' || (row.decision === 'manual_only' && !row.targetHandle)
+}
+
+function individual(row: Pane): boolean {
+  return row.decision === 'manual_only' || Boolean(row.requiresSelection)
+}
+
+function priority(row: Pane): number {
+  if (row.recoveryState === 'failed') return 0
+  if (row.recoveryState === 'queued' || row.recoveryState === 'unverified') return 1
+  if (opensTab(row)) return 2
+  return canSelect(row) ? 3 : 4
+}
+
 function decisionLabel(row: Pane): string {
+  if (row.recoveryState === 'failed') return 'Failed'
+  if (row.recoveryState === 'queued') return 'Awaiting Enter'
+  if (row.recoveryState === 'unverified') return 'Unverified'
+  if (row.recoveryState === 'managed') return 'Orca managed'
+  if (row.recoveryState === 'running') return 'Running'
+  if (row.decision === 'manual_only') return row.targetHandle ? 'Manual only' : 'Manual · new tab'
   if (row.autoRestoreBlocked && canSelect(row)) return 'Manual retry'
   if (row.decision === 'will_relaunch') return 'Relaunch'
   if (row.decision === 'will_resume_agent') return 'Resume agent'
@@ -96,13 +117,13 @@ function decisionLabel(row: Pane): string {
 
 function canSelect(row: Pane): boolean {
   return Boolean(row.command) && (
-    row.decision === 'will_relaunch' || row.decision === 'will_resume_agent' || row.decision === 'pane_missing'
+    row.decision === 'manual_only' || row.decision === 'will_relaunch' || row.decision === 'will_resume_agent' || row.decision === 'pane_missing'
   )
 }
 
 function selectedRows(status: ReviveStatusResult): Pane[] {
   const keys = read(selectedPanes)
-  return status.panes.filter((row) => canSelect(row) && (keys === null ? !row.autoRestoreBlocked : keys.includes(row.key)))
+  return status.panes.filter((row) => canSelect(row) && (keys === null ? !row.autoRestoreBlocked && !individual(row) : keys.includes(row.key)))
 }
 
 function selectPanes(keys: string[] | null): void {
@@ -134,7 +155,15 @@ function applyStatus(next: ReviveStatusResult): void {
       JSON.stringify(current?.panes) !== JSON.stringify(next.panes)) {
     set(confirmAction, null)
   }
-  if (read(selectedPanes) !== null) set(selectedPanes, selectedRows(next).map((row) => row.key))
+  if (changed) set(selectedPanes, null)
+  else if (read(selectedPanes) !== null) {
+    const previous = new Map(current?.panes.map((row) => [row.key, row]))
+    set(selectedPanes, selectedRows(next).filter((row) => {
+      const prior = previous.get(row.key)
+      return !individual(row) || (prior && individual(prior) && prior.command === row.command &&
+        prior.targetHandle === row.targetHandle && prior.targetPtyId === row.targetPtyId && prior.recoveryState === row.recoveryState)
+    }).map((row) => row.key))
+  }
   set(statusAtom, next)
   if (!read(cloneSourceAtom) && next.workspaces.length > 0) {
     set(cloneSourceAtom, next.workspaces[0].id)
@@ -301,7 +330,7 @@ async function handleRestore(mode: RestoreAction): Promise<void> {
   if (!status?.latest || status.recovery.pending || status.recovery.error || status.config.error ||
       status.lockBusy || read(loadingAtom) || read(busyActionAtom)) return
   if (read(confirmAction) !== mode) return
-  const rows = selectedRows(status).filter((row) => (row.decision === 'pane_missing') === (mode === 'restore'))
+  const rows = selectedRows(status).filter((row) => opensTab(row) === (mode === 'restore'))
   if (!rows.length) return
   set(busyActionAtom, mode)
   set(confirmAction, null)
@@ -311,15 +340,17 @@ async function handleRestore(mode: RestoreAction): Promise<void> {
     const res = await plugin.request('revive.restore', {
       mode, snapshotId: status.latest.id,
       paneKeys: rows.map((row) => row.key),
-      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId }) => ({
-        key, command, ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
+      expectedTargets: rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection }) => ({
+        key, command, ...(requiresSelection ? { requiresSelection } : {}), ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
       }))
     })
+    // Individual choices authorize one attempt, even if the next observation is still uncertain.
+    if (rows.some(individual)) selectPanes(selectedRows(status).filter((row) => !rows.includes(row)).map((row) => row.key))
     applyStatus(res.status)
-    const tone: Tone = res.result.failed > 0 ? 'warning' : 'success'
+    const tone: Tone = res.result.failed || res.result.unverified ? 'warning' : res.result.verified ? 'success' : 'neutral'
     set(noticeAtom, {
       tone,
-      text: `${mode === 'rehydrate' ? 'Relaunched' : 'Restored'} ${res.result.executed} pane(s), skipped ${res.result.skipped}, failed ${res.result.failed}.`
+      text: `${res.result.verified} verified · ${res.result.unverified} unverified · ${res.result.failed} failed · ${res.result.skipped} skipped`
     })
   } catch (err) {
     await refreshStatus()
@@ -471,10 +502,14 @@ async function handleApplyClone(): Promise<void> {
   }
 }
 
+function focusTarget(row: Pane): string | undefined {
+  return row.focusHandle ?? (row.recoveryState === 'running' ? undefined : row.targetHandle)
+}
+
 async function handleFocusPane(key: string): Promise<void> {
   const status = read(statusAtom)
   const row = status?.panes.find((p) => p.key === key)
-  const terminalId = row?.targetHandle
+  const terminalId = row && focusTarget(row)
   if (!terminalId) return
   try {
     await plugin.request('revive.terminal.focus', { terminalId })
@@ -506,6 +541,78 @@ async function handleInstallCli(): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('revive.changed', (next) => applyStatus(next)))
   void refreshStatus()
+}
+
+function paneDetails(rows: Pane[], isBusy: boolean) {
+  return (
+    <Stack gap="sm">
+      {rows.map((row) => (
+        <Stack key={row.key} gap="xs">
+          <Text size="xs" muted>{row.workspaceName} · {row.tabTitle ?? row.handle} · {row.program}</Text>
+          <Text size="sm">{row.reason}</Text>
+          {canSelect(row) ? <Code block>{row.command}</Code> : null}
+          {(!canSelect(row) || individual(row)) && focusTarget(row) ? (
+            <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>
+              Focus pane
+            </Button>
+          ) : null}
+        </Stack>
+      ))}
+    </Stack>
+  )
+}
+
+function recoveryGroup(rows: Pane[], label: string, checked: Pane[], isBusy: boolean) {
+  const individualRows = rows.filter((r) => individual(r) && canSelect(r))
+  const table = rows.filter((r) => !individualRows.includes(r))
+  const tableRows: TableRow[] = table.map((row) => ({
+    key: row.key,
+    disabled: !canSelect(row) || isBusy,
+    cells: { program: row.program, cwd: row.cwd, decision: decisionLabel(row) }
+  }))
+  const checkedKeys = checked.map((r) => r.key)
+  return (
+    <Stack key={rows[0].worktreeId} gap="xs">
+      <Row justify="between" align="center" wrap>
+        <Text weight="medium">{rows[0].workspaceName}</Text>
+        <Text muted size="xs">{`${rows.filter(canSelect).length} eligible · ${rows.filter(opensTab).length} missing`}</Text>
+      </Row>
+      {tableRows.length ? (
+        <Table
+          label={label}
+          columns={PANE_COLUMNS}
+          rows={tableRows}
+          maxHeight="sm"
+          selectionMode="multiple"
+          selected={checked.filter((r) => table.includes(r)).map((r) => r.key)}
+          onSelectionChange={({ keys }) => selectPanes([
+            ...checked.filter((r) => !table.includes(r)).map((r) => r.key),
+            ...table.filter((r) => canSelect(r) && keys.includes(r.key)).map((r) => r.key)
+          ])}
+          onRowAction={({ key }) => void handleFocusPane(key)}
+        />
+      ) : null}
+      {individualRows.map((row) => (
+        <Row key={row.key} gap="xs" align="center" justify="between" wrap>
+          <Badge tone={row.recoveryState === 'failed' ? 'danger' : 'warning'}>{decisionLabel(row)}</Badge>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={isBusy}
+            onPress={() => selectPanes(checked.includes(row) ? checkedKeys.filter((k) => k !== row.key) : [...checkedKeys, row.key])}
+          >
+            {`${checked.includes(row) ? 'Deselect' : 'Select'} ${row.program} · ${row.tabTitle ?? row.handle}`}
+          </Button>
+        </Row>
+      ))}
+      {rows.filter((r) => (r.recoveryState === 'queued' || r.recoveryState === 'unverified' || r.recoveryState === 'failed') &&
+        (r.focusHandle || r.targetHandle)).map((row) => (
+        <Button key={row.key} size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>
+          {`Check ${row.program} · ${row.focusHandle ?? row.targetHandle}`}
+        </Button>
+      ))}
+    </Stack>
+  )
 }
 
 export default function Panel() {
@@ -555,18 +662,24 @@ export default function Panel() {
   const blocked = isBusy || Boolean(status.recovery.pending || status.recovery.error || status.config.error) || status.lockBusy
   const eligible = status.panes.filter(canSelect)
   const checked = selectedRows(status)
-  const missing = checked.filter((row) => row.decision === 'pane_missing')
-  const idle = checked.filter((row) => row.decision !== 'pane_missing')
+  const missing = checked.filter(opensTab)
+  const idle = checked.filter((row) => !opensTab(row))
   const confirmingRows = confirming === 'restore' ? missing : idle
-  const paneRows: TableRow[] = status.panes.map((row) => ({
-    key: row.key,
-    disabled: !canSelect(row) || isBusy,
-    cells: {
-      program: row.program,
-      cwd: row.cwd,
-      decision: decisionLabel(row)
-    }
-  }))
+  const bulk = eligible.filter((row) => !individual(row))
+  const bulkSelected = bulk.every((row) => checked.includes(row))
+  const running = status.panes.filter((row) => row.recoveryState === 'running')
+  const managed = status.panes.filter((row) => row.recoveryState === 'managed')
+  const resting = status.panes.filter((row) => row.decision === 'nothing_to_relaunch')
+  const attention = status.panes.filter((row) => !['running', 'managed'].includes(row.recoveryState ?? '') &&
+    row.decision !== 'nothing_to_relaunch').sort((a, b) => priority(a) - priority(b))
+  const failed = attention.filter((row) => row.recoveryState === 'failed')
+  const queued = attention.filter((row) => row.recoveryState === 'queued')
+  const unverified = attention.filter((row) => row.recoveryState === 'unverified')
+  const groups = new Map<string, Pane[]>()
+  for (const row of attention) {
+    if (!groups.has(row.worktreeId)) groups.set(row.worktreeId, [])
+    groups.get(row.worktreeId)!.push(row)
+  }
 
   const spaceRows: TableRow[] = status.spaces.map((space) => ({
     key: space.slug,
@@ -679,7 +792,7 @@ export default function Panel() {
             <Text size="xs">{`${status.recovery.pending.mode} · ${status.recovery.pending.state}`}</Text>
             {status.recovery.pending.targets.map((target) => (
               <Text key={target.targetKey} size="xs">
-                {[target.worktreeId, target.handle, target.status].filter(Boolean).join(' · ')}
+                {[target.worktreeId, target.handle, target.verification ?? target.status, target.detail].filter(Boolean).join(' · ')}
               </Text>
             ))}
             <Row gap="xs">
@@ -703,6 +816,133 @@ export default function Panel() {
       >
         <Tab value="restore" label="Restore" icon="refresh">
           <Stack gap="sm">
+            {status.panes.length ? (
+              <Stack gap="sm">
+                <Card title="Recovery" description={read(selectedSnapshotId) ? 'Selected snapshot' : status.snapshotWarning ? 'Last valid snapshot' : 'Latest snapshot'}>
+                  <Stack gap="xs">
+                    <Row gap="xs" wrap align="center">
+                      <Badge tone={failed.length ? 'danger' : 'neutral'}>{failed.length} failed</Badge>
+                      <Badge tone={attention.some(opensTab) ? 'warning' : 'neutral'}>{attention.filter(opensTab).length} missing</Badge>
+                      <Badge tone={running.length ? 'success' : 'neutral'}>{running.length} running</Badge>
+                      {queued.length ? <Badge tone="warning">{queued.length} awaiting Enter</Badge> : null}
+                      {unverified.length ? <Badge tone="warning">{unverified.length} unverified</Badge> : null}
+                      {managed.length ? <Badge tone="neutral">{managed.length} Orca managed</Badge> : null}
+                    </Row>
+                    {queued.length ? <Text size="xs">Check the queued input in its terminal. Press Enter to run it or clear the line.</Text> : null}
+                    {unverified.length ? <Text size="xs">Check unverified panes before selecting a retry.</Text> : null}
+                    {!attention.length ? <Text size="sm">No panes need recovery.</Text> : null}
+                  </Stack>
+                </Card>
+              </Stack>
+            ) : null}
+            {snapshotOptions.length > 1 ? (
+              <Select
+                label="Snapshot history"
+                value={currentSnapshotId}
+                options={snapshotOptions}
+                disabled={isBusy}
+                onChange={(value) => {
+                  set(snapshotDeleteConfirmAtom, null)
+                  selectPanes(null)
+                  set(selectedSnapshotId, value === status.snapshots[0]?.id ? '' : value)
+                  void refreshStatus()
+                }}
+              />
+            ) : null}
+
+            {attention.length ? (
+              <Stack gap="sm">
+                {eligible.length ? (
+                  <Row justify="between" align="center" wrap>
+                    <Text size="xs" muted>{`${checked.length} of ${eligible.length} eligible panes selected`}</Text>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={isBusy || (!bulk.length && !checked.length)}
+                      onPress={() => selectPanes(bulkSelected ? [] : eligible.filter((row) =>
+                        !individual(row) || checked.includes(row)).map((row) => row.key))}
+                    >
+                      {bulkSelected ? 'Clear selection' : bulk.length < eligible.length ? 'Select ready' : 'Select all'}
+                    </Button>
+                  </Row>
+                ) : null}
+                {eligible.some((row) => row.autoRestoreBlocked) ? (
+                  <Text size="xs" muted>Manual retry only for acknowledged interruptions. Select a pane to include it.</Text>
+                ) : null}
+                {Array.from(groups.values()).map((rows) => recoveryGroup(rows,
+                  groups.size === 1 ? 'Next start decisions' : `Recovery · ${rows[0].worktreeId}`, checked, isBusy))}
+                {!confirming ? (
+                  <Collapsible title="Commands and reasons">
+                    {paneDetails(attention, isBusy)}
+                  </Collapsible>
+                ) : null}
+              </Stack>
+            ) : !status.panes.length ? (
+              <EmptyState title="No panes in snapshot" description="Save a snapshot to preview recovery." icon="terminal" />
+            ) : null}
+
+            {confirming ? (
+              <Callout tone="warning" title={confirming === 'restore' ? 'Confirm restore' : 'Confirm relaunch'} icon="warning">
+                <Stack gap="xs">
+                  <Text size="xs" muted>{`Snapshot ${currentSnapshotId}`}</Text>
+                  <Text size="sm">
+                    {confirming === 'restore'
+                      ? `Open ${missing.length} missing pane(s) in new tabs. Existing panes will stay untouched.`
+                      : `Send commands to ${idle.length} idle pane(s). Check for unsent text at each prompt first.`}
+                  </Text>
+                  {confirmingRows.map((row) => (
+                    <Stack key={row.key} gap="xs">
+                      <Text size="xs">{row.workspaceName} · {row.targetHandle ?? row.handle}</Text>
+                      {row.autoRestoreBlocked ? <Badge tone="warning">Manual retry</Badge> : null}
+                      <Code block>{row.command}</Code>
+                    </Stack>
+                  ))}
+                  <Row gap="xs" justify="end">
+                    <Button size="sm" variant="outline" onPress={() => set(confirmAction, null)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="solid"
+                      tone="accent"
+                      disabled={blocked || !confirmingRows.length}
+                      onPress={() => void handleRestore(confirming)}
+                    >
+                      {confirming === 'restore' ? 'Confirm Restore' : 'Confirm Relaunch'}
+                    </Button>
+                  </Row>
+                </Stack>
+              </Callout>
+            ) : (
+              <Row gap="xs" justify="end" wrap>
+                <Button size="sm" variant="outline" disabled={blocked} onPress={() => void handleSaveNow()}>
+                  {busy === 'save' ? 'Saving...' : 'Save now'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={blocked || missing.length === 0}
+                  onPress={() => set(confirmAction, 'restore')}
+                >
+                  {busy === 'restore' ? 'Restoring...' : 'Restore missing'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="solid"
+                  disabled={blocked || idle.length === 0}
+                  onPress={() => set(confirmAction, 'rehydrate')}
+                >
+                  Relaunch idle panes
+                </Button>
+              </Row>
+            )}
+
+            {running.length || managed.length || resting.length ? (
+              <Collapsible title={`No action needed (${running.length + managed.length + resting.length})`}>
+                {paneDetails([...running, ...managed, ...resting], isBusy)}
+              </Collapsible>
+            ) : null}
+
             <Card
               title={read(selectedSnapshotId) ? 'Selected snapshot' : status.snapshotWarning ? 'Last valid snapshot' : 'Last snapshot'}
               description={
@@ -719,21 +959,6 @@ export default function Panel() {
                     </Text>
                     <Badge tone="neutral">{status.latest.trigger}</Badge>
                   </Row>
-                ) : null}
-
-                {snapshotOptions.length > 1 ? (
-                  <Select
-                    label="Snapshot history"
-                    value={currentSnapshotId}
-                    options={snapshotOptions}
-                    disabled={isBusy}
-                    onChange={(value) => {
-                      set(snapshotDeleteConfirmAtom, null)
-                      selectPanes(null)
-                      set(selectedSnapshotId, value === status.snapshots[0]?.id ? '' : value)
-                      void refreshStatus()
-                    }}
-                  />
                 ) : null}
 
                 {baseline && currentSnapshotId ? (
@@ -820,114 +1045,6 @@ export default function Panel() {
                 ) : null}
               </Stack>
             </Card>
-
-            {paneRows.length > 0 ? (
-              <Stack gap="xs">
-                <Row justify="between" align="center" wrap>
-                  <Text size="xs" muted>{`${checked.length} of ${eligible.length} eligible panes selected`}</Text>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={isBusy || !eligible.length}
-                    onPress={() => selectPanes(checked.length === eligible.length ? [] : eligible.map((row) => row.key))}
-                  >
-                    {checked.length === eligible.length ? 'Clear selection' : 'Select all'}
-                  </Button>
-                </Row>
-                {eligible.some((row) => row.autoRestoreBlocked) ? (
-                  <Text size="xs" muted>Manual retry only for acknowledged interruptions. Select a pane to include it.</Text>
-                ) : null}
-                <Table
-                  label="Next start decisions"
-                  columns={PANE_COLUMNS}
-                  rows={paneRows}
-                  maxHeight="sm"
-                  selectionMode="multiple"
-                  selected={checked.map((row) => row.key)}
-                  onSelectionChange={({ keys }) => selectPanes(keys)}
-                  onRowAction={({ key }) => void handleFocusPane(key)}
-                />
-                {!confirming ? (
-                  <Collapsible title="Commands and reasons">
-                    <Stack gap="sm">
-                      {status.panes.map((row) => (
-                        <Stack key={row.key} gap="xs">
-                          <Text size="xs" muted>{row.workspaceName} · {row.tabTitle ?? row.handle} · {row.program}</Text>
-                          {canSelect(row) ? <Code block>{row.command}</Code> : <Text size="sm">{row.reason}</Text>}
-                          {!canSelect(row) && row.targetHandle ? (
-                            <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => void handleFocusPane(row.key)}>
-                              Focus pane
-                            </Button>
-                          ) : null}
-                        </Stack>
-                      ))}
-                    </Stack>
-                  </Collapsible>
-                ) : null}
-              </Stack>
-            ) : (
-              <EmptyState
-                title="No panes in snapshot"
-                description="Save a snapshot to preview which programs and agent conversations will revive."
-                icon="terminal"
-              />
-            )}
-
-            {confirming ? (
-              <Callout tone="warning" title={confirming === 'restore' ? 'Confirm restore' : 'Confirm relaunch'} icon="warning">
-                <Stack gap="xs">
-                  <Text size="xs" muted>{`Snapshot ${currentSnapshotId}`}</Text>
-                  <Text size="sm">
-                    {confirming === 'restore'
-                      ? `Open ${missing.length} missing pane(s) in new tabs. Existing panes will stay untouched.`
-                      : `Send commands to ${idle.length} idle pane(s). Check for unsent text at each prompt first.`}
-                  </Text>
-                  {confirmingRows.map((row) => (
-                    <Stack key={row.key} gap="xs">
-                      <Text size="xs">{row.workspaceName} · {row.targetHandle ?? row.handle}</Text>
-                      {row.autoRestoreBlocked ? <Badge tone="warning">Manual retry</Badge> : null}
-                      <Code block>{row.command}</Code>
-                    </Stack>
-                  ))}
-                  <Row gap="xs" justify="end">
-                    <Button size="sm" variant="outline" onPress={() => set(confirmAction, null)}>
-                      Cancel
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="solid"
-                      tone="accent"
-                      disabled={blocked || !confirmingRows.length}
-                      onPress={() => void handleRestore(confirming)}
-                    >
-                      {confirming === 'restore' ? 'Confirm Restore' : 'Confirm Relaunch'}
-                    </Button>
-                  </Row>
-                </Stack>
-              </Callout>
-            ) : (
-              <Row gap="xs" justify="end" wrap>
-                <Button size="sm" variant="outline" disabled={blocked} onPress={() => void handleSaveNow()}>
-                  {busy === 'save' ? 'Saving...' : 'Save now'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={blocked || missing.length === 0}
-                  onPress={() => set(confirmAction, 'restore')}
-                >
-                  {busy === 'restore' ? 'Restoring...' : 'Restore missing'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="solid"
-                  disabled={blocked || idle.length === 0}
-                  onPress={() => set(confirmAction, 'rehydrate')}
-                >
-                  Relaunch idle panes
-                </Button>
-              </Row>
-            )}
           </Stack>
         </Tab>
 
@@ -1200,8 +1317,9 @@ export default function Panel() {
                       tone: status.config.auto_restore ? 'success' : 'neutral'
                     },
                     {
-                      label: 'resume_agents',
-                      value: status.config.resume_agents ? 'on' : 'off'
+                      label: 'Agent recovery',
+                      value: !status.config.resume_agents || status.config.agent_restore_mode === 'orca' ? 'Orca managed' :
+                        status.config.agent_restore_mode === 'manual' ? 'Manual only' : 'Fallback'
                     },
                     { label: 'retention', value: status.config.retention }
                   ]}

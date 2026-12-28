@@ -15,7 +15,7 @@ test('generates zsh, bash, and fish init scripts with shutdown guards', () => {
   for (const shell of ['zsh', 'bash', 'fish'] as const) {
     const script = generateShellInit(shell, '/usr/local/bin/orca-revive')
     assert.match(script, /ORCA_TERMINAL_HANDLE/)
-    assert.match(script, /hook-rehydrate/)
+    assert.ok(script.includes('hook-rehydrate --shell ' + shell))
     assert.match(script, /hook-event/)
     assert.match(script, /129/)
     assert.match(script, /137/)
