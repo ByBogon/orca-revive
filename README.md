@@ -153,7 +153,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 | Snapshot history & preview | Basic | Yes | **Yes + click-to-focus live row** |
 | Recovery journal & operation lock | No | Yes | **Yes (`journal.json` + PID lock)** |
 | Named spaces & clone/migrate | No | TUI <-> App | **Named spaces + Worktree <-> Worktree** |
-| Shell hooks | Orca wrappers | Bash & Fish | **Zsh, Bash & Fish** |
+| Shell hooks | Orca wrappers | Bash & Fish | **Zsh, Bash, Fish and PowerShell 7 on Windows** |
 | Runtime | Built in | Rust binary | **Zero-dep Node >= 22.15 + Orca Plugin** |
 
 ## Requirements & Limits
@@ -161,7 +161,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **Orca `1.4.259` or later** (desktop app; `manifestVersion: 2`, `pluginApi: 1`).
 - **Node.js `22.15` or later** for the standalone `orca-revive` CLI and shell hooks (native TypeScript execution, zero runtime npm dependencies).
 - **macOS and Linux local workspaces** for hookless OS process-tree inspection (`ps`, `lsof`, `sysctl` / `/proc/sys/kernel/random/boot_id`) and Zsh/Bash/Fish hooks. Remote SSH and WSL daemon process trees are not inspected directly.
-- **Native Windows** CI covers offline CLI operations on existing snapshots. Run `node .\bin\orca-revive.mjs list --json` from a checkout. The tests also cover status, pinning, comparison and offline preview. Automatic recovery and hook installation are disabled on Windows. The [PowerShell 7 input helper](docs/GUIDE.md#powershell-7-manual-input) is experimental and session-only. CMD and WSL recovery are outside its scope.
+- **Native Windows** supports [automatic recovery at the first empty PowerShell 7 prompt](docs/GUIDE.md#windows-automatic-recovery). Choose **Setup → Install PowerShell 7 hook**, enable **Auto restore** and list allowed programs. Save a running command in a new local Orca pane. Recovery requires the Revive worker, PSReadLine, `node.exe` and the Orca CLI. CMD, Windows PowerShell 5.1, remote panes and WSL are excluded. The [manual input helper](docs/GUIDE.md#powershell-7-manual-input) remains available.
 - **Safe defaults & recovery lock:** `auto_save = false`, `auto_restore = false`, and `allowed_programs = []` by default. Any interrupted or failed restore leaves a pending entry in `journal.json` that blocks further saves/restores until explicitly acknowledged (`orca-revive recovery acknowledge <generation>` or **Acknowledge** in the panel).
 
 [Guide](docs/GUIDE.md) · [Data Contracts](docs/CONTRACTS.md) · [Releasing](docs/RELEASING.md) · [AI Agent Guide](AGENTS.md) · [Security & Permissions](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
@@ -177,7 +177,7 @@ If the latest record is damaged, status shows a warning and the last valid recor
 - **복구 결과**는 워크스페이스별로 확인하세요. **Awaiting Enter**는 셸에 명령을 입력해 둔 상태이고, **Unverified**는 실행을 확인하지 못한 상태입니다. 먼저 **Focus pane**으로 해당 창을 확인하세요. 같은 워크트리의 다른 탭에서 이미 같은 경로와 인자로 실행 중인 명령은 건너뜁니다.
 - **재시작 전**에는 **Next start**에서 자동 복구 후보와 조치가 필요한 창을 확인하세요. **Check again**은 명령을 재전송하지 않습니다. **Run in stages**에서 최대 다섯 묶음으로 나누면 각 단계마다 직접 확인한 뒤 실행합니다.
 - **저장 제외**는 로컬 설정의 `exclude_roots`에 절대 경로를 지정하세요. 기존 파일은 직접 검토해야 합니다. 최근 복구 20건은 **Recent recoveries**에서, 공유할 수 있는 진단 요약은 **Setup → Shareable summary**에서 확인하세요.
-- **Windows**에서는 `node .\bin\orca-revive.mjs list --json`처럼 기존 스냅샷을 다루는 CLI 기능을 테스트합니다. Windows에서 자동 복구와 셸 훅 설치는 꺼져 있습니다. PowerShell 7에서는 선택한 프로그램을 입력창에 넣고 직접 실행하는 실험 기능을 제공합니다. WSL 내부의 프로세스도 외부에서 직접 감지하지 않습니다.
+- **Windows**에서는 [PowerShell 7 자동 복원](docs/GUIDE.md#windows-automatic-recovery)을 지원합니다. **Setup → Install PowerShell 7 hook**을 누르고 Orca 설정에서 **Auto restore**를 켠 뒤 허용할 프로그램을 지정하세요. 새 로컬 PowerShell 7 창에서 명령을 실행한 상태로 저장하면 다음 시작 때 같은 탭과 분할 창의 첫 빈 프롬프트에서 한 번만 복원합니다. 입력 중이거나 CMD, Windows PowerShell 5.1, WSL, 원격 창인 경우에는 실행하지 않습니다.
 - **고정과 비교**는 Restore에서 이용할 수 있습니다. **Pin snapshot**으로 고정하면 일반 보관 한도와 별개로 유지됩니다. 삭제하려면 먼저 고정을 해제하세요. `orca-revive diff`는 최근 두 스냅샷을 비교하고 `orca-revive diff 이전ID 이후ID`는 지정한 두 시점을 비교합니다.
 - **환경 진단**은 Setup의 **Run diagnostics** 또는 `orca-revive doctor --json`으로 실행합니다. 파일을 수정하거나 Orca에 접속하지 않습니다. 최신 저장본이 손상되면 경고와 함께 마지막 정상본을 표시하고 자동 실행을 멈춥니다. 정상본 ID를 직접 선택하거나 수동으로 새로 저장하세요.
 - **선택 복구**는 **Restore**에서 스냅샷과 터미널을 고른 뒤 **Commands and reasons**로 실행 명령과 제외 사유를 확인하세요. **Relaunch idle panes**는 비어 있는 기존 셸에만 명령을 보내고 **Restore missing**은 사라진 터미널만 새 탭으로 엽니다. CLI에서는 `--pane term_1 --pane term_2`처럼 여러 번 지정할 수 있습니다.

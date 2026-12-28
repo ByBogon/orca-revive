@@ -20,11 +20,12 @@ Codex fallback looks at the first JSONL metadata line of regular `rollout-*.json
 
 ### Local files written
 
-- `~/.local/state/orca-revive/` (owner-only `0700` directories and `0600` files, written atomically via temp file + `fsync` + `rename`).
+- `~/.local/state/orca-revive/` (POSIX modes `0700` for directories and `0600` for files, inherited user-directory permissions on Windows). State files use a temporary file, `fsync` and `rename`.
 - Only when you explicitly run `orca-revive install` or click **Install CLI & hook**:
   - `~/.local/bin/orca-revive` symlink (never overwrites an unrelated file).
   - Starter `~/.config/orca-revive/config.toml` (only if missing; defaults have `auto_save = false`, `auto_restore = false`, `allowed_programs = []`).
   - Managed `# >>> orca-revive >>>` ... `# <<< orca-revive <<<` block in your chosen shell rc file (`~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish`).
+- On Windows, **Install PowerShell 7 hook** or `install --shell pwsh` targets the current user's PowerShell 7 console profile. The block calls the local Revive CLI through `node.exe`. Setup can create a commented starter config. No symlink, machine-wide profile or execution policy change is required. Removal uses `uninstall --shell pwsh`.
 
 ### Declared Orca capabilities
 
@@ -73,4 +74,12 @@ The optional snapshot index stores file identity digests and summary metadata wi
 
 Recovery requires a verified local host, matching working directory and a fresh target check. A branch change requires individual review. A stage draft stays in panel memory. Rechecking an uncertain launch never sends input or changes a pending operation.
 
-The experimental PowerShell 7 helper formats one approved program from validated arguments and inserts it into an empty PSReadLine prompt on request. Loading it leaves profiles unchanged. Inspect the command and working directory before pressing Enter. Platform checks keep Windows automatic recovery disabled.
+### Windows PowerShell startup
+
+At the first empty prompt in a local Orca PowerShell 7 pane, the optional hook asks the active worker to verify the current host, pane, workspace, program policy and journal. Revive writes short-lived request and reply files under `pwsh/` in the state directory. They contain opaque identifiers, timestamps and digests. Both processes derive the launch from the local snapshot. A reply cannot supply a command. Protect the state directory and profile from other writers.
+
+The profile records simple external commands as argument arrays. Recognized agent prompts are discarded. Ordinary arguments may contain sensitive values. Use `exclude_roots` for private workspaces and avoid secrets in command arguments. The hook invokes the approved program with separate arguments. It never evaluates the saved PowerShell source or types into another terminal. Interpreters and package runners can run code with your permissions, so allow only trusted programs and projects.
+
+The worker claims the pane before replying. A crash or new keyboard input can leave an unverified claim. Check the pane before any manual action. Recovery skips ambiguous targets, redirected input, unavailable workers, pending journals and changed locations. It does not inspect the Windows process tree. CMD, legacy Windows PowerShell, WSL and remote panes cannot use this hook.
+
+The separate `init pwsh` helper inserts one reviewed program into an empty PSReadLine prompt on request. Loading it leaves profiles unchanged. Inspect the command and working directory before pressing Enter.

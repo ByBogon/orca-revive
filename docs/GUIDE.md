@@ -155,6 +155,27 @@ Run `orca-revive install` (or click **Install CLI & hook** in the **Setup** tab)
 
 All three hooks are no-ops outside Orca terminals (`ORCA_TERMINAL_HANDLE` / `ORCA_PANE_KEY` unset) and ignore shutdown exit statuses `129` (SIGHUP), `137` (SIGKILL), and `143` (SIGTERM).
 
+## Windows automatic recovery
+
+Use a native **PowerShell 7** terminal in a local Orca workspace with PSReadLine, Node.js 22.15+ and the Orca CLI. Keep the Revive plugin enabled. The first prompt needs a running worker to check the live pane and your current settings.
+
+1. In **Revive → Setup**, check the profile path and choose **Install PowerShell 7 hook**. This adds one marked block to `$PROFILE.CurrentUserCurrentHost`. Revive leaves the execution policy unchanged and refuses signed or non-UTF-8 profiles.
+2. In Orca's Revive settings, enable **Auto restore** and set **Allowed programs** to the executables you trust, such as `npm`. Match the program name as typed, including an explicit `.exe` or `.cmd` suffix. Each explicit `config.toml` value takes precedence over the matching Orca setting.
+3. Open a **new** PowerShell 7 pane. Start a simple external program, for example `npm run dev`. Choose **Save now** while it runs or enable **Auto save**. Review **Next start** before closing Orca.
+4. On a new terminal-host generation, Orca must reopen the same workspace, tab and split. Revive checks the local host, branch, directory, current terminal and running sessions. An eligible program starts once in its saved folder. A surviving process or a new unrelated tab does not need a relaunch.
+
+The first empty prompt waits up to 12 seconds for a matching worker response, including `settle_ms`. Typing, redirected input, a missing profile, a disconnected terminal, conflicting identities or an interrupted recovery skip startup. Revive cannot inspect arbitrary Windows processes. Duplicate checks use Orca sessions, current hooks and the recovery journal. Agent fallback requires an exact saved session ID and an allowed launcher. CMD, Windows PowerShell 5.1, WSL and remote terminals are outside this path.
+
+From a trusted checkout, you can also preview, install or remove the block with the CLI. The profile points at that checkout's CLI, so keep the folder in place. To use a redirected profile, set `ORCA_REVIVE_PWSH_PROFILE` to its absolute `.ps1` path in both environments.
+
+```powershell
+node .\bin\orca-revive.mjs install --shell pwsh --dry-run
+node .\bin\orca-revive.mjs install --shell pwsh
+node .\bin\orca-revive.mjs uninstall --shell pwsh
+```
+
+Use **Setup → Run diagnostics** to check the CLI and profile. If Orca starts PowerShell with `-NoProfile` or your policy prevents the profile from loading, automatic recovery stays inactive.
+
 ## PowerShell 7 manual input
 
 This experimental helper uses PSReadLine in the current session only. It leaves your profile untouched. Start in the saved working directory. From a trusted local checkout, load the generated function using an absolute path to the CLI.
@@ -166,7 +187,7 @@ if ($LASTEXITCODE -eq 0) { . ([scriptblock]::Create(($ReviveInit -join [Environm
 Set-ReviveInput -Snapshot SNAPSHOT_ID -Pane term_1
 ```
 
-At an empty prompt, press **Ctrl+X**, then **Ctrl+R**. Inspect the inserted arguments and press **Enter** to run or **Ctrl+C** to cancel. Each selection is single-use. The helper refuses a conflicting key binding, an occupied prompt, shell chains, agents, excluded paths and unapproved programs. It does not detect running jobs on Windows. Check the destination and existing processes yourself. Windows automatic recovery, CMD hooks and cross-host WSL inspection remain disabled.
+At an empty prompt, press **Ctrl+X**, then **Ctrl+R**. Inspect the inserted arguments and press **Enter** to run or **Ctrl+C** to cancel. Each selection is single-use. The helper refuses a conflicting key binding, an occupied prompt, shell chains, agents, excluded paths and unapproved programs. It does not detect running jobs on Windows. Check the destination and existing processes yourself.
 
 ## Custom Agent Launchers (`[[agent_launchers]]`)
 

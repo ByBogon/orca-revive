@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- Add opt-in Windows automatic recovery for local PowerShell 7 panes. Setup installs a removable profile hook. The worker checks the pane, running sessions and effective settings before a single launch at the first empty prompt.
+- Test PowerShell capture, recovery across a terminal-host restart, pending input, duplicate prevention and profile removal on Windows with Node.js 22.15 and 24.
+
 ## [0.5.0] - 2026-12-28
 
 ### Recovery

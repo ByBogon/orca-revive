@@ -12,12 +12,23 @@
   - `operation.lock`
   - `spaces/<slug>.json`
   - `panes/<sanitized-handle>.json`
+  - `pwsh/<nonce>.ready` and `pwsh/<nonce>.reply` for one pending PowerShell first prompt
   - `observed-sessions.json`
   - `migrated.json`
 
 ## Daemon Generation Identity
 
 `resolveDaemonGenerationId()` produces `daemon-v1:<24-hex-sha256>` from `<platform>:<bootId>:<ptyHostPid>:<startedAtMs>` where `bootId` comes from `sysctl -n kern.bootsessionuuid` (macOS) or `/proc/sys/kernel/random/boot_id` (Linux), and `ptyHostPid`/`startedAtMs` come from `<orca-user-data>/daemon/pty-host-v2.pid`.
+
+On native Windows the PID file is under `%APPDATA%\orca\daemon` unless `ORCA_USER_DATA_PATH` overrides the user data directory. A missing Windows generation disables automatic recovery. If the file provides only a PID, its creation time distinguishes reused PIDs.
+
+## PowerShell startup
+
+- Windows Setup targets `pwsh`. `install.support.powerShellStartup` identifies first-prompt recovery, while `sendShellCommand` remains false. The installer returns `binAction: "direct"` for the script called by `node.exe`. The independent `init pwsh` helper remains session-only.
+- The console profile accepts one simple external command from the PowerShell parser. `hook-event --shell pwsh` reads base64-encoded UTF-8 JSON arguments over stdin at start. It marks completion at the next read. Current records require the same generation, workspace, terminal, tab and leaf. The persisted display string is never evaluated.
+- A new terminal host may assign a new handle and PTY. The first prompt matches one saved workspace, tab and leaf. The worker checks the current handle, PTY, live agents, connection, branch and directories using a fresh local layout. It applies the merged Orca and file settings after the settle delay.
+- The waiting hook and worker independently reconstruct the same launch. A random request expires after 12 seconds. The reply contains a digest bound to that request, snapshot, destination, generation and launch. Requests and replies carry no executable arguments or working directories. The profile receives its own verified argument array through the CLI's stdout.
+- The worker records a single unverified launch under the operation lock before replying. Pane, PTY, stable location and launch claims prevent a duplicate. Pending or acknowledged interruptions never authorize retries. Windows uses no generic boot timer or terminal text dispatch.
 
 ## Whitelisted Process Environment Hints
 

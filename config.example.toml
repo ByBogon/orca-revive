@@ -4,6 +4,8 @@
 # Unknown keys, invalid values, or a symlinked config.toml file are rejected.
 # A symlinked parent directory (~/.config/orca-revive) is allowed.
 
+# On Windows install the PowerShell 7 hook in Setup and keep Revive enabled.
+# Automatic launch is limited to an empty first prompt in the same local pane.
 auto_restore = false
 auto_save = false
 debounce_ms = 5000
