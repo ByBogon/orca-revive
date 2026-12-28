@@ -33,14 +33,16 @@ type Match<T> = { terminal?: T; blocked?: string }
 // A filtered preview must never let a weak match steal another saved pane's terminal.
 // Resolve the entire snapshot before applying any selection or eligibility rules.
 export function matchTerminals<T extends TerminalIdentity>(
-  panes: SavedPaneRecord[], terminals: T[]
+  panes: SavedPaneRecord[], terminals: T[], mode: 'standard' | 'tab-leaf' = 'standard'
 ): Map<SavedPaneRecord, Match<T>> {
   const byIdentity = new Map<string, T[]>()
   function identities(t: TerminalIdentity) {
+    const stable = t.tabId && t.leafId && JSON.stringify([t.worktreeId, 'tab', t.tabId, t.leafId])
+    if (mode === 'tab-leaf') return [stable]
     return [
       t.ptyId && JSON.stringify([t.worktreeId, 'pty', t.ptyId]),
       JSON.stringify([t.worktreeId, 'handle', t.handle]),
-      t.tabId && t.leafId && JSON.stringify([t.worktreeId, 'tab', t.tabId, t.leafId]),
+      stable,
       t.leafId && JSON.stringify([t.worktreeId, 'leaf', t.leafId])
     ]
   }
@@ -59,7 +61,7 @@ export function matchTerminals<T extends TerminalIdentity>(
   for (const pane of panes) {
     for (const [rank, key] of identities(pane).entries()) {
       if (!key) continue
-      const candidates = byIdentity.get(key)?.filter((t) => !pane.ptyId || !t.ptyId || t.ptyId === pane.ptyId)
+      const candidates = byIdentity.get(key)?.filter((t) => mode === 'tab-leaf' || !pane.ptyId || !t.ptyId || t.ptyId === pane.ptyId)
       if (!candidates?.length) continue
       if (candidates.length !== 1) {
         matches.set(pane, { blocked: 'ambiguous terminal match' })

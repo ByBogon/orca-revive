@@ -41,7 +41,7 @@ export type {
 
 export type InstallSetupOutput = {
   binPath: string
-  binAction: 'linked' | 'unchanged' | 'conflict'
+  binAction: 'linked' | 'unchanged' | 'conflict' | 'direct'
   configCreated: boolean
   hooks: Array<{ shell: SupportedShell; rcPath: string; action: string }>
   status: ReviveStatusResult

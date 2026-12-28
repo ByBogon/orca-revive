@@ -51,7 +51,9 @@ export function runDiagnostics(paths: RevivePaths, options: {
   if (!support.installHook) add('hooks', 'warning', support.reason)
   else if (shells.some((s) => s.state === 'unreadable' || s.state === 'update_needed') ||
       !shells.some((s) => s.state === 'installed')) {
-    add('hooks', 'warning', hooks, 'Hooks are optional. Review orca-revive install --dry-run for your shell.')
+    add('hooks', 'warning', hooks, support.powerShellStartup
+      ? 'Install the PowerShell 7 hook in Setup, then open a new local Orca terminal.'
+      : 'Hooks are optional. Review orca-revive install --dry-run for your shell.')
   } else add('hooks', 'ok', hooks)
 
   try {
@@ -142,6 +144,7 @@ export function buildSupportSummary(
       offlineSnapshots: support.offlineSnapshots === true,
       inspectProcesses: support.inspectProcesses === true,
       installHook: support.installHook === true,
+      ...(support.powerShellStartup ? { powerShellStartup: true } : {}),
       sendShellCommand: support.sendShellCommand === true
     },
     checks: report.checks.filter(c => sharedChecks.has(c.id) && ['ok', 'warning', 'error'].includes(c.level))

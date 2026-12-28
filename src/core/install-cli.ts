@@ -9,7 +9,7 @@ import type { SupportedShell } from './types'
 
 export type InstallCliAndHooksResult = {
   binPath: string
-  binAction: 'linked' | 'unchanged' | 'conflict'
+  binAction: 'linked' | 'unchanged' | 'conflict' | 'direct'
   configPath: string
   configCreated: boolean
   hooks: Array<{
@@ -33,8 +33,9 @@ export function installCliAndHooks(options: {
   const shells = installationShells(options.shells, env)
   const home = options.homeDir ?? env.HOME ?? homedir()
   const binDir = options.binDir ?? join(home, '.local', 'bin')
-  const binPath = join(binDir, 'orca-revive')
   const targetScript = resolve(options.repoRoot, 'bin', 'orca-revive.mjs')
+  const direct = shells.includes('pwsh')
+  const binPath = direct ? targetScript : join(binDir, 'orca-revive')
   const paths = resolvePaths({
     configDir: options.configDir,
     env,
@@ -52,7 +53,10 @@ export function installCliAndHooks(options: {
     binExists = false
   }
 
-  if (binExists) {
+  if (direct) {
+    if (!binExists) throw new Error('Cannot find the Revive CLI script for PowerShell.')
+    binAction = 'direct'
+  } else if (binExists) {
     if (existingIsSymlink) {
       const currentTarget = readlinkSync(binPath)
       if (resolve(currentTarget) === targetScript) {

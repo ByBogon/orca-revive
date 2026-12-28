@@ -1,4 +1,4 @@
-export type SupportedShell = 'zsh' | 'bash' | 'fish'
+export type SupportedShell = 'zsh' | 'bash' | 'fish' | 'pwsh'
 
 export type SupportedAgent =
   | 'claude'
@@ -344,6 +344,8 @@ export type HookFileStatus = {
 }
 
 export type PlatformSupport = {
+  /** The shell itself can request a launch before reading its first line. */
+  powerShellStartup?: boolean
   offlineSnapshots: boolean
   inspectProcesses: boolean
   installHook: boolean
@@ -370,6 +372,7 @@ export type ObservedAgentSession = {
 }
 
 export type PaneHookRecord = {
+  shell?: 'pwsh'
   handle: string
   paneKey?: string
   ptyId?: string

@@ -15,7 +15,8 @@ import {
 import { indexActivity, pendingLaunch } from './activity'
 import { buildSnapshotFromInputs, captureRuntime, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
 import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
-import { localSupport, platformSupport } from './platform'
+import { platformSupport } from './platform'
+import { powerShellAgentArgv, powerShellCommand, validPowerShellArgv } from './pwsh'
 import { inspectHookStatus } from './hooks'
 import { resolveDaemonGenerationId, resolveOrcaBinary, resolveReviveBinary, spaceSlug, type RevivePaths } from './paths'
 import {
@@ -93,7 +94,9 @@ async function runOrcaJson(
   args: string[],
   timeoutMs = 15_000
 ): Promise<Record<string, unknown>> {
-  const { stdout } = await execFileAsync(orcaBin, [...args, '--json'], {
+  const target = process.platform === 'win32' ? ['--environment', 'local'] : []
+  const { stdout } = await execFileAsync(orcaBin, [...args, ...target, '--json'], {
+    windowsHide: true,
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024
   })
@@ -418,6 +421,14 @@ export async function getReviveStatus(params: {
   }
 
   const visible = captureRuntime(emptyRuntime, loaded.config.exclude_roots, hookRecords)
+  const install = inspectHookStatus(
+    params.binPath !== undefined ? params.binPath : resolveReviveBinary(params.env, params.homeDir),
+    params.env,
+    params.homeDir
+  )
+  const powerShellStartup = Boolean(install.support?.powerShellStartup)
+  const promptReady = powerShellStartup && install.shells.some(s => s.shell === 'pwsh' && s.state === 'installed') &&
+    Boolean(emptyRuntime.daemonGenerationId?.startsWith('daemon-v1:')) && !emptyRuntime.agentListIncomplete
   const preview = previewRestore({
     snapshot: latest,
     runtime: emptyRuntime,
@@ -431,7 +442,8 @@ export async function getReviveStatus(params: {
     ...(protection ? { protection } : {}),
     ...(latest ? { readiness: assessReadiness(permittedSnapshot(latest, loaded.config.exclude_roots), loaded.config, {
       scope: params.snapshotSelector && latest.id !== inspected.currentId ? 'selected' : 'latest',
-      supported: localSupport(params.env).sendShellCommand,
+      supported: Boolean(install.support?.sendShellCommand || promptReady),
+      powerShellStartup,
       pending: Boolean(journal?.pending || recovery.error || inspected.warning),
       configError: Boolean(loaded.error),
       acknowledged: journal ? acknowledgedPaneKeys(journal, latest.id) : undefined,
@@ -460,11 +472,7 @@ export async function getReviveStatus(params: {
       excludedPaneCount: visible.excluded, unknownPaneCount: visible.unknown,
       fileKeys: loaded.fileKeys, ...(loaded.error ? { error: loaded.error } : {})
     },
-    install: inspectHookStatus(
-      params.binPath !== undefined ? params.binPath : resolveReviveBinary(params.env, params.homeDir),
-      params.env,
-      params.homeDir
-    ),
+    install,
     spaces: spaces.map((s) => ({
       name: s.name,
       slug: s.slug,
@@ -795,6 +803,8 @@ export async function performDeleteSnapshot(
 }
 
 export function handleHookEvent(params: {
+  shell?: 'pwsh'
+  argv?: string[]
   excludeRoots?: readonly string[]
   worktreePath?: string
   paths: RevivePaths
@@ -815,8 +825,13 @@ export function handleHookEvent(params: {
   if (params.phase === 'end' && (params.exitCode === 129 || params.exitCode === 137 || params.exitCode === 143)) {
     return
   }
-  const tokens = params.phase === 'start' && params.command ? splitCommandLine(params.command.trim()) : []
-  const invocation = tokens.length ? agentCommand(params.command, tokens, params.launchers) : null
+  const powerShell = params.shell === 'pwsh'
+  if (powerShell && params.phase === 'start' && !validPowerShellArgv(params.argv)) return
+  const tokens = params.phase === 'end' ? [] : powerShell ? params.argv! :
+    params.command ? splitCommandLine(params.command.trim()) : []
+  const command = powerShell ? powerShellCommand(tokens) : params.command
+  const invocation = tokens.length ? agentCommand(command, tokens, params.launchers) ??
+    (powerShell ? agentCommand(undefined, powerShellAgentArgv(tokens, params.launchers), params.launchers) : null) : null
   const envHints = agentProfileHints(invocation?.argv, params.launchers, params.envHints)
   const recognizedAgent = agentForExecutable(invocation?.executable, params.launchers, envHints)
   const argvAgent = recognizedAgent && invocation
@@ -824,6 +839,7 @@ export function handleHookEvent(params: {
     : null
 
   savePaneHookRecord(params.paths, {
+    ...(powerShell ? { shell: 'pwsh' as const } : {}),
     handle: params.handle,
     paneKey: params.paneKey,
     ptyId: params.ptyId,
@@ -839,7 +855,7 @@ export function handleHookEvent(params: {
             ...(recognizedAgent ? { agent: recognizedAgent } : {}),
             ...(argvAgent ? { sessionId: argvAgent.sessionId } : {})
           }
-        : { executable: tokens[0], argv: tokens, command: params.command }
+        : { executable: tokens[0], argv: tokens, command }
       : {}),
     ...(envHints ? { envHints } : {}),
     exitCode: params.exitCode ?? null,

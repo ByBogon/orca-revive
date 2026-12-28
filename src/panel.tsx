@@ -909,7 +909,9 @@ async function handleInstallCli(): Promise<void> {
     const hookSummary = res.hooks.map((h) => `${h.shell}: ${h.action}`).join(', ')
     set(noticeAtom, {
       tone: res.binAction === 'conflict' ? 'warning' : 'success',
-      text: `CLI ${res.binAction} at ${res.binPath} (${hookSummary}).`
+      text: res.binAction === 'direct'
+        ? 'PowerShell 7 hook installed. Open a new local Orca terminal.'
+        : `CLI ${res.binAction} at ${res.binPath} (${hookSummary}).`
     })
   } catch (err) {
     set(errorAtom, errorMessage(err))
@@ -1708,6 +1710,13 @@ export default function Panel() {
         <Tab value="setup" label="Setup" icon="settings">
           <Stack gap="sm">
             {diagnosticsCard(isBusy)}
+            {status.install.support?.powerShellStartup ? (
+              <Callout tone="neutral" title="PowerShell 7 startup">
+                <Text size="sm">{status.install.support.reason}</Text>
+                <Text size="xs">Install the hook, enable Auto restore and list allowed programs. Save a running command in a new PowerShell 7 pane before restarting Orca.</Text>
+                <Text size="xs">{status.install.shells[0]?.rcPath}</Text>
+              </Callout>
+            ) : null}
             {status.install.support && !status.install.support.installHook ? (
               <Callout tone="warning" title="Offline snapshots available">
                 <Text size="sm">{status.install.support.reason}</Text>
@@ -1732,10 +1741,13 @@ export default function Panel() {
                         disabled={isBusy || status.install.support?.installHook === false}
                         onPress={() => void handleInstallCli()}
                       >
-                        {busy === 'install' ? 'Installing...' : 'Install CLI & hook'}
+                        {busy === 'install' ? 'Installing...' : status.install.support?.powerShellStartup
+                          ? 'Install PowerShell 7 hook' : 'Install CLI & hook'}
                       </Button>
                     </Row>
-                    {status.install.support?.installHook === false ? null : <Code block>orca-revive install</Code>}
+                    {status.install.support?.installHook === false ? null : status.install.support?.powerShellStartup
+                      ? <Code block>{'node .\\bin\\orca-revive.mjs install --shell pwsh --dry-run'}</Code>
+                      : <Code block>orca-revive install</Code>}
                   </Stack>
                 ) : null}
               </Stack>

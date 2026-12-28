@@ -4,6 +4,7 @@ import {
   isProgramAllowed, isRecognizedAgentExecutable, isValidSessionId
 } from './agents'
 import { blockedLaunches, launchClaim } from './matching'
+import { powerShellLaunch } from './pwsh'
 import type {
   LocationState, PolicyReason, ReadinessReason, ReadinessReport, ReadinessState, ReviveConfig,
   ReviveSnapshot, SavedPaneRecord
@@ -40,6 +41,7 @@ export function evaluatePolicy(pane: SavedPaneRecord, config: ReviveConfig): Pol
 export type ReadinessFacts = {
   scope: ReadinessReport['scope']
   supported: boolean
+  powerShellStartup?: boolean
   pending?: boolean
   configError?: boolean
   acknowledged?: ReadonlySet<string>
@@ -85,7 +87,9 @@ export function assessReadiness(snapshot: ReviveSnapshot, config: ReviveConfig, 
     const destination = facts.destinations.get(key)
     const identity = launchClaim(pane)
     function add(state: ReadinessState, reasonCode: ReadinessReason) {
-      report.rows.push({ key, state, reasonCode, nextAction: advice[reasonCode] })
+      const nextAction = facts.powerShellStartup && reasonCode === 'allowed'
+        ? 'Eligible at the first empty PowerShell 7 prompt.' : advice[reasonCode]
+      report.rows.push({ key, state, reasonCode, nextAction })
       report.counts[state]++
     }
     if (policy.managed) add('managed', 'managed')
@@ -101,6 +105,8 @@ export function assessReadiness(snapshot: ReviveSnapshot, config: ReviveConfig, 
     else if (facts.scope === 'selected') add('manual', 'selected')
     else if (!config.auto_restore) add('manual', 'auto_off')
     else if (pane.agent && config.agent_restore_mode === 'manual') add('manual', 'manual_agent')
+    else if (facts.powerShellStartup && (!pane.tabId || !pane.leafId || !destination.available)) add('blocked', 'destination_unavailable')
+    else if (facts.powerShellStartup && !powerShellLaunch(pane, config)) add('blocked', 'unsafe_input')
     else if (!destination.available) add('manual', 'new_tab')
     else if (identity && scheduled.has(identity)) add('manual', 'duplicate')
     else {

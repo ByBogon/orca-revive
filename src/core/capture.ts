@@ -404,6 +404,10 @@ export function currentPaneHook(
 ): PaneHookRecord | null {
   const hook = records?.get(term.handle)
   if (!hook || (hook.worktreeId && hook.worktreeId !== term.worktreeId)) return null
+  if (hook.shell === 'pwsh' && (!runtime.daemonGenerationId?.startsWith('daemon-v1:') ||
+      hook.runtimeId !== runtime.daemonGenerationId || hook.worktreeId !== term.worktreeId ||
+      !term.tabId || !term.leafId || hook.paneKey !== term.tabId + ':' + term.leafId ||
+      !term.connected || !term.writable || term.orphaned || term.executionHostId !== 'local')) return null
   if (term.ptyId && hook.ptyId && hook.ptyId !== term.ptyId) return null
   // A daemon generation is authoritative. Older hooks may carry only a transient runtime ID.
   if (hook.runtimeId?.startsWith('daemon-v1:') && runtime.daemonGenerationId &&
@@ -471,9 +475,9 @@ export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly st
     const hook = currentPaneHook(t, runtime, hooks)
     const policies = local ? [
       check(ws.path, t.worktreePath),
-      // Missing process data can mean an excluded foreground process. A
-      // previous hook never proves where the pane is now.
-      check(ws.path, process?.cwd),
+      // Windows has no process inspector. Only a running PowerShell record
+      // tied to this boot and exact pane can supply the launch directory.
+      check(ws.path, process?.cwd ?? (hook?.shell === 'pwsh' && hook.state === 'running' ? hook.cwd : undefined)),
       ...(hook?.cwd ? [check(ws.path, hook.cwd)] : [])
     ] : ['unknown']
     if (policies.every(v => v === 'allow')) {
@@ -519,7 +523,8 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
   const previousByTerminal = new Map<LiveTerminalRecord, SavedPaneRecord>()
   if (previousPanes.length) {
     const prior = new Map(input.previousSnapshot?.workspaces.map(w => [w.worktreeId, w]))
-    for (const [pane, match] of matchTerminals(previousPanes, input.runtime.terminals)) {
+    const mode = process.platform === 'win32' ? 'tab-leaf' : 'standard'
+    for (const [pane, match] of matchTerminals(previousPanes, input.runtime.terminals, mode)) {
       const saved = prior.get(pane.worktreeId)
       const live = wsMetaById.get(pane.worktreeId)
       // Never relabel an old command with a new branch while a startup shell is idle.

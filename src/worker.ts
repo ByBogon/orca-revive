@@ -22,6 +22,7 @@ import {
   performSaveSpace
 } from './core/engine'
 import { installCliAndHooks } from './core/install-cli'
+import { listenForPowerShell } from './core/pwsh-handoff'
 import { resolveDaemonGenerationId, resolvePaths, spaceNameKey, spaceSlug } from './core/paths'
 import { checkedActions, previewRestore, type RestoreExecutor } from './core/restore'
 import {
@@ -657,6 +658,7 @@ function createAutosave(orca: OrcaWorkerApi, runtime: RuntimeStateSnapshot | nul
       const expectedLatestId = latestId(paths)
       const current = await readRuntimeFromHost(orca)
       if (disposed || !period) return
+      if (!bootReady()) { queued = true; return }
       const res = await performSave({ paths, runtime: current, config, trigger, expectedLatestId, alreadyDebounced: true })
       if (!disposed && res.ok && res.filePath) {
         const status = await computeStatus(orca, undefined, current)
@@ -721,8 +723,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Initial status bar sync (never touches disk when __check_fixture__ is seeded).
   const fixture = await readFixture(orca)
+  let autosave: ReturnType<typeof createAutosave> | null = null
+  let powerShell: ReturnType<typeof listenForPowerShell> | undefined
+  if (!fixture && process.platform === 'win32') {
+    try {
+      powerShell = listenForPowerShell(resolvePaths(), {
+        config: async () => (await loadEffectiveConfig(orca)).config,
+        read: () => readRuntimeFromHost(orca, true),
+        changed() {
+          void computeStatus(orca).then(status => {
+            if (!disposed) return emitChanged(orca, status)
+          }).catch(() => orca.log('PowerShell startup status refresh skipped.'))
+        },
+        idle: () => autosave?.flush(),
+        error: () => orca.log('Could not verify a PowerShell startup. Check Revive Setup.')
+      })
+      activeDisposables.push(powerShell)
+    } catch {
+      orca.log('PowerShell startup unavailable. Check the Revive state directory.')
+    }
+  }
   const initialRuntime = fixture ? null : await readRuntimeFromHost(orca).catch(() => null)
-  const autosave = fixture ? null : createAutosave(orca, initialRuntime, () => !bootPending)
+  autosave = fixture ? null : createAutosave(orca, initialRuntime, () => !bootPending && !powerShell?.busy)
   if (autosave) activeDisposables.push(autosave)
   const initialStatus = await computeStatus(orca, undefined, initialRuntime).catch(() => null)
   if (initialStatus) {
@@ -736,7 +758,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const { config } = await loadEffectiveConfig(orca)
       autosave?.configure(config)
       const journal = loadJournal(paths)
-      if (config.auto_restore && !journal.pending && loadLatestSnapshot(paths)) {
+      // The PowerShell reader owns startup on Windows. A timer cannot verify an idle prompt.
+      if (process.platform !== 'win32' && config.auto_restore && !journal.pending && loadLatestSnapshot(paths)) {
         bootPending = true
         const settleMs = Math.max(0, config.settle_ms)
         bootAutoRestoreTimer = setTimeout(() => {
@@ -1630,7 +1653,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const installed = installCliAndHooks({ repoRoot })
       const status = await computeStatus(orca)
       await emitChanged(orca, status)
-      const msg = `CLI ${installed.binAction} at ${installed.binPath}; hooks: ${installed.hooks.map((h) => `${h.shell}:${h.action}`).join(', ')}.`
+      const msg = installed.binAction === 'direct'
+        ? 'PowerShell 7 hook installed. Open a new local Orca terminal.'
+        : `CLI ${installed.binAction} at ${installed.binPath}. Hooks: ${installed.hooks.map((h) => `${h.shell}:${h.action}`).join(', ')}.`
       await notify(orca, 'Revive', msg)
       return msg
     })

@@ -432,11 +432,11 @@ function resolveInstalledExecutable(candidates: string[], envPath?: string): str
   return null
 }
 
-export function buildAgentResumeCommand(
+export function agentResumeInvocation(
   info: CapturedAgentInfo,
   config: ReviveConfig,
   options: { envPath?: string } = {}
-): string {
+) {
   const exe =
     info.launcherExecutable ??
     (info.agent === 'antigravity'
@@ -455,12 +455,21 @@ export function buildAgentResumeCommand(
     args.push(exe, '--resume', info.sessionId, ...extra)
   }
 
-  const cmd = args.map(shellQuote).join(' ')
   const profileKey = PROFILE_KEYS.get(info.agent)
   if (profileKey && info.profileDir && info.profileExplicit && !info.launcherExecutable) {
-    return `${profileKey}=${shellQuote(info.profileDir)} ${cmd}`
+    return { argv: args, profile: { key: profileKey, value: info.profileDir } }
   }
-  return cmd
+  return { argv: args }
+}
+
+export function buildAgentResumeCommand(
+  info: CapturedAgentInfo,
+  config: ReviveConfig,
+  options: { envPath?: string } = {}
+): string {
+  const { argv, profile } = agentResumeInvocation(info, config, options)
+  const cmd = argv.map(shellQuote).join(' ')
+  return profile ? profile.key + '=' + shellQuote(profile.value) + ' ' + cmd : cmd
 }
 
 const CODEX_OPEN_SESSION_RE =

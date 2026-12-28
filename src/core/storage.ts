@@ -723,11 +723,12 @@ export function completeMutation(
 
 export function markBootPaneClaimed(
   paths: RevivePaths, runtimeId: string, paneKey: string, decision: string, ptyId?: string, launchKey?: string,
-  snapshotId?: string, savedKey?: string
+  snapshotId?: string, savedKey?: string, stablePane?: string
 ): void {
   const journal = loadJournal(paths)
   const panes = claimsFor(journal, runtimeId)
   panes[paneKey] = decision
+  if (stablePane) panes[stablePane] = decision
   if (ptyId) panes[ptyId] = decision
   if (launchKey) {
     panes[launchKey] = decision

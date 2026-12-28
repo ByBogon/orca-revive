@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export type RevivePaths = {
@@ -115,7 +116,14 @@ export function resolveOrcaBinary(
   const fromPath = findOnPath(name, env.PATH)
   if (fromPath) return fromPath
 
-  if (win32) return null
+  if (win32) {
+    for (const base of [env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles]) {
+      if (!base || !isAbsolute(base)) continue
+      const exe = join(base, 'Orca', 'resources', 'bin', 'orca.exe')
+      if (usable(exe)) return exe
+    }
+    return null
+  }
   const fallbacks = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
     '/usr/local/bin/orca',
@@ -134,6 +142,10 @@ export function resolveReviveBinary(
   homeDir: string = env.HOME ?? homedir(),
   currentScriptPath?: string
 ): string | null {
+  if (process.platform === 'win32') {
+    const cli = currentScriptPath ?? fileURLToPath(new URL('../../bin/orca-revive.mjs', import.meta.url))
+    return existsSync(cli) ? cli : null
+  }
   const fromPath = findOnPath('orca-revive', env.PATH)
   if (fromPath) return fromPath
 
@@ -153,11 +165,34 @@ export function resolveReviveBinary(
   return null
 }
 
+let detectedProfile: string | undefined
+
 export function rcPathForShell(
-  shell: 'zsh' | 'bash' | 'fish',
+  shell: 'zsh' | 'bash' | 'fish' | 'pwsh',
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = env.HOME ?? homedir()
 ): string {
+  if (shell === 'pwsh') {
+    const selected = env.ORCA_REVIVE_PWSH_PROFILE
+    if (selected) {
+      if (!isAbsolute(selected) || !/\.ps1$/i.test(selected)) throw new Error('Set ORCA_REVIVE_PWSH_PROFILE to an absolute .ps1 path.')
+      return selected
+    }
+    // Let PowerShell resolve redirected Documents folders, including OneDrive.
+    if (process.platform === 'win32' && env === process.env && homeDir === (env.HOME ?? homedir())) {
+      if (detectedProfile) return detectedProfile
+      const pwsh = findOnPath('pwsh.exe', env.PATH)
+      if (pwsh) {
+        try {
+          const path = execFileSync(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+            '[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write($PROFILE.CurrentUserCurrentHost)'],
+          { encoding: 'utf8', timeout: 3500, windowsHide: true }).trim()
+          if (isAbsolute(path) && /[\\/]Microsoft\.PowerShell_profile\.ps1$/i.test(path)) return detectedProfile = path
+        } catch { /* A standard profile path is still available for inspection. */ }
+      }
+    }
+    return join(homeDir, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1')
+  }
   if (shell === 'zsh') {
     const zdotdir = env.ZDOTDIR && isAbsolute(env.ZDOTDIR) ? env.ZDOTDIR : homeDir
     return join(zdotdir, '.zshrc')
@@ -192,6 +227,9 @@ export function resolveOrcaUserDataDir(
   }
   if (process.platform === 'darwin') {
     return join(homeDir, 'Library', 'Application Support', 'orca')
+  }
+  if (process.platform === 'win32') {
+    return join(env.APPDATA && isAbsolute(env.APPDATA) ? env.APPDATA : join(homeDir, 'AppData', 'Roaming'), 'orca')
   }
   const configBase = env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME)
     ? env.XDG_CONFIG_HOME
@@ -241,8 +279,9 @@ export function resolveDaemonGenerationId(options: {
   if (existsSync(pidFile)) {
     try {
       const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: number; startedAtMs?: number }
-      if (typeof parsed.pid === 'number') pid = String(parsed.pid)
-      if (typeof parsed.startedAtMs === 'number') startedAtMs = String(parsed.startedAtMs)
+      if (typeof parsed.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) pid = String(parsed.pid)
+      if (typeof parsed.startedAtMs === 'number' && parsed.startedAtMs > 0) startedAtMs = String(parsed.startedAtMs)
+      if (process.platform === 'win32' && pid && !startedAtMs) startedAtMs = String(statSync(pidFile).birthtimeMs)
     } catch {
       // Fall back below when pid file is unreadable.
     }

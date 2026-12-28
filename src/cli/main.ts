@@ -66,7 +66,7 @@ const COMMANDS = new Map<string, [number, string[], number?]>([
   ['recovery history', [0, []]], ['recovery recheck', [0, ['--snapshot', '--pane']]],
   ['recovery', [0, []]], ['recovery inspect', [0, []]], ['recovery acknowledge', [1, []]],
   ['install', [0, INSTALL_FLAGS]], ['uninstall', [0, INSTALL_FLAGS]], ['init', [1, []]], ['pwsh-input', [0, ['--snapshot', '--pane']]],
-  ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
+  ['hook-event', [0, [...HOOK_FLAGS, '--phase', '--command', '--exit-code', '--shell']]], ['hook-rehydrate', [0, [...HOOK_FLAGS, '--shell']]]
 ])
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -210,9 +210,9 @@ Commands:
   recovery recheck --snapshot <id> --pane <handle>   Check one launch without sending anything
   recovery acknowledge <generation>       Acknowledge an interrupted recovery without retrying
 
-  install [--shell zsh|bash|fish] [--dry-run] [--yes]
+  install [--shell zsh|bash|fish|pwsh] [--dry-run] [--yes]
                                           Install shell hooks into rc files
-  uninstall [--shell zsh|bash|fish] [--dry-run] [--yes]
+  uninstall [--shell zsh|bash|fish|pwsh] [--dry-run] [--yes]
                                           Remove shell hooks from rc files
   init <zsh|bash|fish>                    Print shell hook integration code
   init pwsh                               Print the opt-in PowerShell 7 input helper
@@ -235,6 +235,10 @@ async function confirmPrompt(question: string): Promise<boolean> {
 }
 
 function parseShells(shellFlag: string | undefined): SupportedShell[] {
+  if (process.platform === 'win32') {
+    if (shellFlag !== 'pwsh') throw new Error('On Windows select --shell pwsh explicitly for PowerShell 7.')
+    return ['pwsh']
+  }
   if (!shellFlag) {
     const shell = supportedShell(process.env.SHELL)
     if (!shell) throw new Error('Unknown shell. Select --shell zsh, bash or fish on macOS or Linux.')
@@ -412,6 +416,8 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'hook-event') {
+      const sourceShell = getString(flags, '--shell')
+      if (sourceShell && (sourceShell !== 'pwsh' || process.platform !== 'win32')) return 0
       const handle = getString(flags, '--handle') ?? process.env.ORCA_TERMINAL_HANDLE
       if (!handle) return 0
       const phaseRaw = getString(flags, '--phase')
@@ -425,6 +431,16 @@ export async function runCli(argv: string[]): Promise<number> {
       const { handleHookEvent, createOrcaCliClient } = await import('../core/engine')
       const { loadConfigFile } = await import('../core/toml')
       const { config } = loadConfigFile(paths.configFile)
+      let words: string[] | undefined
+      if (sourceShell === 'pwsh' && phase === 'start') {
+        const { readFileSync } = await import('node:fs')
+        const { validPowerShellArgv } = await import('../core/pwsh')
+        const encoded = readFileSync(0, 'utf8').trim()
+        if (encoded.length > 65536) return 0
+        const value = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'))
+        if (!validPowerShellArgv(value)) return 0
+        words = value
+      }
       let worktreePath
       if (config.exclude_roots.length) {
         try {
@@ -437,6 +453,7 @@ export async function runCli(argv: string[]): Promise<number> {
         } catch { return 0 }
       }
       handleHookEvent({
+        ...(sourceShell === 'pwsh' ? { shell: 'pwsh' as const, argv: words } : {}),
         worktreePath, excludeRoots: config.exclude_roots,
         paths,
         handle,
@@ -457,6 +474,17 @@ export async function runCli(argv: string[]): Promise<number> {
     if (cmd === 'hook-rehydrate') {
       const handle = getString(flags, '--handle') ?? process.env.ORCA_TERMINAL_HANDLE
       if (!handle) return 0
+      if (getString(flags, '--shell') === 'pwsh') {
+        const { ORCA_WORKTREE_ID: worktreeId, ORCA_PANE_KEY: paneKey, ORCA_PTY_ID: ptyId } = process.env
+        if (process.platform !== 'win32' || !worktreeId || !paneKey || handle !== process.env.ORCA_TERMINAL_HANDLE ||
+            process.env.ORCA_REVIVE_PWSH_OWNER !== handle) return 0
+        const { requestPowerShellStartup } = await import('../core/pwsh-handoff')
+        const launch = await requestPowerShellStartup(paths, {
+          handle, worktreeId, paneKey, ptyId, bootId: resolveDaemonGenerationId(), cwd: process.cwd()
+        })
+        if (launch) process.stdout.write(Buffer.from(JSON.stringify(launch)).toString('base64') + '\n')
+        return 0
+      }
       const { loadConfigFile } = await import('../core/toml')
       const { config } = loadConfigFile(paths.configFile)
       if (!config.auto_restore) return 0
@@ -493,7 +521,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const dryRun = getBool(flags, '--dry-run')
       const yes = getBool(flags, '--yes')
       const scriptPath = fileURLToPath(new URL('../../bin/orca-revive.mjs', import.meta.url))
-      const binPath = resolveReviveBinary(process.env, undefined, scriptPath)
+      const binPath = shells.includes('pwsh') ? scriptPath : resolveReviveBinary(process.env, undefined, scriptPath)
       const plan = installHooks({ shells, binPath, dryRun: true })
       if (!dryRun && !yes) {
         const changes = plan.filter((p) => p.action !== 'unchanged')

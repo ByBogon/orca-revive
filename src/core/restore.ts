@@ -180,7 +180,8 @@ export function previewRestore(params: {
   const probe = locationProbe(params.runtime)
   const destinations = new Map(params.runtime.workspaces.map(w => [w.id, w]))
   const panes = workspaces.flatMap((ws) => ws.panes)
-  const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals)
+  const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals,
+    process.platform === 'win32' ? 'tab-leaf' : 'standard')
   const bootId = params.runtime.daemonGenerationId ?? params.runtime.runtimeId
   const boot = params.journal?.claims[bootId]
   const acknowledged = params.acknowledgedKeys ?? (params.journal && acknowledgedPaneKeys(params.journal, params.snapshot.id))
@@ -289,7 +290,8 @@ export function previewRestore(params: {
           ? { observedAt: last.updatedAt } : {}),
         ...(location ? { location } : {}),
         locationState: state,
-        ...(match?.blocked || live?.connected === false || live?.writable === false || live?.orphaned
+        ...(match?.blocked || live?.connected === false || live?.writable === false || live?.orphaned ||
+          (process.platform === 'win32' && (!live?.connected || !live.writable || !live.ptyId || live.executionHostId !== 'local'))
           ? { destinationUnavailable: true } : {}),
         ...(branchChanged || (pane.agent && agentMode === 'manual') || last?.state === 'unverified' || last?.state === 'failed'
           ? { requiresSelection: true } : {}),

@@ -41,6 +41,10 @@ declare const Buffer: {
 }
 
 declare module 'node:fs' {
+  export function watch(path: string, options: { persistent: boolean }, listener: (event: string, name: string | null) => void): {
+    close(): void
+    on(event: 'error', listener: (error: Error) => void): void
+  }
   export const constants: {
     readonly F_OK: number
     readonly R_OK: number
@@ -72,7 +76,7 @@ declare module 'node:fs' {
   export function mkdtempSync(prefix: string): string
   export function openSync(path: string, flags: string, mode?: number): number
   export function readdirSync(path: string): string[]
-  export function readFileSync(path: string, encoding: 'utf8'): string
+  export function readFileSync(path: string | number, encoding: 'utf8'): string
   export function readlinkSync(path: string): string
   export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number
   export function renameSync(oldPath: string, newPath: string): void
@@ -118,6 +122,7 @@ declare module 'node:crypto' {
 
 declare module 'node:child_process' {
   export interface ExecFileOptions {
+    windowsHide?: boolean
     encoding?: 'utf8'
     timeout?: number
     maxBuffer?: number
@@ -137,13 +142,13 @@ declare module 'node:util' {
     fn: (
       file: string,
       args: readonly string[],
-      options: { encoding?: 'utf8'; timeout?: number; maxBuffer?: number },
+      options: import('node:child_process').ExecFileOptions,
       callback: (error: Error | null, stdout: string, stderr: string) => void
     ) => void
   ): (
     file: string,
     args: readonly string[],
-    options?: { encoding?: 'utf8'; timeout?: number; maxBuffer?: number }
+    options?: import('node:child_process').ExecFileOptions
   ) => Promise<{ stdout: string; stderr: string }>
 }
 

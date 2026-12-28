@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { shellQuote } from './agents'
 import { rcPathForShell } from './paths'
 import type { HookFileStatus, HookInstallStatus, SupportedShell } from './types'
 
 import { installationShells, localSupport } from './platform'
+import { editPowerShellProfile, powerShellProfile, PWSH_MARKER } from './pwsh-profile'
 
 export const HOOK_BLOCK_START = '# >>> orca-revive >>>'
 export const HOOK_BLOCK_END = '# <<< orca-revive <<<'
@@ -12,6 +13,10 @@ export const HOOK_BLOCK_END = '# <<< orca-revive <<<'
 const HOOK_VERSION_MARKER = '# orca-revive-hook-v2'
 
 export function generateHookBlock(shell: SupportedShell, binPath?: string | null): string {
+  if (shell === 'pwsh') {
+    if (!binPath) throw new Error('PowerShell setup requires a path to orca-revive.mjs.')
+    return powerShellProfile(binPath)
+  }
   const resolver = binPath
     ? `command -v orca-revive >/dev/null 2>&1 && _or_bin="$(command -v orca-revive)" || _or_bin=${shellQuote(binPath)}`
     : `if command -v orca-revive >/dev/null 2>&1; then _or_bin="$(command -v orca-revive)"; elif [ -x "$HOME/.local/bin/orca-revive" ]; then _or_bin="$HOME/.local/bin/orca-revive"; elif [ -x "$HOME/.npm-global/bin/orca-revive" ]; then _or_bin="$HOME/.npm-global/bin/orca-revive"; fi`
@@ -55,6 +60,7 @@ export function generateHookBlock(shell: SupportedShell, binPath?: string | null
 }
 
 export function generateShellInit(shell: SupportedShell, binPath = 'orca-revive'): string {
+  if (shell === 'pwsh') return powerShellProfile(binPath)
   const quotedBin = shellQuote(binPath)
 
   if (shell === 'zsh') {
@@ -197,7 +203,8 @@ end
 export function inspectHookFile(
   shell: SupportedShell,
   env: NodeJS.ProcessEnv = process.env,
-  homeDir?: string
+  homeDir?: string,
+  binPath?: string | null
 ): HookFileStatus {
   const rcPath = rcPathForShell(shell, env, homeDir)
   if (!existsSync(rcPath)) {
@@ -211,8 +218,11 @@ export function inspectHookFile(
       return { shell, rcPath, state: 'missing' }
     }
     const block = content.slice(startIdx, endIdx + HOOK_BLOCK_END.length)
-    if (!block.includes(HOOK_VERSION_MARKER)) {
+    if (!block.includes(shell === 'pwsh' ? PWSH_MARKER : HOOK_VERSION_MARKER)) {
       return { shell, rcPath, state: 'update_needed', detail: 'older hook marker detected' }
+    }
+    if (shell === 'pwsh' && binPath && block.replaceAll('\r\n', '\n') !== powerShellProfile(binPath)) {
+      return { shell, rcPath, state: 'update_needed', detail: 'PowerShell hook or Revive CLI path changed' }
     }
     return { shell, rcPath, state: 'installed' }
   } catch (err) {
@@ -230,10 +240,10 @@ export function inspectHookStatus(
   env: NodeJS.ProcessEnv = process.env,
   homeDir?: string
 ): HookInstallStatus {
-  const shells: SupportedShell[] = ['zsh', 'bash', 'fish']
+  const shells: SupportedShell[] = process.platform === 'win32' ? ['pwsh'] : ['zsh', 'bash', 'fish']
   return {
     support: localSupport(env),
-    shells: shells.map((shell) => inspectHookFile(shell, env, homeDir)),
+    shells: shells.map((shell) => inspectHookFile(shell, env, homeDir, binPath)),
     binPath
   }
 }
@@ -273,8 +283,9 @@ export function installHooks(options: {
   for (const shell of installationShells(options.shells, options.env ?? process.env)) {
     const rcPath = rcPathForShell(shell, options.env, options.homeDir)
     const block = generateHookBlock(shell, options.binPath)
+    if (shell === 'pwsh' && existsSync(rcPath) && !lstatSync(rcPath).isFile()) throw new Error('Check the PowerShell profile path.')
     const existing = existsSync(rcPath) ? readFileSync(rcPath, 'utf8') : ''
-    const next = applyHookBlock(existing, block)
+    const next = shell === 'pwsh' ? editPowerShellProfile(existing, block) : applyHookBlock(existing, block)
     const hasExisting = existing.includes(HOOK_BLOCK_START)
     const action: 'install' | 'update' | 'unchanged' =
       existing === next ? 'unchanged' : hasExisting ? 'update' : 'install'
@@ -294,14 +305,17 @@ export function uninstallHooks(options: {
   dryRun?: boolean
 }): Array<{ shell: SupportedShell; rcPath: string; removed: boolean }> {
   const results: Array<{ shell: SupportedShell; rcPath: string; removed: boolean }> = []
-  for (const shell of options.shells) {
+  for (const shell of installationShells(options.shells, options.env ?? process.env)) {
     const rcPath = rcPathForShell(shell, options.env, options.homeDir)
     if (!existsSync(rcPath)) {
       results.push({ shell, rcPath, removed: false })
       continue
     }
+    if (shell === 'pwsh' && !lstatSync(rcPath).isFile()) throw new Error('Check the PowerShell profile path.')
     const existing = readFileSync(rcPath, 'utf8')
-    const { content, removed } = removeHookBlock(existing)
+    const { content, removed } = shell === 'pwsh'
+      ? { content: editPowerShellProfile(existing, null), removed: existing.includes(HOOK_BLOCK_START) }
+      : removeHookBlock(existing)
     if (!options.dryRun && removed) {
       writeFileSync(rcPath, content, 'utf8')
     }
