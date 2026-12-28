@@ -4,14 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- **Upgrade note.** Saved non-agent CLI commands now stay off until you enable **Restore CLI commands** (`restore_commands = true`). Existing allowlists, including `*`, do not opt you in. Exact agent recovery and snapshot capture keep their existing settings. The new Orca setting requires update approval.
+## [0.6.0] - 2026-12-29
 
-- Discover WSL2 distributions and their guest shells in Windows Setup. Start stopped guests explicitly and install, update or remove a single shell hook from the panel.
-- Show WSL2 connection checks and the last startup decision per hook. Windows `doctor` reports running guest counts and the most recent outcome. Shared summaries keep only check IDs and levels for these checks.
-- Add opt-in WSL2 startup recovery for Bash, Zsh and Fish through Windows Node.js. Match the saved distribution, Linux user, installed hook and Orca pane before launching a program.
-- Exercise guest profile installation, interactive capture, changed PTYs, literal arguments, duplicate prevention and removal in a disposable WSL2 distribution on Windows Server 2025.
-- Add opt-in Windows automatic recovery for local PowerShell 7 panes. Setup installs a removable profile hook. The worker checks the pane, running sessions and effective settings before a single launch at the first empty prompt.
-- Test PowerShell capture, recovery across a terminal-host restart, pending input, duplicate prevention and profile removal on Windows with Node.js 22.15 and 24.
+### Upgrade note
+
+**Restore CLI commands** is off by default, including after an upgrade. Existing allowlists, even `*`, do not enable command replay. Snapshot capture and exact agent recovery keep their existing settings.
+
+To run saved commands, enable **Restore CLI commands** in Revive settings or set `restore_commands = true` in `config.toml`. List trusted executables under **Allowed programs**. Startup recovery also requires **Auto restore**. Orca may ask you to approve the new setting. Revive requests no new capabilities.
+
+### Windows and WSL2
+
+- Restore local PowerShell 7 panes at the first empty prompt. Install or remove the profile hook in **Setup**. Revive checks the pane, running sessions and effective settings before launching once.
+- Discover WSL2 distributions and their shells in **Setup**. Start a stopped guest explicitly and install, update or remove individual Bash, Zsh and Fish hooks.
+- Resume eligible WSL2 panes through Windows Node.js. Revive checks the saved distribution, Linux user, installed hook and Orca pane before launch.
+- Review connection checks and the last startup decision for each hook. Windows `doctor` reports running guest counts and the latest outcome. Shared summaries include only check IDs and levels for these checks.
+
+### Verification
+
+- Exercise PowerShell 7 startup and disposable WSL2 guests on Windows with Node.js 22.15 and 24. Tests cover interactive capture, changed terminal IDs, pending input, literal arguments, duplicate prevention and hook removal.
+
+See the [setup guide](https://github.com/ByBogon/orca-revive/blob/v0.6.0/docs/GUIDE.md) for platform requirements and recovery settings.
 
 ## [0.5.0] - 2026-12-28
 
