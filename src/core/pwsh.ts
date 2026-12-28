@@ -1,3 +1,4 @@
+import { capturePolicy } from './exclusions'
 import { realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { agentCommand, hasControlCharacters, isProgramAllowed, isRecognizedAgentExecutable, splitCommandLine } from './agents'
@@ -13,7 +14,8 @@ function literal(value: string): string {
 // saved shell text or queue an agent, expansion, shell chain or acknowledged retry.
 export function powerShellInput(pane: SavedPaneRecord, config: ReviveConfig, cwd: string): string {
   const { argv, executable, command } = pane
-  if (!isAbsolute(pane.cwd) || realpathSync(cwd) !== realpathSync(pane.cwd) || pane.isIdleShell || pane.agent ||
+  if (capturePolicy(pane.worktreePath, pane.cwd, config.exclude_roots) !== 'allow' ||
+      !isAbsolute(pane.cwd) || realpathSync(cwd) !== realpathSync(pane.cwd) || pane.isIdleShell || pane.agent ||
       pane.autoRestoreBlocked || !executable || !argv?.length || !command || argv[0] !== executable ||
       hasControlCharacters(command) || /[;&|$<>\x60]/.test(command) ||
       JSON.stringify(argv) !== JSON.stringify(splitCommandLine(command)) ||

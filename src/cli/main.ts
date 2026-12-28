@@ -277,6 +277,9 @@ function printStatusHuman(status: ReviveStatusResult): void {
   } else {
     process.stdout.write('No snapshot yet. Run `orca-revive save` or enable auto_save.\n')
   }
+  if (status.config.excludedRootCount) {
+    process.stdout.write(`Capture exclusions  ${status.config.excludedRootCount} roots · ${status.config.excludedPaneCount} excluded · ${status.config.unknownPaneCount} unknown\n`)
+  }
   if (status.protection) {
     const p = status.protection
     process.stdout.write(`Protected snapshot ${p.protectedId} (${p.protectionReason}). ${p.warning ?? 'Compare or pin it before releasing.'}\n`)
@@ -413,9 +416,22 @@ export async function runCli(argv: string[]): Promise<number> {
       const normalizedExit = Number.isFinite(exitCode) ? exitCode : null
       const hints = collectSelectorEnvHints()
       const runtimeId = getString(flags, '--runtime-id') ?? resolveDaemonGenerationId()
-      const { handleHookEvent } = await import('../core/engine')
+      const { handleHookEvent, createOrcaCliClient } = await import('../core/engine')
       const { loadConfigFile } = await import('../core/toml')
+      const { config } = loadConfigFile(paths.configFile)
+      let worktreePath
+      if (config.exclude_roots.length) {
+        try {
+          const runtime = await createOrcaCliClient(explicitOrcaBin, config.exclude_roots).readRuntimeState()
+          const term = runtime.terminals.find(t => t.handle === handle &&
+            (!process.env.ORCA_WORKTREE_ID || t.worktreeId === process.env.ORCA_WORKTREE_ID))
+          const ws = runtime.workspaces.find(w => w.id === term?.worktreeId)
+          if (!term || !ws || ws.hostId !== 'local' || ws.path !== term.worktreePath) return 0
+          worktreePath = ws.path
+        } catch { return 0 }
+      }
       handleHookEvent({
+        worktreePath, excludeRoots: config.exclude_roots,
         paths,
         handle,
         paneKey: getString(flags, '--pane-key') || process.env.ORCA_PANE_KEY,
@@ -424,7 +440,7 @@ export async function runCli(argv: string[]): Promise<number> {
         cwd: getString(flags, '--cwd') ?? process.cwd(),
         phase,
         command: getString(flags, '--command'),
-        launchers: phase === 'start' ? loadConfigFile(paths.configFile).config.agent_launchers : undefined,
+        launchers: phase === 'start' ? config.agent_launchers : undefined,
         ...(Object.keys(hints).length > 0 ? { envHints: hints } : {}),
         exitCode: normalizedExit,
         runtimeId
@@ -444,14 +460,12 @@ export async function runCli(argv: string[]): Promise<number> {
       // A hook that cannot prove its current workspace must leave the claim to the worker.
       let runtime
       try {
-        runtime = await createOrcaCliClient(explicitOrcaBin).readRuntimeState()
+        runtime = await createOrcaCliClient(explicitOrcaBin, config.exclude_roots).readRuntimeState()
       } catch { return 0 }
-      const { inspectLiveOrcaProcesses } = await import('../core/capture')
       const shell = getString(flags, '--shell') ?? process.env.SHELL?.split('/').pop()
       const relaunch = handleHookRehydrate({
         runtime, shell,
         queued: shell === 'zsh' || shell === 'fish',
-        readLiveProcesses: inspectLiveOrcaProcesses,
         paths,
         config,
         handle,
@@ -636,8 +650,9 @@ export async function runCli(argv: string[]): Promise<number> {
         const { createOrcaCliClient } = await import('../core/engine')
         const observedAt = latestAttemptTime(paths, snapshotId, paneKey)
         if (!observedAt) throw new Error('No single pending observation for this pane.')
-        const result = await recheckLaunch(paths, { snapshotId, paneKey, observedAt }, loadConfigFile(paths.configFile).config,
-          () => createOrcaCliClient(explicitOrcaBin).readRuntimeState())
+        const { config } = loadConfigFile(paths.configFile)
+        const result = await recheckLaunch(paths, { snapshotId, paneKey, observedAt }, config,
+          () => createOrcaCliClient(explicitOrcaBin, config.exclude_roots).readRuntimeState())
         if (asJson) emitJson({ result })
         else process.stdout.write(`${result.state} (${result.reasonCode})${result.focusHandle ? ' · ' + result.focusHandle : ''}\n`)
         return 0
@@ -697,7 +712,8 @@ export async function runCli(argv: string[]): Promise<number> {
     if (cmd === 'status') {
       let runtime = null
       try {
-        const client = createOrcaCliClient(explicitOrcaBin)
+        const config = loadConfigFile(paths.configFile).config
+        const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
         runtime = await client.readRuntimeState()
       } catch {
         runtime = null
@@ -718,7 +734,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const { config } = loadConfigFile(paths.configFile)
     if (cmd === 'save' || cmd === 'autosave') {
       const trigger = cmd === 'save' ? 'manual' : 'autosave'
-      const client = createOrcaCliClient(explicitOrcaBin)
+      const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
       const runtime = await client.readRuntimeState()
       const res = await performSave({
         paths,
@@ -758,7 +774,7 @@ export async function runCli(argv: string[]): Promise<number> {
       let client
       let runtime
       try {
-        client = createOrcaCliClient(explicitOrcaBin)
+        client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
         runtime = await client.readRuntimeState()
       } catch (err) {
         if (cmd !== 'preview') throw err
@@ -844,7 +860,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'save') {
         const name = positionals[2]
         if (!name) throw new Error('Usage: orca-revive space save <name> [--worktree <selector>]')
-        const client = createOrcaCliClient(explicitOrcaBin)
+        const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
         const runtime = await client.readRuntimeState()
         const space = await performSaveSpace({
           paths,
@@ -860,7 +876,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'preview') {
         const name = positionals[2]
         if (!name) throw new Error('Usage: orca-revive space preview <name>')
-        const client = createOrcaCliClient(explicitOrcaBin)
+        const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
         const runtime = await client.readRuntimeState()
         const preview = performPreviewSpace({ paths, runtime, config, name })
         if (asJson) emitJson({ result: preview })
@@ -870,7 +886,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'open' || sub === 'restore') {
         const name = positionals[2]
         if (!name) throw new Error('Usage: orca-revive space open <name> [--worktree <sel> | --new-worktree <name>]')
-        const client = createOrcaCliClient(explicitOrcaBin)
+        const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
         const runtime = await client.readRuntimeState()
         const wtSel = getString(flags, '--worktree')
         const resolvedWt = wtSel ? resolveWorkspaceSelector(runtime, wtSel)?.id : undefined
@@ -932,7 +948,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'clone' || cmd === 'migrate') {
-      const client = createOrcaCliClient(explicitOrcaBin)
+      const client = createOrcaCliClient(explicitOrcaBin, config.exclude_roots)
       const runtime = await client.readRuntimeState()
       const toSel = getString(flags, '--to')
       const resolvedTo = toSel ? resolveWorkspaceSelector(runtime, toSel)?.id : undefined

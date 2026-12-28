@@ -7,6 +7,7 @@ import {
   orcaResumeAgentId,
   shellQuote
 } from './agents'
+import { assertCopyAllowed, captureFilter } from './exclusions'
 import { evaluatePolicy } from './readiness'
 import { inspectDirectory, locationProbe, sameLocation } from './location'
 import { destinationSupport } from './platform'
@@ -175,6 +176,7 @@ export function previewRestore(params: {
     params.worktreeFilter
   )
   if (params.worktreeFilter !== undefined && !filter) throw new Error(`Workspace not found: ${params.worktreeFilter}`)
+  const capture = captureFilter(params.config.exclude_roots)
   const probe = locationProbe(params.runtime)
   const destinations = new Map(params.runtime.workspaces.map(w => [w.id, w]))
   const panes = workspaces.flatMap((ws) => ws.panes)
@@ -197,6 +199,10 @@ export function previewRestore(params: {
       const match = matches?.get(pane)
       const live = match?.terminal ?? null
       const target = live ? inspectTarget(live, params.runtime, params.hookRecords) : null
+      const blockedByPrivacy = params.config.exclude_roots.length > 0 && (ws.hostId !== 'local' ||
+        capture(ws.worktreePath, pane.cwd) !== 'allow' || capture(pane.worktreePath, pane.cwd) !== 'allow' ||
+        (target && capture(ws.worktreePath, target.cwd) !== 'allow'))
+      if (blockedByPrivacy) continue
       const { state, location, reason: locationReason } = probe(ws, pane, live)
       const branchChanged = state === 'branch_changed'
       const support = destinationSupport(ws.hostId, live?.executionHostId, destinations.get(ws.worktreeId)?.hostId)
@@ -657,11 +663,15 @@ function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath:
   const target = runtime.workspaces.find(w => w.id === targetId)
   const support = destinationSupport(ws.hostId, target?.hostId)
   const inspect = runtime.inspectDirectory ?? inspectDirectory
+  const capture = captureFilter(config.exclude_roots)
   const hooks = loadPaneHookRecords(params.paths)
   const running = indexActivity(runtime, config, hooks)
   const boot = loadJournal(params.paths).claims[runtime.daemonGenerationId ?? runtime.runtimeId]
   return new Map(ws.panes.map((pane) => {
     const launch = commandForCopy(pane, ws, params, targetPath)
+    if (target && (target.hostId === 'local' ? capture(target.path, launch.cwd || target.path) !== 'allow' : config.exclude_roots.length)) {
+      throw new Error('Copy destination is excluded or cannot be verified.')
+    }
     if (launch.command) {
       const destination = targetId ? { ...pane, worktreeId: targetId, cwd: launch.cwd } : pane
       const key = launchClaim(destination) ?? launchClaim(pane)
@@ -710,6 +720,7 @@ function copyKey(params: CopyOptions, ws: SavedWorkspaceRecord, ledger: Migratio
 
 function planCopy(params: CopyOptions, source: CopySource): MigrationReport {
   const { workspace: ws, space, only } = source
+  assertCopyAllowed(ws, params.config.exclude_roots)
   let target = destination(params, source)
   const warnings: string[] = []
   const selected = new Set(params.paneHandles)

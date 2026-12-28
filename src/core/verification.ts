@@ -1,3 +1,4 @@
+import { capturePolicy } from './exclusions'
 import { launchClaim } from './matching'
 import type { RevivePaths } from './paths'
 import { loadJournal, loadPaneHookRecords, retainedSnapshot } from './storage'
@@ -129,6 +130,7 @@ export async function recheckLaunch(
   const stale: RecheckResult = { state: 'stale', reasonCode: 'attempt_changed' }
   const before = locateAttempt(paths, input)
   if (!before || before.observation.updatedAt !== input.observedAt) return stale
+  if (capturePolicy(before.pane.worktreePath, before.pane.cwd, config.exclude_roots) !== 'allow') return stale
   const budget = Math.min(config.timeout_ms, 10_000)
   if (!(budget > 0)) return { state: 'unverified', reasonCode: 'observation_disabled' }
   const runtime = await sample(read, budget)

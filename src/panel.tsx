@@ -1485,6 +1485,9 @@ export default function Panel() {
                     { label: 'retention', value: status.config.retention }
                   ]}
                 />
+                <Text size="sm">Capture exclusions</Text>
+                <Text size="xs">{`${status.config.excludedRootCount ?? 0} roots · ${status.config.excludedPaneCount ?? 0} excluded · ${status.config.unknownPaneCount ?? 0} unverified`}</Text>
+                <Text size="xs" muted>Set exclude_roots in your own config.toml. Old snapshots remain on disk. Review them in History before deleting.</Text>
                 {status.config.fileKeys?.length ? (
                   <Text size="xs" muted>{`Set in config.toml · ${status.config.fileKeys.join(', ')}`}</Text>
                 ) : null}

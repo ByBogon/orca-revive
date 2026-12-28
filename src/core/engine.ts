@@ -1,3 +1,4 @@
+import { capturePolicy, permittedSnapshot } from './exclusions'
 import { assessReadiness } from './readiness'
 import { locationProbe, observedHost } from './location'
 import { execFile } from 'node:child_process'
@@ -12,7 +13,7 @@ import {
   splitCommandLine
 } from './agents'
 import { indexActivity, pendingLaunch } from './activity'
-import { buildSnapshotFromInputs, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
+import { buildSnapshotFromInputs, captureRuntime, findLiveProcessForTerminal, inspectLiveOrcaProcesses } from './capture'
 import { blockedLaunches, launchClaim, selectWorkspace } from './matching'
 import { localSupport, platformSupport } from './platform'
 import { inspectHookStatus } from './hooks'
@@ -103,7 +104,7 @@ async function runOrcaJson(
   return (parsed.result ?? parsed) as Record<string, unknown>
 }
 
-export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
+export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly string[] = []): OrcaCliClient {
   const orcaBin = resolveOrcaBinary(explicitOrcaBin)
   if (!orcaBin) {
     throw new Error('Could not find the `orca` CLI executable. Set --orca-bin or ORCA_BIN.')
@@ -242,7 +243,7 @@ export function createOrcaCliClient(explicitOrcaBin?: string): OrcaCliClient {
       }
 
       const daemonGenerationId = resolveDaemonGenerationId({ fallbackRuntimeId: runtimeId })
-      const liveProcesses = inspectLiveOrcaProcesses()
+      const liveProcesses = inspectLiveOrcaProcesses(undefined, roots)
 
       return {
         runtimeId,
@@ -340,6 +341,7 @@ export function configSummary(
     agent_restore_mode: agentRestoreMode(config),
     match_program_basename: config.match_program_basename,
     retention: config.retention,
+    excludedRootCount: config.exclude_roots.length,
     allowed_programs: [...config.allowed_programs],
     agent_launchers: [...config.agent_launchers]
   }
@@ -410,6 +412,7 @@ export async function getReviveStatus(params: {
     historySessions: []
   }
 
+  const visible = captureRuntime(emptyRuntime, loaded.config.exclude_roots, hookRecords)
   const preview = previewRestore({
     snapshot: latest,
     runtime: emptyRuntime,
@@ -421,7 +424,7 @@ export async function getReviveStatus(params: {
 
   return {
     ...(protection ? { protection } : {}),
-    ...(latest ? { readiness: assessReadiness(latest, loaded.config, {
+    ...(latest ? { readiness: assessReadiness(permittedSnapshot(latest, loaded.config.exclude_roots), loaded.config, {
       scope: params.snapshotSelector && latest.id !== inspected.snapshot?.id ? 'selected' : 'latest',
       supported: localSupport(params.env).sendShellCommand,
       pending: Boolean(journal?.pending || recovery.error || inspected.warning),
@@ -457,6 +460,7 @@ export async function getReviveStatus(params: {
     recovery,
     config: {
       ...configSummary(params.paths, loaded.config, loaded.exists, loaded.error ? 'defaults' : params.configSource),
+      excludedPaneCount: visible.excluded, unknownPaneCount: visible.unknown,
       fileKeys: loaded.fileKeys, ...(loaded.error ? { error: loaded.error } : {})
     },
     install: inspectHookStatus(
@@ -474,7 +478,7 @@ export async function getReviveStatus(params: {
       commandPaneCount: s.workspace.panes.filter((p) => Boolean(p.command || p.agent)).length,
       agentPaneCount: s.workspace.panes.filter((p) => Boolean(p.agent)).length
     })),
-    workspaces: emptyRuntime.workspaces,
+    workspaces: visible.runtime.workspaces,
     runtimeId: params.runtime?.runtimeId ?? null,
     lockBusy: isLockHeld(params.paths)
   }
@@ -510,7 +514,8 @@ export async function performSave(params: {
     if (journal.pending) {
       throw new RecoveryPendingError(journal.pending)
     }
-    const previous = params.trigger === 'manual' ? null : loadLatestSnapshot(params.paths)
+    const original = params.trigger === 'manual' ? null : loadLatestSnapshot(params.paths)
+    const previous = original && permittedSnapshot(original, params.config.exclude_roots)
     const nowMs = params.nowMs ?? Date.now()
     if (
       params.trigger === 'autosave' &&
@@ -547,13 +552,13 @@ export async function performSave(params: {
       allowSessionFileLookup: true
     })
     if (params.trigger !== 'manual' && !params.force && previous &&
-        previous.runtimeId === snapshot.runtimeId && restorableState(previous) === restorableState(snapshot)) {
+        original && previous.runtimeId === snapshot.runtimeId && restorableState(original) === restorableState(snapshot)) {
       return { snapshot: previous, filePath: '' }
     }
     const filePath = saveSnapshot(params.paths, snapshot, params.config.retention, previous)
     const activeHandles = new Set(mergedRuntime.terminals.map((t) => t.handle))
     prunePaneHookRecords(params.paths, { activeHandles, nowMs })
-    if (persistedObserved.size > 0) {
+    if (persistedObserved.size > 0 && !params.config.exclude_roots.length) {
       saveObservedSessions(params.paths, persistedObserved, { activeHandles })
     }
     return { snapshot, filePath }
@@ -786,6 +791,8 @@ export async function performDeleteSnapshot(
 }
 
 export function handleHookEvent(params: {
+  excludeRoots?: readonly string[]
+  worktreePath?: string
   paths: RevivePaths
   handle: string
   paneKey?: string
@@ -799,6 +806,7 @@ export function handleHookEvent(params: {
   envHints?: Record<string, string>
   launchers?: ReviveConfig['agent_launchers']
 }): void {
+  if (capturePolicy(params.worktreePath, params.cwd, params.excludeRoots ?? []) !== 'allow') return
   const nowIso = new Date().toISOString()
   if (params.phase === 'end' && (params.exitCode === 129 || params.exitCode === 137 || params.exitCode === 143)) {
     return
@@ -888,7 +896,8 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   }
   const saved = latest.workspaces.find(w => w.worktreeId === matched.worktreeId)
   const runtime = params.runtime
-  if (!saved || !runtime) return null
+  if (!saved || !runtime || capturePolicy(saved.worktreePath, matched.cwd, params.config.exclude_roots) !== 'allow' ||
+      capturePolicy(saved.worktreePath, params.cwd, params.config.exclude_roots) !== 'allow') return null
   const terminal = runtime.terminals.find(t => t.handle === params.handle && t.worktreeId === saved.worktreeId)
   if (!terminal || (params.ptyId && terminal.ptyId && params.ptyId !== terminal.ptyId) ||
       locationProbe(runtime)(saved, matched, terminal).state !== 'same') return null

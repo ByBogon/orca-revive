@@ -56,3 +56,9 @@ Codex fallback looks at the first JSONL metadata line of regular `rollout-*.json
 - Commands containing ASCII control characters or newlines are refused during restore.
 - Interrupted or partial restores remain in `journal.json` and block further saves/restores until explicitly acknowledged (`recovery acknowledge <generation>`).
 - Tests, `orca plugin check` scenarios, and marketplace artwork use sample fixtures only (`/projects/app`), never real user sessions.
+
+### Project exclusions
+
+Set `exclude_roots` in your own `config.toml` to absolute local directories. Revive does not read a repository's settings. An empty list preserves the default behavior. With rules configured, Revive checks directory boundaries and resolves symlinks before capturing workspace or pane details. Ambiguous locations are omitted. A partially excluded workspace loses its saved layout to keep private titles out of the file. Remote or unverifiable targets are counted without recording their details.
+
+The rules cover new snapshots, previous-command carryover, shell hook records, agent caches, named spaces and copying. They also block sending older excluded commands. Existing files are not retroactively sanitized. Review `orca-revive list` and `orca-revive space list` locally, then use `delete <id> --dry-run` or `space delete <name> --dry-run` to preview removal. Exclusion is location-based. Text typed in an allowed directory can still contain sensitive information.

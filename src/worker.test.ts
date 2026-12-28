@@ -1146,3 +1146,25 @@ test('worker recheck has no terminal or journal mutation capability', async () =
     assert.equal(host.callsOf('terminal.create').length, 0)
   } finally { await worker.deactivate() }
 })
+
+test('excluded workspace metadata cannot be persisted by activation, events, cache refresh or capture', async () => {
+  const marker = 'EXCLUDED-SESSION-MARKER'
+  const { host, context, paths } = ordinaryTerminalFixture('exclude_roots = [' + JSON.stringify(process.env.HOME) + ']\n', {
+    'agents.list': { agents: [{ terminalId: 'term_rotated_1', agent: 'claude', state: 'working',
+      title: marker, sessionId: marker, stateStartedAt: Date.now() }] }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.emit('agent.status.changed', {
+      workspaceId: context.workspaceId, terminalId: context.terminals[0].id, paneKey: 'a:b', state: 'working',
+      receivedAt: Date.now(), sessionId: marker, title: marker
+    })
+    const response = await worker.request('revive.save')
+    assert.equal(response.status.latest?.summary.commandPaneCount, 0)
+    assert.equal(response.status.config.excludedPaneCount, 1)
+    assert.equal(JSON.stringify(host.data().storage).includes(marker), false)
+    assert.equal(JSON.stringify([...loadObservedSessions(paths).values()]).includes(marker), false)
+    assert.equal(JSON.stringify(listSnapshots(paths)).includes(marker), false)
+    await assert.rejects(() => worker.request('revive.space.save', { name: 'private', worktreeId: context.workspaceId }))
+  } finally { await worker.deactivate() }
+})

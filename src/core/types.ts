@@ -25,6 +25,7 @@ export type AgentLauncherRule = {
 }
 
 export type ReviveConfig = {
+  exclude_roots: string[]
   auto_restore: boolean
   auto_save: boolean
   debounce_ms: number
@@ -370,6 +371,9 @@ export type PaneHookRecord = {
 }
 
 export type ReviveConfigSummary = {
+  excludedRootCount?: number
+  excludedPaneCount?: number
+  unknownPaneCount?: number
   path: string
   exists: boolean
   source: 'file' | 'defaults' | 'settings'

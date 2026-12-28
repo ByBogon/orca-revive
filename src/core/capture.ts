@@ -1,3 +1,4 @@
+import { captureFilter, permittedSnapshot } from './exclusions'
 import { checkLocation, observedHost } from './location'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readlinkSync } from 'node:fs'
@@ -356,7 +357,7 @@ export function analyzeProcessTree(
   return results
 }
 
-export function inspectLiveOrcaProcesses(ptyHostPids?: number[]): DetectedLiveProcess[] {
+export function inspectLiveOrcaProcesses(ptyHostPids?: number[], roots: readonly string[] = []): DetectedLiveProcess[] {
   if (process.platform !== 'linux' && process.platform !== 'darwin') return []
   const table = readProcessTable()
   if (table.length === 0) return []
@@ -364,14 +365,16 @@ export function inspectLiveOrcaProcesses(ptyHostPids?: number[]): DetectedLivePr
   const pidsToStat = pre.flatMap((p) => (p.foregroundPid ? [p.shellPid, p.foregroundPid] : [p.shellPid]))
   const fgPids = pre.flatMap((p) => (p.foregroundPid ? [p.foregroundPid] : []))
   const cwds = readProcessCwds(pidsToStat)
-  const envByPid = readProcessEnvHintsBatch(pidsToStat)
-  const startTimes = readProcessStartTimesBatch(fgPids)
+  const check = captureFilter(roots)
+  const eligible = (pid: number) => check(cwds.get(pid), cwds.get(pid)) === 'allow'
+  const envByPid = readProcessEnvHintsBatch(pidsToStat.filter(eligible))
+  const startTimes = readProcessStartTimesBatch(fgPids.filter(eligible))
   return analyzeProcessTree(table, {
     ptyHostPids,
     readEnvHints: (pid) => envByPid.get(pid) ?? {},
     cwds,
     startTimes
-  })
+  }).filter(p => eligible(p.shellPid) && (!p.foregroundPid || eligible(p.foregroundPid)))
 }
 
 function indexVisualLayout(node: VisualLayoutNode | undefined): Map<string, { tabId?: string; tabTitle?: string; paneIndex: number }> {
@@ -452,7 +455,52 @@ export type CaptureSnapshotInput = {
   allowSessionFileLookup?: boolean
 }
 
+/** Exclude before agent enrichment, previous-pane matching or layout serialization. */
+export function captureRuntime(runtime: RuntimeStateSnapshot, roots: readonly string[], hooks?: Map<string, PaneHookRecord>) {
+  if (!roots.length) return { runtime, excluded: 0, unknown: 0 }
+  const check = captureFilter(roots)
+  const byId = new Map(runtime.workspaces.map(w => [w.id, w]))
+  const changed = new Set<string>()
+  const visible = new Map<string, number>()
+  let excluded = 0
+  let unknown = 0
+  const terminals = runtime.terminals.filter(t => {
+    const ws = byId.get(t.worktreeId)
+    const local = ws?.hostId === 'local' && (!t.executionHostId || t.executionHostId === 'local')
+    const process = findLiveProcessForTerminal(t, runtime.liveProcesses)
+    const hook = currentPaneHook(t, runtime, hooks)
+    const policies = local ? [
+      check(ws.path, t.worktreePath),
+      check(ws.path, process?.cwd || hook?.cwd),
+      ...(hook?.cwd ? [check(ws.path, hook.cwd)] : [])
+    ] : ['unknown']
+    if (policies.every(v => v === 'allow')) {
+      visible.set(t.worktreeId, (visible.get(t.worktreeId) ?? 0) + 1)
+      return true
+    }
+    changed.add(t.worktreeId)
+    if (policies.includes('exclude')) excluded++
+    else unknown++
+    return false
+  })
+  const handles = new Map(terminals.map(t => [t.handle, t.worktreeId]))
+  const workspaces = runtime.workspaces.filter(w => w.hostId === 'local' && check(w.path, w.path) === 'allow' &&
+    (!changed.has(w.id) || visible.has(w.id))).map(w => ({ ...w, terminalCount: visible.get(w.id) ?? 0 }))
+  const ids = new Set(workspaces.map(w => w.id))
+  return { excluded, unknown, runtime: {
+    ...runtime, workspaces, terminals,
+    visualLayouts: runtime.visualLayouts.filter(layout => ids.has(layout.worktreeId) && !changed.has(layout.worktreeId)),
+    observedAgents: runtime.observedAgents.filter(a => a.workspaceId && handles.get(a.terminalId) === a.workspaceId),
+    historySessions: runtime.historySessions.filter(s => s.workspaceId && ids.has(s.workspaceId) && !changed.has(s.workspaceId))
+  } }
+}
+
 export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnapshot {
+  const roots = input.config.exclude_roots
+  if (roots.length) {
+    input = { ...input, runtime: captureRuntime(input.runtime, roots, input.hookRecords).runtime,
+      previousSnapshot: input.previousSnapshot && permittedSnapshot(input.previousSnapshot, roots) }
+  }
   const nowMs = input.nowMs ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
   const hookRecords = input.hookRecords ?? new Map<string, PaneHookRecord>()

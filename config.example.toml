@@ -19,6 +19,10 @@ interval_seconds = 900
 # Exact executable strings by default; [] denies all ordinary command launches.
 # Explicit "*" trusts every executable. Interpreters are not sandboxed.
 allowed_programs = []
+# Local absolute directories only. If a path cannot be checked, new capture waits.
+# Existing snapshots and spaces remain on disk. Review them before deleting.
+# Example on Unix  ["/work/private"]   Example on Windows  ['C:\work\private']
+exclude_roots = []
 match_program_basename = false
 # false leaves all agents to Orca regardless of agent_restore_mode.
 resume_agents = true

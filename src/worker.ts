@@ -3,7 +3,7 @@ import type { HostParams, HostResult } from 'orca/host'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { runDiagnostics } from './core/doctor'
 import { compareRetained, compareSnapshots } from './core/compare'
-import { inspectLiveOrcaProcesses } from './core/capture'
+import { captureRuntime, inspectLiveOrcaProcesses } from './core/capture'
 import {
   createOrcaCliClient,
   getReviveStatus,
@@ -135,8 +135,23 @@ async function readObservedFromStorage(orca: OrcaWorkerApi): Promise<ObservedAge
   return []
 }
 
+function observationFilter(runtime: RuntimeStateSnapshot | null, roots: readonly string[]) {
+  if (!roots.length) return (_entry: ObservedAgentSession) => true
+  if (!runtime) return (_entry: ObservedAgentSession) => false
+  const allowed = captureRuntime(runtime, roots, loadPaneHookRecords(resolvePaths())).runtime
+  const workspaces = new Map(allowed.terminals.map(t => [t.handle, t.worktreeId]))
+  return (entry: ObservedAgentSession) => Boolean(entry.workspaceId && workspaces.get(entry.terminalId) === entry.workspaceId)
+}
+
 async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSession): Promise<void> {
-  const existingEntries = await readObservedFromStorage(orca)
+  const file = inspectConfigFile(resolvePaths().configFile)
+  if (file.error) return
+  const roots = file.config.exclude_roots
+  const runtime = roots.length ? await readRuntimeFromHost(orca, true).catch(() => null) : null
+  if (roots.length && !runtime) return
+  const permitted = observationFilter(runtime, roots)
+  if (!permitted(entry)) return
+  const existingEntries = (await readObservedFromStorage(orca)).filter(permitted)
   const pruned = pruneObservedSessionEntries([...existingEntries, entry], {
     maxEntries: MAX_OBSERVED_SESSIONS
   })
@@ -155,7 +170,7 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
   if (!fixture) {
     try {
       const paths = resolvePaths()
-      const disk = loadObservedSessions(paths)
+      const disk = new Map([...loadObservedSessions(paths)].filter(([, item]) => permitted(item)))
       disk.set(entry.terminalId, entry)
       saveObservedSessions(paths, disk, { maxEntries: MAX_OBSERVED_SESSIONS })
     } catch {
@@ -308,13 +323,24 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     hostWorkspaceIds.has(l.worktreeId)
   )
 
-  if (!fixture && !observeOnly && (observedMap.size || observedAgents.length)) {
+  const file = inspectConfigFile(resolvePaths().configFile)
+  const roots = file.config.exclude_roots
+  const runtime: RuntimeStateSnapshot = {
+    runtimeId: 'orca-worker', agentListIncomplete, detachedAgents,
+    daemonGenerationId: resolveDaemonGenerationId({ fallbackRuntimeId: 'orca-worker' }),
+    liveProcesses: file.error ? [] : inspectLiveOrcaProcesses(undefined, roots),
+    workspaces, terminals: enrichedTerminals, visualLayouts,
+    observedAgents: [...observedMap.values()], historySessions
+  }
+  if (!fixture && !observeOnly && !file.error && (observedMap.size || observedAgents.length)) {
+    const permitted = observationFilter(runtime, roots)
     const activeHandles =
       enrichedTerminals.length > 0 ? new Set(enrichedTerminals.map((t) => t.handle)) : undefined
-    const pruned = pruneObservedSessionEntries([...observedAgents, ...observedMap.values()], {
+    const pruned = pruneObservedSessionEntries([...observedAgents, ...observedMap.values()].filter(permitted), {
       activeHandles,
       maxEntries: MAX_OBSERVED_SESSIONS
     })
+    if (roots.length && !pruned.length) return runtime
     const mapObj: Record<string, JsonValue> = {}
     for (const item of pruned) {
       mapObj[item.terminalId] = item as unknown as JsonValue
@@ -326,7 +352,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     }
     try {
       const paths = resolvePaths()
-      const disk = loadObservedSessions(paths)
+      const disk = new Map([...loadObservedSessions(paths)].filter(([, item]) => permitted(item)))
       for (const item of pruned) {
         const existing = disk.get(item.terminalId)
         if (!existing || item.updatedAt >= existing.updatedAt || (item.sessionId && !existing.sessionId)) {
@@ -339,18 +365,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     }
   }
 
-  return {
-    runtimeId: 'orca-worker',
-    agentListIncomplete,
-    detachedAgents,
-    daemonGenerationId: resolveDaemonGenerationId({ fallbackRuntimeId: 'orca-worker' }),
-    liveProcesses: inspectLiveOrcaProcesses(),
-    workspaces,
-    terminals: enrichedTerminals,
-    visualLayouts,
-    observedAgents: [...observedMap.values()],
-    historySessions
-  }
+  return runtime
 }
 
 function createWorkerExecutor(orca: OrcaWorkerApi): RestoreExecutor {

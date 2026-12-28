@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG: ReviveConfig = {
   retention: 10,
   interval_seconds: 900,
   allowed_programs: [],
+  exclude_roots: [],
   match_program_basename: false,
   resume_agents: true,
   agent_restore_mode: 'fallback',
@@ -34,6 +35,7 @@ const KNOWN_TOP_KEYS = new Set([
   'retention',
   'interval_seconds',
   'allowed_programs',
+  'exclude_roots',
   'match_program_basename',
   'resume_agents',
   'agent_restore_mode'
@@ -378,6 +380,7 @@ function parseConfigDocument(source: string) {
   const config: ReviveConfig = {
     ...DEFAULT_CONFIG,
     allowed_programs: [],
+    exclude_roots: [],
     agent_extra_args: {},
     agent_launchers: []
   }
@@ -439,6 +442,12 @@ function parseConfigDocument(source: string) {
           throw new ConfigValidationError(`Line ${lineIdx + 1}: "${key}" must be "orca", "fallback" or "manual"`)
         }
         config.agent_restore_mode = value
+      } else if (key === 'exclude_roots') {
+        const roots = assertStringArray(value, key)
+        if (roots.some(root => !root.trim() || !isAbsolute(root) || /[\x00-\x1f\x7f]/.test(root))) {
+          throw new ConfigValidationError('exclude_roots must contain absolute directory paths')
+        }
+        config.exclude_roots = [...new Set(roots)]
       } else if (key === 'allowed_programs') {
         config.allowed_programs = assertStringArray(value, key)
       } else if (key === 'retention') {
@@ -530,6 +539,7 @@ export function formatConfigToml(config: ReviveConfig): string {
     `timeout_ms = ${config.timeout_ms}`,
     `retention = ${config.retention}`,
     `interval_seconds = ${config.interval_seconds}`,
+    `exclude_roots = [${config.exclude_roots.map(escapeTomlString).join(', ')}]`,
     `allowed_programs = [${config.allowed_programs.map(escapeTomlString).join(', ')}]`,
     `match_program_basename = ${config.match_program_basename}`,
     `resume_agents = ${config.resume_agents}`,

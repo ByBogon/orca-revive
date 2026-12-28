@@ -565,3 +565,23 @@ test('protection is separate from pinning and must be explicitly released by ID'
   assert.equal(cli('status').protection, undefined)
   assert.equal(cli('list').snapshots.length, 2)
 })
+
+test('hook event recording requires a verified allowed workspace as well as an allowed cwd', () => {
+  const root = process.env.HOME!
+  const hidden = join(root, '비공개')
+  const configDir = process.env.ORCA_REVIVE_CONFIG_DIR!
+  mkdirSync(hidden)
+  mkdirSync(configDir, { recursive: true })
+  writeFileSync(join(configDir, 'config.toml'), 'exclude_roots = [' + JSON.stringify(hidden) + ']')
+  const mock = createMockOrcaBin(root)
+  const event = (handle: string, cwd: string, phase = 'start') => execFileSync(process.execPath,
+    [CLI_BIN, '--orca-bin', mock, 'hook-event', '--phase', phase, '--cwd', cwd, '--handle', handle, '--command', 'npm test'])
+  const record = (handle: string) => join(process.env.ORCA_REVIVE_STATE_DIR!, 'panes', handle + '.json')
+  event('term_1', hidden)
+  event('term_1', hidden, 'end')
+  event('unknown', root)
+  assert.equal(existsSync(record('term_1')), false)
+  assert.equal(existsSync(record('unknown')), false)
+  event('term_1', root)
+  assert.equal(existsSync(record('term_1')), true)
+})

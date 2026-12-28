@@ -145,3 +145,9 @@ test('agent recovery modes are explicit, round-trip and default to fallback', ()
     assert.throws(() => parseConfigToml('agent_restore_mode = ' + value), /agent_restore_mode/)
   }
 })
+
+test('exclude_roots only accepts absolute paths and round-trips user configuration', () => {
+  const roots = [join(tmpdir(), '한글 폴더'), join(tmpdir(), 'other')]
+  assert.deepEqual(parseConfigToml(formatConfigToml({ ...DEFAULT_CONFIG, exclude_roots: roots })).exclude_roots, roots)
+  assert.deepEqual(parseConfigToml('').exclude_roots, [])
+})
