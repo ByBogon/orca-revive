@@ -31,6 +31,7 @@ import {
 } from 'orca'
 import type { DiagnosticReport, RecheckResult, MigrationReport, ReviveStatusResult, SnapshotComparison } from './protocol'
 
+const historyOpen = atom('historyOpen', false)
 const activeTab = atom('activeTab', 'restore', { persist: 'plugin' })
 const diagnostics = atom<DiagnosticReport | null>('diagnostics', null)
 type Observation = { observedAt: string; result: RecheckResult }
@@ -1204,8 +1205,8 @@ export default function Panel() {
               <Text size="xs">{status.recovery.reportsWarning}</Text>
             ) : null}
             {status.recovery.reports?.length ? (
-              <Collapsible title="Recent recoveries">
-                <Stack gap="sm">
+              <Collapsible title="Recent recoveries" open={read(historyOpen)} onChange={open => set(historyOpen, open)}>
+                {read(historyOpen) ? <Stack gap="sm">
                   <Text size="xs" muted>Results at the end of each attempt. Later checks leave these counts unchanged.</Text>
                   {status.recovery.reports.map(r => (
                     <Stack key={r.generation} gap="xs">
@@ -1213,7 +1214,7 @@ export default function Panel() {
                       <Text size="xs">{`${r.verified} verified · ${r.unverified} unverified · ${r.failed} failed · ${r.skipped} skipped · ${r.notAttempted} not attempted`}</Text>
                     </Stack>
                   ))}
-                </Stack>
+                </Stack> : null}
               </Collapsible>
             ) : null}
           </Stack>
