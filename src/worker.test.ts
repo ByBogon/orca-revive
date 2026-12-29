@@ -1647,6 +1647,7 @@ test('worker and CLI bridge identity: host workspace IDs and raw CLI worktree ID
   const root = mkdtempSync(join(tmpdir(), 'orca-revive-identity-'))
   const configDir = join(root, 'config')
   const stateDir = join(root, 'state')
+  const userDataDir = join(root, 'orca-data')
   const wsPath = join(root, 'ws-main')
   const rawWsId = `repo-uuid::${wsPath}`
   const hostWsId = 'identity:wt2:local:ws-uuid-1'
@@ -1654,10 +1655,17 @@ test('worker and CLI bridge identity: host workspace IDs and raw CLI worktree ID
   const cliEntry = join(process.cwd(), 'bin', 'orca-revive.mjs')
   const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
   const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevUserData = process.env.ORCA_USER_DATA_PATH
   const prevOrcaBin = process.env.ORCA_BIN
 
   mkdirSync(configDir, { recursive: true })
+  mkdirSync(join(userDataDir, 'daemon'), { recursive: true })
   mkdirSync(wsPath, { recursive: true })
+  writeFileSync(
+    join(userDataDir, 'daemon', 'pty-host-v2.pid'),
+    JSON.stringify({ pid: process.pid, startedAtMs: 1798500000000 }),
+    'utf8'
+  )
   writeFileSync(
     join(configDir, 'config.toml'),
     [
@@ -1734,6 +1742,7 @@ fi
 
   process.env.ORCA_REVIVE_CONFIG_DIR = configDir
   process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_USER_DATA_PATH = userDataDir
   process.env.ORCA_BIN = mockOrca
 
   const host = mockHost({
@@ -1901,15 +1910,18 @@ fi
       expectedTargets: legacyStatus.panes
     })
     assertStrictV8Json('revive.restore (legacy raw)', restored)
-    assert.equal(host.callsOf('terminal.sendText').length, 1)
-    assert.equal(host.callsOf('terminal.sendText')[0].terminalId, 'term_id_1')
-    assert.match(String(host.callsOf('terminal.sendText')[0].text), /npm run start/)
+    const sends = host.callsOf('terminal.sendText') as Array<{ terminalId: string; text: string }>
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].terminalId, 'term_id_1')
+    assert.match(sends[0].text, /npm run start/)
   } finally {
     await worker.deactivate()
     if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
     else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
     if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
     else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = prevUserData
     if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
     else process.env.ORCA_BIN = prevOrcaBin
     rmSync(root, { recursive: true, force: true })

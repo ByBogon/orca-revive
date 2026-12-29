@@ -328,7 +328,7 @@ test('PowerShell startup and hooks match raw ORCA_WORKTREE_ID against identity: 
   const cwd = process.env.HOME!
   const hostWsId = 'identity:wt2:local:win-1'
   const rawWsId = `repo::${cwd}`
-  const { paths, config, prompt, term, runtime, snapshot } = fixture({ worktreeId: hostWsId }, cwd)
+  const { paths, config, prompt, term, runtime, snapshot } = fixture({}, cwd)
   const bridgedSnapshot: ReviveSnapshot = {
     ...snapshot,
     workspaces: [
