@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
 ### Fixed
 
 - Sanitize worker panel responses, pushed `revive.changed` payloads, and `observed_sessions` storage writes to strict JSON (omitting `undefined` object properties preserved across V8 structured-clone IPC) and omit unset optional fields in core snapshot/preview/restore/copy/journal records, fixing `revive.status answered with a non-JSON value`.
