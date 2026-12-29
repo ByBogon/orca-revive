@@ -15,7 +15,7 @@ import {
 } from '../core/storage'
 import type { MigrationReport, PanePreviewRow, RestoreMode, ReviveSnapshot, ReviveStatusResult, SupportedShell } from '../core/types'
 
-const VERSION = '0.6.1'
+const VERSION = '0.6.2'
 
 type ParsedArgs = {
   positionals: string[]

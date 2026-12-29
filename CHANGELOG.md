@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+### Fixed
+
+- Bridge Orca `identity:<key>` plugin host workspace IDs and raw `<repoId>::<path>` CLI/PTY worktree IDs across macOS, Linux, and Windows in the worker, CLI, shell hooks, process inspection, location probes, and PowerShell 7 startup.
+- Enrich macOS and Linux worker captures with CLI `ptyId`, `tabId`, `leafId`, connection flags, tab titles, and split `visualLayouts` when host workspaces use `identity:` IDs, and preserve compatibility with legacy raw-ID snapshots.
+- Normalize `refs/heads/` prefixes during branch comparisons across location verification, snapshot diffs, and copy guards so host short names match CLI Git refs cleanly.
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
