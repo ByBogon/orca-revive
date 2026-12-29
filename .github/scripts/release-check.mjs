@@ -17,7 +17,8 @@ const LOCKED_TAGS = {
   'v0.4.0': '10ac80cbce95292a8017ac1abe5262acb766991a',
   'v0.5.0': 'b3617d3fe35471dd4f2781011b4b2d0c8b0d2021',
   'v0.6.0': '6bf4009e0c839e80cc1fd7c8d10e55f9ce326702',
-  'v0.6.1': '6e858aa377a476a12e1e01ed497d4f2b9676f8f4'
+  'v0.6.1': '6e858aa377a476a12e1e01ed497d4f2b9676f8f4',
+  'v0.6.2': '74399254b30c02b3cbd8981f5c3b834392a4b8ec'
 }
 
 const EXECUTION_RANK = {

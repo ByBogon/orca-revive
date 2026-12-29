@@ -63,6 +63,10 @@ Currently locked releases:
   - Tag: `v0.6.1`
   - Commit: `6e858aa377a476a12e1e01ed497d4f2b9676f8f4`
   - `contentHash`: `33e63d9a265fcac2444907edbe22540f8d14a28bb65fe80d237a6bb7cc61eefa`
+- **`bybogon.revive@0.6.2`**
+  - Tag: `v0.6.2`
+  - Commit: `74399254b30c02b3cbd8981f5c3b834392a4b8ec`
+  - `contentHash`: `c17a0431d0eb7543748e87c8c4aae7f619b39355c5058e00e2707df71c566304`
 
 **Never delete, move, recreate, or force-push an indexed tag.** A moved tag is refused by `stablyai/orca-community-plugins`. Always ship fixes under a strictly newer `vX.Y.Z` tag.
 
