@@ -471,7 +471,8 @@ export async function runCli(argv: string[]): Promise<number> {
         try {
           const runtime = await createOrcaCliClient(explicitOrcaBin, config.exclude_roots).readRuntimeState()
           const term = runtime.terminals.find(t => t.handle === handle &&
-            (!process.env.ORCA_WORKTREE_ID || t.worktreeId === process.env.ORCA_WORKTREE_ID))
+            (!process.env.ORCA_WORKTREE_ID || t.worktreeId === process.env.ORCA_WORKTREE_ID ||
+              t.rawWorktreeId === process.env.ORCA_WORKTREE_ID))
           const ws = runtime.workspaces.find(w => w.id === term?.worktreeId)
           if (!term || !ws || ws.hostId !== 'local' || ws.path !== term.worktreePath) return 0
           worktreePath = ws.path

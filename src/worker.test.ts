@@ -1642,3 +1642,276 @@ test('worker finishes activation promptly when host startup calls stall', async 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('worker and CLI bridge identity: host workspace IDs and raw CLI worktree IDs across save, status, hook-rehydrate, and legacy restore', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-identity-'))
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  const wsPath = join(root, 'ws-main')
+  const rawWsId = `repo-uuid::${wsPath}`
+  const hostWsId = 'identity:wt2:local:ws-uuid-1'
+  const mockOrca = join(root, 'mock-orca-identity.sh')
+  const cliEntry = join(process.cwd(), 'bin', 'orca-revive.mjs')
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+
+  mkdirSync(configDir, { recursive: true })
+  mkdirSync(wsPath, { recursive: true })
+  writeFileSync(
+    join(configDir, 'config.toml'),
+    [
+      'auto_restore = true',
+      'restore_commands = true',
+      'allowed_programs = ["npm"]',
+      'timeout_ms = 50',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+
+  const cliPayload = {
+    worktrees: [
+      {
+        id: rawWsId,
+        identity: { key: 'wt2:local:ws-uuid-1' },
+        repoId: 'repo-uuid',
+        hostId: 'local',
+        path: wsPath,
+        branch: 'refs/heads/main',
+        displayName: 'main'
+      }
+    ],
+    terminals: [
+      {
+        handle: 'term_id_1',
+        ptyId: 'pty_id_1',
+        worktreeId: rawWsId,
+        worktreePath: wsPath,
+        branch: 'refs/heads/main',
+        tabId: 'tab_1',
+        leafId: 'leaf_1',
+        connected: true,
+        writable: true,
+        executionHostId: 'local'
+      }
+    ],
+    visualLayouts: [
+      {
+        worktreeId: rawWsId,
+        worktreePath: wsPath,
+        root: {
+          type: 'group',
+          tabs: [
+            {
+              tabId: 'tab_1',
+              title: 'Dev Server',
+              panes: { type: 'terminal', handle: 'term_id_1', tabId: 'tab_1', leafId: 'leaf_1' }
+            }
+          ]
+        }
+      }
+    ]
+  }
+  writeFileSync(
+    mockOrca,
+    `#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"runtime":{"id":"rt-identity"}}}'
+elif [ "$1" = "terminal" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '${JSON.stringify({ ok: true, result: { terminals: cliPayload.terminals, visualLayouts: cliPayload.visualLayouts } })}'
+elif [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"agents":[]}}'
+elif [ "$1" = "worktree" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '${JSON.stringify({ ok: true, result: { worktrees: cliPayload.worktrees } })}'
+else
+  printf '%s\\n' '{"ok":true,"result":{"terminal":{"handle":"term_split_id"}}}'
+fi
+`,
+    'utf8'
+  )
+  chmodSync(mockOrca, 0o755)
+
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = mockOrca
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: hostWsId,
+            name: 'main',
+            path: wsPath,
+            branch: 'main',
+            projectId: 'repo-uuid',
+            project: 'demo',
+            kind: 'worktree',
+            hostId: 'local',
+            status: { state: 'inactive', unread: false, terminalCount: 1, lastActivityAt: null }
+          }
+        ],
+        truncated: false
+      },
+      'terminal.list': {
+        terminals: [{ id: 'term_id_1' }],
+        truncated: false
+      },
+      'agents.list': { agents: [] },
+      'agent.listSessions': { sessions: [], truncated: false },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+
+  const cliEnv = {
+    ...process.env,
+    ORCA_WORKTREE_ID: rawWsId,
+    ORCA_TERMINAL_HANDLE: 'term_id_1',
+    ORCA_PTY_ID: 'pty_id_1',
+    ORCA_PANE_KEY: 'tab_1:leaf_1'
+  }
+  const worker = await mountWorker(main, { host })
+  try {
+    // 1. Hook start with raw ORCA_WORKTREE_ID is picked up by worker under identity: host ID.
+    execFileSync(
+      process.execPath,
+      [
+        cliEntry,
+        '--config-dir', configDir,
+        '--state-dir', stateDir,
+        '--orca-bin', mockOrca,
+        'hook-event',
+        '--phase', 'start',
+        '--command', 'npm run dev',
+        '--cwd', wsPath,
+        '--handle', 'term_id_1',
+        '--pty-id', 'pty_id_1',
+        '--pane-key', 'tab_1:leaf_1'
+      ],
+      { env: cliEnv, encoding: 'utf8' }
+    )
+
+    const saved = await worker.request('revive.save')
+    assertStrictV8Json('revive.save (identity)', saved)
+    const paths = resolvePaths()
+    const savedDoc = JSON.parse(readFileSync(join(paths.snapshotsDir, `${saved.snapshotId}.json`), 'utf8'))
+    assert.equal(savedDoc.workspaces.length, 1)
+    assert.equal(savedDoc.workspaces[0].worktreeId, hostWsId)
+    assert.equal(savedDoc.workspaces[0].rawWorktreeId, rawWsId)
+    assert.ok(savedDoc.workspaces[0].layout)
+    assert.equal(savedDoc.workspaces[0].panes[0].command, 'npm run dev')
+    assert.equal(savedDoc.workspaces[0].panes[0].ptyId, 'pty_id_1')
+    assert.equal(savedDoc.workspaces[0].panes[0].tabId, 'tab_1')
+    assert.equal(savedDoc.workspaces[0].panes[0].leafId, 'leaf_1')
+    assert.equal(savedDoc.workspaces[0].panes[0].tabTitle, 'Dev Server')
+
+    // 2. Flip hook to idle and verify worker & CLI status match identically.
+    execFileSync(
+      process.execPath,
+      [
+        cliEntry,
+        '--config-dir', configDir,
+        '--state-dir', stateDir,
+        '--orca-bin', mockOrca,
+        'hook-event',
+        '--phase', 'end',
+        '--exit-code', '0',
+        '--cwd', wsPath,
+        '--handle', 'term_id_1',
+        '--pty-id', 'pty_id_1',
+        '--pane-key', 'tab_1:leaf_1'
+      ],
+      { env: cliEnv, encoding: 'utf8' }
+    )
+
+    const workerStatus = await worker.request('revive.status')
+    assertStrictV8Json('revive.status (identity)', workerStatus)
+    const cliStatus = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliEntry, '--config-dir', configDir, '--state-dir', stateDir, '--orca-bin', mockOrca, 'status', '--json'],
+        { encoding: 'utf8' }
+      )
+    ).result
+    for (const s of [workerStatus, cliStatus]) {
+      assert.equal(s.panes[0].worktreeId, hostWsId)
+      assert.equal(s.panes[0].locationState, 'same')
+      assert.equal(s.panes[0].tabTitle, 'Dev Server')
+      assert.equal(s.panes[0].targetPtyId, 'pty_id_1')
+      assert.equal(s.panes[0].decision, 'will_relaunch')
+    }
+
+    // 3. hook-rehydrate with raw ORCA_WORKTREE_ID matches the identity:-keyed snapshot.
+    const relaunch = execFileSync(
+      process.execPath,
+      [
+        cliEntry,
+        '--config-dir', configDir,
+        '--state-dir', stateDir,
+        '--orca-bin', mockOrca,
+        'hook-rehydrate',
+        '--shell', 'zsh',
+        '--cwd', wsPath,
+        '--handle', 'term_id_1',
+        '--pty-id', 'pty_id_1',
+        '--pane-key', 'tab_1:leaf_1'
+      ],
+      { env: cliEnv, encoding: 'utf8' }
+    ).trim()
+    assert.match(relaunch, /npm run dev/)
+
+    // 4. A legacy snapshot saved with raw <repoId>::<path> matches and restores via worker.
+    const legacyId = 'snap-legacy-raw'
+    const legacySnap = {
+      ...savedDoc,
+      id: legacyId,
+      workspaces: [
+        {
+          worktreeId: rawWsId,
+          worktreePath: wsPath,
+          name: 'main',
+          projectId: 'repo-uuid',
+          project: 'demo',
+          branch: 'refs/heads/main',
+          hostId: 'local',
+          kind: 'worktree',
+          layout: null,
+          panes: [
+            {
+              ...savedDoc.workspaces[0].panes[0],
+              worktreeId: rawWsId,
+              command: 'npm run start',
+              argv: ['npm', 'run', 'start']
+            }
+          ]
+        }
+      ]
+    }
+    delete legacySnap.workspaces[0].rawWorktreeId
+    writeFileSync(join(paths.snapshotsDir, `${legacyId}.json`), JSON.stringify(legacySnap), 'utf8')
+    const legacyStatus = await worker.request('revive.status', { snapshotId: legacyId })
+    assertStrictV8Json('revive.status (legacy raw)', legacyStatus)
+    assert.equal(legacyStatus.panes[0].locationState, 'same')
+    assert.equal(legacyStatus.panes[0].decision, 'will_relaunch')
+    const restored = await worker.request('revive.restore', {
+      mode: 'rehydrate',
+      snapshotId: legacyId,
+      paneKeys: [legacyStatus.panes[0].key],
+      expectedTargets: legacyStatus.panes
+    })
+    assertStrictV8Json('revive.restore (legacy raw)', restored)
+    assert.equal(host.callsOf('terminal.sendText').length, 1)
+    assert.equal(host.callsOf('terminal.sendText')[0].terminalId, 'term_id_1')
+    assert.match(String(host.callsOf('terminal.sendText')[0].text), /npm run start/)
+  } finally {
+    await worker.deactivate()
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
+})

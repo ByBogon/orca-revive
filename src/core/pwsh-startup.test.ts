@@ -322,3 +322,44 @@ test('the worker rechecks a setting change after settling and leaves no reusable
   assert.equal(await requestPowerShellStartup(paths, prompt, 130), null)
   assert.deepEqual(readdirSync(join(paths.stateDir, 'pwsh')), ['foreign.reply'])
 })
+
+test('PowerShell startup and hooks match raw ORCA_WORKTREE_ID against identity: snapshots', async () => {
+  const { prepareStartup, claimStartup } = await import('./pwsh-startup')
+  const cwd = process.env.HOME!
+  const hostWsId = 'identity:wt2:local:win-1'
+  const rawWsId = `repo::${cwd}`
+  const { paths, config, prompt, term, runtime, snapshot } = fixture({ worktreeId: hostWsId }, cwd)
+  const bridgedSnapshot: ReviveSnapshot = {
+    ...snapshot,
+    workspaces: [
+      {
+        ...snapshot.workspaces[0],
+        worktreeId: hostWsId,
+        rawWorktreeId: rawWsId,
+        panes: [{ ...snapshot.workspaces[0].panes[0], worktreeId: hostWsId }]
+      }
+    ]
+  }
+  saveSnapshot(paths, bridgedSnapshot, 10)
+  const bridgedTerm = { ...term, worktreeId: hostWsId, rawWorktreeId: rawWsId }
+  const bridgedRuntime: RuntimeStateSnapshot = {
+    ...runtime,
+    workspaces: [{ ...runtime.workspaces[0], id: hostWsId, rawId: rawWsId }],
+    terminals: [bridgedTerm]
+  }
+  const hook = {
+    shell: 'pwsh' as const,
+    handle: bridgedTerm.handle,
+    worktreeId: rawWsId,
+    paneKey: prompt.paneKey,
+    runtimeId: prompt.bootId,
+    state: 'idle' as const,
+    cwd,
+    updatedAt: new Date().toISOString()
+  }
+  assert.equal(currentPaneHook(bridgedTerm, bridgedRuntime, new Map([[bridgedTerm.handle, hook]])), hook)
+  const plan = prepareStartup(paths, { ...prompt, worktreeId: rawWsId }, config)!
+  assert.ok(plan)
+  assert.equal(claimStartup(paths, plan.request, config, bridgedRuntime), plan.proof)
+  assert.equal(claimStartup(paths, plan.request, config, bridgedRuntime), null)
+})

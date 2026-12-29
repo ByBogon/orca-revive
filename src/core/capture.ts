@@ -405,14 +405,22 @@ export function currentPaneHook(
   term: LiveTerminalRecord, runtime: RuntimeStateSnapshot, records?: Map<string, PaneHookRecord>
 ): PaneHookRecord | null {
   const hook = records?.get(term.handle)
-  if (!hook || (hook.worktreeId && hook.worktreeId !== (hook.wsl && term.rawWorktreeId || term.worktreeId))) return null
+  if (!hook) return null
+  if (hook.worktreeId) {
+    if (hook.wsl) {
+      if (hook.worktreeId !== (term.rawWorktreeId || term.worktreeId)) return null
+    } else if (hook.worktreeId !== term.worktreeId && (!term.rawWorktreeId || hook.worktreeId !== term.rawWorktreeId)) {
+      return null
+    }
+  }
   if (hook.wsl && (hook.shell || !isWslTerminal(term, hook.wsl) || !guestDirectory(hook.cwd) ||
       !runtime.daemonGenerationId || hook.runtimeId !== runtime.daemonGenerationId ||
       !term.connected || !term.writable || term.orphaned || !term.ptyId || !term.tabId || !term.leafId ||
       (hook.paneKey && hook.paneKey !== term.tabId + ':' + term.leafId) ||
       runtime.terminals.filter(t => t.handle === term.handle || t.ptyId === term.ptyId).length !== 1)) return null
   if (hook.shell === 'pwsh' && (!runtime.daemonGenerationId?.startsWith('daemon-v1:') ||
-      hook.runtimeId !== runtime.daemonGenerationId || hook.worktreeId !== term.worktreeId ||
+      hook.runtimeId !== runtime.daemonGenerationId ||
+      !hook.worktreeId || (hook.worktreeId !== term.worktreeId && (!term.rawWorktreeId || hook.worktreeId !== term.rawWorktreeId)) ||
       !term.tabId || !term.leafId || hook.paneKey !== term.tabId + ':' + term.leafId ||
       !term.connected || !term.writable || term.orphaned || term.executionHostId !== 'local')) return null
   if (term.ptyId && hook.ptyId && hook.ptyId !== term.ptyId) return null
@@ -428,7 +436,9 @@ export function findLiveProcessForTerminal(
 ): DetectedLiveProcess | null {
   if (!liveProcesses || liveProcesses.length === 0) return null
   const compatible = liveProcesses.filter((p) =>
-    (!p.worktreeId || p.worktreeId === term.worktreeId) && (!term.ptyId || !p.ptyId || term.ptyId === p.ptyId))
+    (!p.worktreeId || p.worktreeId === term.worktreeId ||
+      (term.rawWorktreeId !== undefined && p.worktreeId === term.rawWorktreeId)) &&
+    (!term.ptyId || !p.ptyId || term.ptyId === p.ptyId))
   if (term.ptyId) {
     const byPty = compatible.find((p) => p.ptyId === term.ptyId)
     if (byPty) return byPty
@@ -751,6 +761,7 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
     if (worktreePath || panes.length > 0) {
       workspaces.push({
         worktreeId,
+        ...(meta?.rawId && meta.rawId !== worktreeId ? { rawWorktreeId: meta.rawId } : {}),
         worktreePath,
         name: meta?.name ?? (worktreePath ? basename(worktreePath) : worktreeId),
         projectId: meta?.projectId ?? null,

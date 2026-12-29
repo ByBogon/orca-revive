@@ -24,6 +24,16 @@ type Activity = Location & { provider?: string }
 export function indexActivity(runtime: RuntimeStateSnapshot, config: ReviveConfig, hooks?: Map<string, PaneHookRecord>) {
   const sessions = new Map<string, Activity[]>()
   const commands = new Map<string, Activity[]>()
+  const rawToCanonical = new Map<string, string | null>()
+  for (const w of runtime.workspaces) {
+    if (!w.rawId || w.rawId === w.id) continue
+    rawToCanonical.set(w.rawId, rawToCanonical.has(w.rawId) ? null : w.id)
+  }
+  const canonicalWs = (id: string | undefined) => {
+    if (!id) return undefined
+    const mapped = rawToCanonical.get(id)
+    return typeof mapped === 'string' ? mapped : id
+  }
   function add(index: Map<string, Activity[]>, key: string, activity: Activity) {
     const list = index.get(key) ?? []
     list.push(activity)
@@ -69,7 +79,10 @@ export function indexActivity(runtime: RuntimeStateSnapshot, config: ReviveConfi
     }
   }
   for (const proc of runtime.liveProcesses ?? []) {
-    if (!seen.has(proc)) foreground(proc, proc.worktreeId, { worktreeId: proc.worktreeId, handle: proc.handle, ptyId: proc.ptyId })
+    if (!seen.has(proc)) {
+      const worktreeId = canonicalWs(proc.worktreeId)
+      foreground(proc, worktreeId, { worktreeId, handle: proc.handle, ptyId: proc.ptyId })
+    }
   }
   for (const a of runtime.detachedAgents ?? []) session(a.sessionId, a.agent)
   for (const s of runtime.historySessions) if (s.running) session(s.sessionId, s.agent)
@@ -78,7 +91,7 @@ export function indexActivity(runtime: RuntimeStateSnapshot, config: ReviveConfi
     const locations = pane.agent ? sessions.get(pane.agent.sessionId) : commands.get(launchClaim(pane) ?? '')
     return locations?.find((item) =>
       (!provider || item.provider === provider || (!target && item.provider === '*')) &&
-      (!target || (item.handle === target.handle && (!item.worktreeId || item.worktreeId === target.worktreeId) &&
+      (!target || (item.handle === target.handle && (!item.worktreeId || canonicalWs(item.worktreeId) === canonicalWs(target.worktreeId)) &&
         (!target.ptyId || !item.ptyId || item.ptyId === target.ptyId))))
   }
 }

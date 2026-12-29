@@ -40,7 +40,8 @@ function proof(request: StartupRequest, key: string, launch: PowerShellLaunch) {
 }
 
 function savedTarget(snapshot: ReviveSnapshot, workspace: string, paneKey: string, guest = false) {
-  const workspaces = snapshot.workspaces.filter(w => w.worktreeId === workspace)
+  const workspaces = snapshot.workspaces.filter(w =>
+    w.worktreeId === workspace || (w.rawWorktreeId !== undefined && w.rawWorktreeId === workspace))
   if (workspaces.length !== 1 || (!guest && workspaces[0].hostId !== 'local')) return
   const ws = workspaces[0]
   const panes = ws.panes.filter(p => p.tabId && p.leafId && p.tabId + ':' + p.leafId === paneKey)
@@ -134,9 +135,16 @@ export function claimStartup(
   if (runtime.agentListIncomplete || runtime.runtimeId === 'offline') return skip('offline')
   if (runtime.daemonGenerationId !== request.bootId) return skip('changed')
   const guest = request.wsl
-  const matches = runtime.terminals.filter(term => term.tabId && term.leafId &&
-    address(term.handle, guest ? (guest.withWorkspace ? term.rawWorktreeId || term.worktreeId : '') : term.worktreeId,
-      guest && !guest.withPane ? '' : term.tabId + ':' + term.leafId, request.withPty ? term.ptyId : undefined) === request.address)
+  const matches = runtime.terminals.filter(term => {
+    if (!term.tabId || !term.leafId) return false
+    const paneKey = guest && !guest.withPane ? '' : term.tabId + ':' + term.leafId
+    const pty = request.withPty ? term.ptyId : undefined
+    if (guest) {
+      return address(term.handle, guest.withWorkspace ? term.rawWorktreeId || term.worktreeId : '', paneKey, pty) === request.address
+    }
+    return address(term.handle, term.worktreeId, paneKey, pty) === request.address ||
+      (term.rawWorktreeId !== undefined && address(term.handle, term.rawWorktreeId, paneKey, pty) === request.address)
+  })
   if (matches.length !== 1) return skip('wrong_pane')
   const term = matches[0]
   if (!term.connected || !term.writable || term.orphaned) return skip('disconnected')

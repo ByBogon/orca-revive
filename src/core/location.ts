@@ -20,28 +20,51 @@ function samePath(a: string, b: string) {
   return isAbsolute(a) && isAbsolute(b) && resolve(a) === resolve(b)
 }
 
+export function normalizeBranch(branch: string | null | undefined): string | null {
+  if (branch == null) return null
+  return branch.replace(/^refs\/heads\//, '')
+}
+
+export function sameBranch(a: string | null | undefined, b: string | null | undefined): boolean {
+  return normalizeBranch(a) === normalizeBranch(b)
+}
+
+function sameWorkspaceId(savedId: string, live: LiveWorkspaceSummary): boolean {
+  return savedId === live.id || (live.rawId !== undefined && savedId === live.rawId)
+}
+
+function sameTerminalWorkspace(term: LiveTerminalRecord, live: LiveWorkspaceSummary): boolean {
+  return term.worktreeId === live.id ||
+    (live.rawId !== undefined && (term.worktreeId === live.rawId || term.rawWorktreeId === live.rawId))
+}
+
 export function checkLocation(
   saved: SavedWorkspaceRecord, live: LiveWorkspaceSummary | undefined, pane: SavedPaneRecord, directory: DirectoryState
 ): LocationState {
   if (!live || !saved.hostId || !live.hostId) return 'unknown'
   if (saved.hostId !== live.hostId) return 'host_changed'
   if (live.hostId !== 'local') return 'unknown'
-  if (saved.worktreeId !== live.id || pane.worktreeId !== live.id || !samePath(saved.worktreePath, live.path) ||
+  if (!sameWorkspaceId(saved.worktreeId, live) || !sameWorkspaceId(pane.worktreeId, live) || !samePath(saved.worktreePath, live.path) ||
       !samePath(pane.worktreePath, live.path)) return 'path_changed'
   if (directory !== 'present') return directory
   if ((!live.branch || !saved.branch) && live.kind !== 'folder') return 'unknown'
-  return live.branch === saved.branch ? 'same' : 'branch_changed'
+  return sameBranch(live.branch, saved.branch) ? 'same' : 'branch_changed'
 }
 
 export function locationProbe(runtime: RuntimeStateSnapshot) {
   const directories = new Map<string, DirectoryState>()
   const workspaces = new Map(runtime.workspaces.map(w => [w.id, w]))
+  const byRawId = new Map<string, LiveWorkspaceSummary | null>()
+  for (const w of runtime.workspaces) {
+    if (!w.rawId || w.rawId === w.id) continue
+    byRawId.set(w.rawId, byRawId.has(w.rawId) ? null : w)
+  }
   function directory(path: string) {
     if (!directories.has(path)) directories.set(path, (runtime.inspectDirectory ?? inspectDirectory)(path))
     return directories.get(path)!
   }
   return (saved: SavedWorkspaceRecord, pane: SavedPaneRecord, terminal?: LiveTerminalRecord | null) => {
-    const live = workspaces.get(saved.worktreeId)
+    const live = workspaces.get(saved.worktreeId) ?? byRawId.get(saved.worktreeId) ?? undefined
     let state = checkLocation(saved, live, pane, 'unknown')
     const location: RecoveryLocation | undefined = live?.hostId ? {
       hostId: live.hostId, path: live.path, branch: live.branch, bootId: runtime.daemonGenerationId ?? runtime.runtimeId
@@ -53,11 +76,11 @@ export function locationProbe(runtime: RuntimeStateSnapshot) {
       // The guest checks the actual cwd with a physical cd before running the program.
       if (!terminal || !isWslTerminal(terminal, pane.wsl) || !guestDirectory(pane.cwd)) state = 'unknown'
       else if (live.hostId !== saved.hostId) state = 'host_changed'
-      else if (terminal.worktreeId !== live.id || pane.worktreeId !== live.id ||
+      else if (!sameTerminalWorkspace(terminal, live) || !sameWorkspaceId(pane.worktreeId, live) ||
           [saved.worktreePath, pane.worktreePath, terminal.worktreePath].some(p => map(p) !== map(live.path))) state = 'path_changed'
       else if ((!live.branch || !saved.branch) && live.kind !== 'folder') state = 'unknown'
-      else state = live.branch === saved.branch ? 'same' : 'branch_changed'
-    } else if (terminal && (terminal.worktreeId !== live.id || !samePath(terminal.worktreePath, live.path))) state = 'path_changed'
+      else state = sameBranch(live.branch, saved.branch) ? 'same' : 'branch_changed'
+    } else if (terminal && (!sameTerminalWorkspace(terminal, live) || !samePath(terminal.worktreePath, live.path))) state = 'path_changed'
     else if (live.hostId === 'local' && saved.hostId === 'local' && state === 'unknown') {
       const root = directory(live.path)
       state = checkLocation(saved, live, pane, root === 'present' ? directory(pane.cwd || live.path) : root)
@@ -73,7 +96,7 @@ export function locationProbe(runtime: RuntimeStateSnapshot) {
 }
 
 export function sameLocation(a?: RecoveryLocation, b?: RecoveryLocation): boolean {
-  return Boolean(a && b && a.path === b.path && a.hostId === b.hostId && a.branch === b.branch && a.bootId === b.bootId)
+  return Boolean(a && b && a.path === b.path && a.hostId === b.hostId && sameBranch(a.branch, b.branch) && a.bootId === b.bootId)
 }
 
 /** Terminals can supply positive evidence for an older workspace row. Mixed hosts are ambiguous. */

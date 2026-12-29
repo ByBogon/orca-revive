@@ -10,7 +10,7 @@ import {
 import { assertCopyAllowed, captureFilter, visibleWslPane } from './exclusions'
 import { evaluatePolicy } from './readiness'
 import { isWslTerminal } from './wsl'
-import { inspectDirectory, locationProbe, sameLocation } from './location'
+import { inspectDirectory, locationProbe, sameBranch, sameLocation } from './location'
 import { destinationSupport } from './platform'
 import { indexActivity, pendingLaunch } from './activity'
 import { currentPaneHook, findLiveProcessForTerminal } from './capture'
@@ -175,13 +175,30 @@ export function previewRestore(params: {
   const selected = params.paneKeys && new Set(params.paneKeys)
   const { workspaces } = params.snapshot
   const filter = params.worktreeFilter === undefined ? null : selectWorkspace(
-    workspaces.map((w) => ({ id: w.worktreeId, path: w.worktreePath, name: w.name, branch: w.branch })),
+    workspaces.map((w) => ({
+      id: w.worktreeId,
+      ...(w.rawWorktreeId ? { rawId: w.rawWorktreeId } : {}),
+      path: w.worktreePath,
+      name: w.name,
+      branch: w.branch
+    })),
     params.worktreeFilter
   )
   if (params.worktreeFilter !== undefined && !filter) throw new Error(`Workspace not found: ${params.worktreeFilter}`)
   const capture = captureFilter(params.config.exclude_roots)
   const probe = locationProbe(params.runtime)
-  const destinations = new Map(params.runtime.workspaces.map(w => [w.id, w]))
+  const destinations = new Map<string, (typeof params.runtime.workspaces)[number]>()
+  const rawDestSeen = new Set<string>()
+  for (const w of params.runtime.workspaces) {
+    destinations.set(w.id, w)
+    if (w.rawId && w.rawId !== w.id) {
+      if (rawDestSeen.has(w.rawId)) destinations.delete(w.rawId)
+      else {
+        rawDestSeen.add(w.rawId)
+        if (!destinations.has(w.rawId)) destinations.set(w.rawId, w)
+      }
+    }
+  }
   const panes = workspaces.flatMap((ws) => ws.panes)
   const matches = mode === 'recreate' ? null : matchTerminals(panes, params.runtime.terminals,
     process.platform === 'win32' ? 'tab-leaf' : 'standard')
@@ -456,6 +473,9 @@ export async function runRestore(params: {
       }
       let handle = row.targetHandle
       let status: JournalTargetOutcome['status'] = 'sent'
+      const targetWorkspaceId =
+        runtime.workspaces.find((w) => w.id === row.worktreeId || (w.rawId !== undefined && w.rawId === row.worktreeId))?.id ??
+        row.worktreeId
       if (handle) {
         // Leading space keeps relaunches out of history on shells with ignorespace enabled.
         await params.executor.sendText(handle, ` ${command}`, true)
@@ -466,7 +486,7 @@ export async function runRestore(params: {
           !params.config.agent_extra_args[paneInfo.agent.agent]?.length &&
           canUseOrcaAgentResume(paneInfo.agent.agent) && params.executor.resumeAgent) {
         const res = await params.executor.resumeAgent({
-          workspaceId: row.worktreeId,
+          workspaceId: targetWorkspaceId,
           agent: orcaResumeAgentId(paneInfo.agent.agent),
           sessionId: paneInfo.agent.sessionId
         })
@@ -474,7 +494,7 @@ export async function runRestore(params: {
         status = res.started ? 'created' : 'skipped'
       } else {
         const created = await params.executor.createTerminal({
-          workspaceId: row.worktreeId,
+          workspaceId: targetWorkspaceId,
           ...(row.tabTitle !== undefined ? { title: row.tabTitle } : {}),
           command
         })
@@ -646,14 +666,16 @@ type CopySource = { workspace: SavedWorkspaceRecord; space?: NamedSpace; only?: 
 function destination(params: CopyOptions, source: CopySource) {
   const { targetWorktreeId, newWorktreeName, runtime } = params
   if (targetWorktreeId && newWorktreeName) throw new Error('Choose either an existing worktree or a new one.')
-  const target = runtime.workspaces.find((w) => w.id === targetWorktreeId)
+  const target = runtime.workspaces.find((w) => w.id === targetWorktreeId || (w.rawId !== undefined && w.rawId === targetWorktreeId))
   if (targetWorktreeId && !target) throw new Error(`Target workspace not found: ${targetWorktreeId}`)
-  if (!source.space && target?.id === source.workspace.worktreeId) {
+  if (!source.space && (target?.id === source.workspace.worktreeId ||
+      (target?.rawId !== undefined && target.rawId === source.workspace.worktreeId))) {
     throw new Error('Choose a clone destination different from the source.')
   }
   if (!target) {
     if (!newWorktreeName?.trim()) throw new Error('Specify a target workspace or --new-worktree name.')
-    const projectId = source.workspace.projectId ?? runtime.workspaces.find((w) => w.id === source.workspace.worktreeId)?.projectId
+    const projectId = source.workspace.projectId ?? runtime.workspaces.find((w) =>
+      w.id === source.workspace.worktreeId || (w.rawId !== undefined && w.rawId === source.workspace.worktreeId))?.projectId
     if (!projectId) throw new Error('Source has no projectId. Choose an existing worktree.')
   }
   return target
@@ -678,7 +700,7 @@ function commandForCopy(
 function copyLaunches(ws: SavedWorkspaceRecord, params: CopyOptions, targetPath: string, targetId?: string) {
   const scheduled = new Set<string>()
   const { runtime, config } = params
-  const target = runtime.workspaces.find(w => w.id === targetId)
+  const target = runtime.workspaces.find(w => w.id === targetId || (w.rawId !== undefined && w.rawId === targetId))
   const support = destinationSupport(ws.hostId, target?.hostId)
   const inspect = runtime.inspectDirectory ?? inspectDirectory
   const capture = captureFilter(config.exclude_roots)
@@ -768,10 +790,12 @@ function planCopy(params: CopyOptions, source: CopySource) {
     row.action = 'skip'
     row.reason = space ? 'space has no panes' : 'source workspace has no terminals'
   } else if (!space) {
+    const existingTarget = entry && params.runtime.workspaces.find((w) =>
+      w.id === entry.targetWorktreeId || (w.rawId !== undefined && w.rawId === entry.targetWorktreeId))
     if (entry && entry.fingerprint === fingerprint &&
         (!entry.layoutFingerprint || entry.layoutFingerprint === layoutFingerprint) &&
-        params.runtime.workspaces.some((w) => w.id === entry.targetWorktreeId)) {
-      target = params.runtime.workspaces.find((w) => w.id === entry.targetWorktreeId)
+        existingTarget) {
+      target = existingTarget
       row.action = 'unchanged'
       row.existingTargetId = entry.targetWorktreeId
       row.reason = `already copied to ${entry.targetName}`
@@ -867,12 +891,12 @@ async function copyTerminals(
     let command = plan.command
     if (command && executor.readRuntimeState) {
       const fresh = await executor.readRuntimeState()
-      const destination = fresh.workspaces.find(w => w.id === workspaceId)
-      const confirmed = params.runtime.workspaces.find(w => w.id === workspaceId)
+      const destination = fresh.workspaces.find(w => w.id === workspaceId || (w.rawId !== undefined && w.rawId === workspaceId))
+      const confirmed = params.runtime.workspaces.find(w => w.id === workspaceId || (w.rawId !== undefined && w.rawId === workspaceId))
       if (!destination || destination.hostId !== 'local' ||
           (fresh.daemonGenerationId ?? fresh.runtimeId) !== (params.runtime.daemonGenerationId ?? params.runtime.runtimeId) ||
           (confirmed && (destination.hostId !== confirmed.hostId || destination.path !== confirmed.path ||
-            destination.branch !== confirmed.branch))) {
+            !sameBranch(destination.branch, confirmed.branch)))) {
         throw new Error('Copy destination changed. Review the plan again.')
       }
       const current = copyLaunches(ws, { ...params, runtime: fresh }, destination.path, workspaceId).get(pane.handle)
@@ -945,8 +969,10 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
 
   const { workspace: ws, space } = source
   const { paths, runtime, executor, newWorktreeName } = params
-  const target = runtime.workspaces.find((w) => w.id === plan.targetWorktreeId)
-  const projectId = ws.projectId ?? runtime.workspaces.find((w) => w.id === ws.worktreeId)?.projectId
+  const target = runtime.workspaces.find((w) =>
+    w.id === plan.targetWorktreeId || (w.rawId !== undefined && w.rawId === plan.targetWorktreeId))
+  const projectId = ws.projectId ?? runtime.workspaces.find((w) =>
+    w.id === ws.worktreeId || (w.rawId !== undefined && w.rawId === ws.worktreeId))?.projectId
 
   const bootId = runtime.daemonGenerationId ?? runtime.runtimeId
   const targetKey = space ? `space:${space.slug}` : `clone:${ws.worktreeId}`
@@ -976,12 +1002,13 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
     let execution = params
     if (!target && executor.readRuntimeState) {
       const fresh = await executor.readRuntimeState()
-      const created = fresh.workspaces.find(w => w.id === targetId)
+      const created = fresh.workspaces.find(w => w.id === targetId || (w.rawId !== undefined && w.rawId === targetId))
       if (!created || created.hostId !== 'local' || (targetPath && created.path !== targetPath) ||
           (fresh.daemonGenerationId ?? fresh.runtimeId) !== bootId) {
         throw new Error('Cannot verify new worktree. Review its location before copying.')
       }
       execution = { ...params, runtime: fresh }
+      targetId = created.id
       targetPath = created.path
     }
     const launches = copyLaunches(ws, execution, targetPath, targetId)

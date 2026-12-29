@@ -180,7 +180,60 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
         metaObj?.runtimeId ??
         'unknown'
 
-      const { terminals, visualLayouts } = termData
+      const rawToCanonical = new Map<string, string>()
+      const parsedWorktrees: Array<{
+        rawId: string
+        id: string
+        path: string
+        name: string
+        branch: string | null
+        projectId: string | null
+        project: string | null
+        kind: 'worktree' | 'folder'
+        hostId: string | null
+      }> = []
+      const seenCanonicalIds = new Set<string>()
+      const worktreesList = worktreeRaw.worktrees
+      for (const wt of worktreesList as Array<Record<string, unknown>>) {
+        const rawId = String(wt.id ?? wt.worktreeId ?? '')
+        const identityObj = wt.identity && typeof wt.identity === 'object' ? wt.identity as Record<string, unknown> : null
+        const identityKey = typeof identityObj?.key === 'string' && identityObj.key.trim() ? identityObj.key.trim() : null
+        const id = identityKey ? `identity:${identityKey}` : rawId
+        if (!rawId || !id || rawToCanonical.has(rawId) || seenCanonicalIds.has(id)) {
+          throw new Error('Orca returned an incomplete workspace list.')
+        }
+        rawToCanonical.set(rawId, id)
+        seenCanonicalIds.add(id)
+        const path = String(wt.path ?? wt.worktreePath ?? '')
+        parsedWorktrees.push({
+          rawId,
+          id,
+          path,
+          name: String(wt.displayName ?? wt.name ?? (path ? basename(path) : id)),
+          branch: typeof wt.branch === 'string' ? wt.branch : null,
+          projectId: typeof wt.repoId === 'string'
+            ? wt.repoId
+            : typeof wt.projectId === 'string'
+              ? wt.projectId.replace(/^repo:/, '')
+              : null,
+          project: typeof wt.repo === 'string' ? wt.repo : typeof wt.project === 'string' ? wt.project : null,
+          kind: wt.kind === 'folder' ? 'folder' : 'worktree',
+          hostId: typeof wt.hostId === 'string' ? wt.hostId : null
+        })
+      }
+
+      const terminals: LiveTerminalRecord[] = termData.terminals.map((t) => {
+        const canonicalWsId = rawToCanonical.get(t.worktreeId) ?? t.worktreeId
+        return {
+          ...t,
+          worktreeId: canonicalWsId,
+          ...(canonicalWsId !== t.worktreeId && t.worktreeId ? { rawWorktreeId: t.worktreeId } : {})
+        }
+      })
+      const visualLayouts = termData.visualLayouts.map((l) => ({
+        ...l,
+        worktreeId: rawToCanonical.get(l.worktreeId) ?? l.worktreeId
+      }))
 
       const termsByWs = new Map<string, LiveTerminalRecord[]>()
       for (const term of terminals) {
@@ -189,21 +242,18 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
       }
 
       const wsMap = new Map<string, LiveWorkspaceSummary>()
-      const worktreesList = worktreeRaw.worktrees
-      for (const wt of worktreesList as Array<Record<string, unknown>>) {
-        const id = String(wt.id ?? wt.worktreeId ?? '')
-        if (!id || wsMap.has(id)) throw new Error('Orca returned an incomplete workspace list.')
-        const path = String(wt.path ?? wt.worktreePath ?? '')
-        wsMap.set(id, {
-          id,
-          name: String(wt.displayName ?? wt.name ?? (path ? basename(path) : id)),
-          path,
-          branch: typeof wt.branch === 'string' ? wt.branch : null,
-          projectId: typeof wt.repoId === 'string' ? wt.repoId : typeof wt.projectId === 'string' ? wt.projectId : null,
-          project: typeof wt.repo === 'string' ? wt.repo : typeof wt.project === 'string' ? wt.project : null,
-          kind: wt.kind === 'folder' ? 'folder' : 'worktree',
-          hostId: observedHost(typeof wt.hostId === 'string' ? wt.hostId : null, termsByWs.get(id) ?? []),
-          terminalCount: termsByWs.get(id)?.length ?? 0
+      for (const wt of parsedWorktrees) {
+        wsMap.set(wt.id, {
+          id: wt.id,
+          ...(wt.id !== wt.rawId ? { rawId: wt.rawId } : {}),
+          name: wt.name,
+          path: wt.path,
+          branch: wt.branch,
+          projectId: wt.projectId,
+          project: wt.project,
+          kind: wt.kind,
+          hostId: observedHost(wt.hostId, termsByWs.get(wt.id) ?? []),
+          terminalCount: termsByWs.get(wt.id)?.length ?? 0
         })
       }
 
@@ -247,9 +297,10 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
           if (sessionId && item.state !== 'done') detachedAgents.push({ agent, sessionId })
           continue
         }
+        const rawAgentWsId = typeof item.worktreeId === 'string' ? item.worktreeId : null
         observedAgents.push({
           terminalId,
-          workspaceId: typeof item.worktreeId === 'string' ? item.worktreeId : null,
+          workspaceId: rawAgentWsId ? (rawToCanonical.get(rawAgentWsId) ?? rawAgentWsId) : null,
           agent,
           sessionId,
           title: typeof item.title === 'string' ? item.title : null,
@@ -283,7 +334,11 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
     },
 
     async createTerminal(params: { workspaceId: string; title?: string; command?: string }): Promise<{ terminalId: string }> {
-      const args = ['terminal', 'create', '--worktree', `id:${params.workspaceId}`, '--keep-open']
+      const selector =
+        params.workspaceId.startsWith('identity:') || params.workspaceId.startsWith('folder:')
+          ? params.workspaceId
+          : `id:${params.workspaceId}`
+      const args = ['terminal', 'create', '--worktree', selector, '--keep-open']
       if (params.title) args.push('--title', params.title)
       if (params.command) args.push('--command', params.command)
       const res = await runOrcaJson(orcaBin, args)
@@ -325,13 +380,19 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
       baseBranch?: string
       open?: boolean
     }): Promise<{ workspaceId: string; workspacePath?: string }> {
-      const args = ['worktree', 'create', '--repo', `id:${params.projectId}`, '--no-parent']
+      const repoId = params.projectId.replace(/^repo:/, '')
+      const args = ['worktree', 'create', '--repo', `id:${repoId}`, '--no-parent']
       if (params.name) args.push('--name', params.name)
       if (params.baseBranch) args.push('--base-branch', params.baseBranch)
       if (params.open) args.push('--activate')
       const res = await runOrcaJson(orcaBin, args)
-      const worktree = res.worktree as { id?: string; path?: string } | undefined
-      const id = worktree?.id ?? (typeof res.worktreeId === 'string' ? res.worktreeId : '')
+      const worktree = res.worktree as { id?: string; path?: string; identity?: { key?: string } } | undefined
+      const identityKey = typeof worktree?.identity?.key === 'string' && worktree.identity.key.trim()
+        ? worktree.identity.key.trim()
+        : null
+      const id = identityKey
+        ? `identity:${identityKey}`
+        : (worktree?.id ?? (typeof res.worktreeId === 'string' ? res.worktreeId : ''))
       if (!id) {
         throw new Error('orca worktree create did not return a worktree id')
       }
@@ -914,8 +975,24 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
     markBootPaneClaimed(params.paths, params.runtimeId, params.handle, decision, params.ptyId, launchKey, latest?.id, savedKey)
   if (!latest) return null
   const allPanes = latest.workspaces.flatMap((ws) => ws.panes)
+  const allowedWsIds = new Set<string>()
+  if (params.worktreeId) {
+    allowedWsIds.add(params.worktreeId)
+    for (const ws of params.runtime?.workspaces ?? []) {
+      if (ws.id === params.worktreeId || ws.rawId === params.worktreeId) {
+        allowedWsIds.add(ws.id)
+        if (ws.rawId) allowedWsIds.add(ws.rawId)
+      }
+    }
+    for (const ws of latest.workspaces) {
+      if (ws.worktreeId === params.worktreeId || ws.rawWorktreeId === params.worktreeId) {
+        allowedWsIds.add(ws.worktreeId)
+        if (ws.rawWorktreeId) allowedWsIds.add(ws.rawWorktreeId)
+      }
+    }
+  }
   const panes = allPanes
-    .filter((pane) => !params.worktreeId || pane.worktreeId === params.worktreeId)
+    .filter((pane) => !params.worktreeId || allowedWsIds.has(pane.worktreeId))
     .filter((pane) => !params.ptyId || !pane.ptyId || params.ptyId === pane.ptyId)
   const byPty = params.ptyId ? panes.filter((pane) => pane.ptyId === params.ptyId) : []
   const byHandle = panes.filter((pane) => pane.handle === params.handle)
@@ -929,7 +1006,9 @@ function claimHookRelaunch(params: HookRehydrateParams): string | null {
   const runtime = params.runtime
   if (!saved || !runtime || capturePolicy(saved.worktreePath, matched.cwd, params.config.exclude_roots) !== 'allow' ||
       capturePolicy(saved.worktreePath, params.cwd, params.config.exclude_roots) !== 'allow') return null
-  const current = runtime.terminals.filter(t => t.handle === params.handle && t.worktreeId === saved.worktreeId)
+  const current = runtime.terminals.filter(t => t.handle === params.handle &&
+    [t.worktreeId, t.rawWorktreeId].some(id => id !== undefined &&
+      (id === saved.worktreeId || (saved.rawWorktreeId !== undefined && id === saved.rawWorktreeId))))
   if (current.length !== 1 || (runtime.daemonGenerationId && runtime.daemonGenerationId !== params.runtimeId)) return null
   const terminal = current[0]
   const identities = new Set([matched.ptyId, params.ptyId, terminal.ptyId].filter(Boolean))

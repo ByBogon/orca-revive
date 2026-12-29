@@ -1,3 +1,4 @@
+import { sameBranch } from './location'
 import { matchTerminals } from './matching'
 import { inspectLatestSnapshot, inspectProtection, listSnapshots, localSnapshotId, retainedSnapshot } from './storage'
 import type { RevivePaths } from './paths'
@@ -71,7 +72,7 @@ export function compareSnapshots(before: ReviveSnapshot, after: ReviveSnapshot):
     const fields: string[] = []
     if (a && b) {
       if (a.name !== b.name) fields.push('name')
-      if (a.branch !== b.branch) fields.push('branch')
+      if (!sameBranch(a.branch, b.branch)) fields.push('branch')
       if (a.worktreePath !== b.worktreePath) fields.push('path')
       if (layoutOf(a, labels) !== layoutOf(b, labels)) fields.push('layout')
       if (!fields.length) continue

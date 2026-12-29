@@ -296,11 +296,32 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
       }))
       if (termList.truncated) {
         // The host limits lists to 50. Use CLI metadata only if it covers the entire visible subset.
-        const all = cliLayouts?.terminals.filter((term) => term.worktreeId === ws.id) ?? []
+        const visibleIds = new Set(wsTerminals.map((t) => t.handle))
+        const corroboratedRawIds = new Set(
+          (cliLayouts?.terminals ?? [])
+            .filter((t) =>
+              visibleIds.has(t.handle) &&
+              Boolean(ws.path && t.worktreePath === ws.path) &&
+              (!ws.hostId || !t.executionHostId || t.executionHostId === ws.hostId)
+            )
+            .map((t) => t.worktreeId)
+            .filter(Boolean)
+        )
+        const all = (cliLayouts?.terminals ?? []).filter(
+          (term) => term.worktreeId === ws.id || (ws.id.startsWith('identity:') && corroboratedRawIds.has(term.worktreeId))
+        )
         if (all.length <= wsTerminals.length || !wsTerminals.every((t) => all.some((item) => item.handle === t.handle))) {
           throw new Error(`Incomplete terminal list for ${ws.name}.`)
         }
-        wsTerminals.push(...all.filter((term) => !wsTerminals.some((t) => t.handle === term.handle)))
+        wsTerminals.push(
+          ...all
+            .filter((term) => !wsTerminals.some((t) => t.handle === term.handle))
+            .map((term) => ({
+              ...term,
+              worktreeId: ws.id,
+              ...(term.worktreeId && term.worktreeId !== ws.id ? { rawWorktreeId: term.worktreeId } : {})
+            }))
+        )
       }
       const wsAgents = (agentRes?.agents ?? []).map((agent) => ({ wsId: ws.id, agent }))
       return { wsTerminals, wsAgents }
@@ -360,12 +381,23 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
   const enrichedTerminals: LiveTerminalRecord[] = terminals.map((term) => {
     const cli = cliTermByHandle.get(term.handle)
     if (!cli) return term
-    const raw = cli.worktreeId && cli.worktreeId !== term.worktreeId
-    if (raw && !(process.platform === 'win32' && term.worktreeId.startsWith('identity:') &&
-        term.executionHostId && cli.executionHostId === term.executionHostId &&
-        term.worktreePath && cli.worktreePath === term.worktreePath)) return term
-    if (process.platform === 'win32' && (cli.executionHostId !== term.executionHostId ||
-        cli.worktreePath !== term.worktreePath || !cli.worktreeId)) return term
+    const raw = Boolean(cli.worktreeId && cli.worktreeId !== term.worktreeId)
+    if (
+      raw &&
+      !(
+        term.worktreeId.startsWith('identity:') &&
+        (!term.executionHostId || !cli.executionHostId || cli.executionHostId === term.executionHostId) &&
+        Boolean(term.worktreePath && cli.worktreePath === term.worktreePath)
+      )
+    ) {
+      return term
+    }
+    if (
+      process.platform === 'win32' &&
+      (cli.executionHostId !== term.executionHostId || cli.worktreePath !== term.worktreePath || !cli.worktreeId)
+    ) {
+      return term
+    }
     return {
       ...term,
       ...(raw ? { rawWorktreeId: cli.worktreeId } : {}),
@@ -382,10 +414,52 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     }
   })
 
-  const hostWorkspaceIds = new Set(workspaces.map((w) => w.id))
-  const visualLayouts = (cliLayouts?.visualLayouts ?? []).filter((l) =>
-    hostWorkspaceIds.has(l.worktreeId)
-  )
+  const rawToHostWs = new Map<string, string | null>()
+  const hostToRawWs = new Map<string, string | null>()
+  const linkWsPair = (rawId: string, hostId: string) => {
+    if (!rawId || !hostId || rawId === hostId) return
+    rawToHostWs.set(rawId, rawToHostWs.has(rawId) && rawToHostWs.get(rawId) !== hostId ? null : hostId)
+    hostToRawWs.set(hostId, hostToRawWs.has(hostId) && hostToRawWs.get(hostId) !== rawId ? null : rawId)
+  }
+  for (const t of enrichedTerminals) {
+    if (t.rawWorktreeId) linkWsPair(t.rawWorktreeId, t.worktreeId)
+  }
+  const candidateCounts = new Map<string, number>()
+  const candidateByHost = new Map<string, string>()
+  for (const ws of workspaces) {
+    if (!ws.id.startsWith('identity:') || hostToRawWs.has(ws.id) || !ws.projectId || !ws.path) continue
+    const candidate = `${ws.projectId.replace(/^repo:/, '')}::${ws.path}`
+    candidateByHost.set(ws.id, candidate)
+    candidateCounts.set(candidate, (candidateCounts.get(candidate) ?? 0) + 1)
+  }
+  for (const [hostId, candidate] of candidateByHost) {
+    if (candidateCounts.get(candidate) === 1 && !rawToHostWs.has(candidate)) {
+      linkWsPair(candidate, hostId)
+    }
+  }
+  const enrichedWorkspaces: LiveWorkspaceSummary[] = workspaces.map((ws) => {
+    const rawId = hostToRawWs.get(ws.id)
+    return rawId && rawId !== ws.id ? { ...ws, rawId } : ws
+  })
+
+  const hostWorkspaceIds = new Set(enrichedWorkspaces.map((w) => w.id))
+  const visualLayouts = (cliLayouts?.visualLayouts ?? []).flatMap((l) => {
+    let resolvedWsId: string | undefined
+    if (hostWorkspaceIds.has(l.worktreeId)) {
+      resolvedWsId = l.worktreeId
+    } else {
+      const mapped = rawToHostWs.get(l.worktreeId)
+      if (typeof mapped === 'string' && hostWorkspaceIds.has(mapped)) {
+        resolvedWsId = mapped
+      } else if (l.worktreePath) {
+        const byPath = enrichedWorkspaces.filter(
+          (w) => w.id.startsWith('identity:') && w.hostId === 'local' && w.path === l.worktreePath
+        )
+        if (byPath.length === 1) resolvedWsId = byPath[0].id
+      }
+    }
+    return resolvedWsId ? [{ ...l, worktreeId: resolvedWsId }] : []
+  })
 
   const file = inspectConfigFile(resolvePaths().configFile)
   const roots = file.config.exclude_roots
@@ -393,7 +467,7 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     runtimeId: 'orca-worker', agentListIncomplete, detachedAgents,
     daemonGenerationId: resolveDaemonGenerationId({ fallbackRuntimeId: 'orca-worker' }),
     liveProcesses: file.error ? [] : inspectLiveOrcaProcesses(undefined, roots),
-    workspaces, terminals: enrichedTerminals, visualLayouts,
+    workspaces: enrichedWorkspaces, terminals: enrichedTerminals, visualLayouts,
     observedAgents: [...observedMap.values()], historySessions
   }
   if (!fixture && !observeOnly && !file.error && (observedMap.size || observedAgents.length)) {

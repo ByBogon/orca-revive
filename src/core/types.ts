@@ -119,6 +119,7 @@ export type VisualLayoutTab = {
 
 export type SavedWorkspaceRecord = {
   worktreeId: string
+  rawWorktreeId?: string
   worktreePath: string
   name: string
   projectId?: string | null
@@ -427,6 +428,7 @@ export type ReviveConfigSummary = {
 
 export type LiveWorkspaceSummary = {
   id: string
+  rawId?: string
   name: string
   path: string
   branch: string | null

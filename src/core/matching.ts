@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from 'node:path'
 import { agentBootClaim, splitCommandLine } from './agents'
 import type { LiveTerminalRecord, LiveWorkspaceSummary, SavedPaneRecord } from './types'
 
-type Workspace = Pick<LiveWorkspaceSummary, 'id' | 'name' | 'branch' | 'path'>
+type Workspace = Pick<LiveWorkspaceSummary, 'id' | 'rawId' | 'name' | 'branch' | 'path'>
 
 export function selectWorkspace<T extends Workspace>(workspaces: T[], selector: string): T | null {
   const prefix = /^(id|name|branch|path):/.exec(selector)
@@ -11,12 +11,15 @@ export function selectWorkspace<T extends Workspace>(workspaces: T[], selector: 
   const value = selector.slice(prefix?.[0].length ?? 0)
   if (!value.trim()) throw new Error('Workspace selector cannot be empty.')
   if (!field) {
-    const exact = workspaces.find((w) => w.id === value)
-    if (exact) return exact
+    const exact = workspaces.filter((w) => w.id === value || (w.rawId !== undefined && w.rawId === value))
+    if (exact.length === 1) return exact[0]
+    if (exact.length > 1) {
+      throw new Error(`Ambiguous workspace "${selector}". Choose one of ${exact.map((w) => 'id:' + w.id).join(', ')}.`)
+    }
   }
   const branch = value.replace(/^refs\/heads\//, '')
   const matches = workspaces.filter((w) =>
-    (field === 'id' && w.id === value) ||
+    (field === 'id' && (w.id === value || (w.rawId !== undefined && w.rawId === value))) ||
     ((!field || field === 'name') && w.name === value) ||
     ((!field || field === 'path') && w.path === value) ||
     ((!field || field === 'branch') && w.branch?.replace(/^refs\/heads\//, '') === branch)
@@ -27,7 +30,7 @@ export function selectWorkspace<T extends Workspace>(workspaces: T[], selector: 
   return matches[0] ?? null
 }
 
-type TerminalIdentity = Pick<LiveTerminalRecord, 'worktreeId' | 'handle' | 'ptyId' | 'tabId' | 'leafId'>
+type TerminalIdentity = Pick<LiveTerminalRecord, 'worktreeId' | 'rawWorktreeId' | 'handle' | 'ptyId' | 'tabId' | 'leafId'>
 type Match<T> = { terminal?: T; blocked?: string }
 
 // A filtered preview must never let a weak match steal another saved pane's terminal.
@@ -47,10 +50,15 @@ export function matchTerminals<T extends TerminalIdentity>(
     ]
   }
   for (const term of terminals) {
-    for (const key of identities(term)) {
-      if (!key) continue
-      if (!byIdentity.has(key)) byIdentity.set(key, [])
-      byIdentity.get(key)!.push(term)
+    const wsIds = term.rawWorktreeId && term.rawWorktreeId !== term.worktreeId
+      ? [term.worktreeId, term.rawWorktreeId]
+      : [term.worktreeId]
+    for (const wsId of wsIds) {
+      for (const key of identities(wsId === term.worktreeId ? term : { ...term, worktreeId: wsId })) {
+        if (!key) continue
+        if (!byIdentity.has(key)) byIdentity.set(key, [])
+        byIdentity.get(key)!.push(term)
+      }
     }
   }
   const matches = new Map<SavedPaneRecord, Match<T>>()

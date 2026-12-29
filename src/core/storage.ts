@@ -218,7 +218,9 @@ function validLayout(node: VisualLayoutNode): boolean {
 }
 
 function validWorkspace(ws: SavedWorkspaceRecord): boolean {
-  if (!ws || typeof ws.worktreeId !== 'string' || !ws.worktreeId || typeof ws.worktreePath !== 'string' ||
+  if (!ws || typeof ws.worktreeId !== 'string' || !ws.worktreeId ||
+      (ws.rawWorktreeId != null && typeof ws.rawWorktreeId !== 'string') ||
+      typeof ws.worktreePath !== 'string' ||
       typeof ws.name !== 'string' || (ws.branch != null && typeof ws.branch !== 'string') ||
       (ws.layout != null && !validLayout(ws.layout)) || !Array.isArray(ws.panes)) return false
   const handles = new Set<string>()
