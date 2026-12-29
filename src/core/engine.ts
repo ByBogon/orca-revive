@@ -83,7 +83,7 @@ const execFileAsync = promisify(execFile)
 
 export type OrcaCliClient = RestoreExecutor & {
   splitTerminal: NonNullable<RestoreExecutor['splitTerminal']>
-  readTerminalLayouts(): Promise<{
+  readTerminalLayouts(timeoutMs?: number): Promise<{
     terminals: LiveTerminalRecord[]
     visualLayouts: RuntimeStateSnapshot['visualLayouts']
   }>
@@ -115,11 +115,11 @@ export function createOrcaCliClient(explicitOrcaBin?: string, roots: readonly st
     throw new Error('Could not find the `orca` CLI executable. Set --orca-bin or ORCA_BIN.')
   }
 
-  const readTerminalLayouts = async (): Promise<{
+  const readTerminalLayouts = async (timeoutMs = 15_000): Promise<{
     terminals: LiveTerminalRecord[]
     visualLayouts: RuntimeStateSnapshot['visualLayouts']
   }> => {
-    const termRaw = await runOrcaJson(orcaBin, ['terminal', 'list', '--include-visual-layouts'])
+    const termRaw = await runOrcaJson(orcaBin, ['terminal', 'list', '--include-visual-layouts'], timeoutMs)
     if (termRaw.truncated || !Array.isArray(termRaw.terminals)) throw new Error('Orca returned an incomplete terminal list.')
     const terminalsRaw = termRaw.terminals
     const terminals: LiveTerminalRecord[] = terminalsRaw.map((t: Record<string, unknown>) => ({

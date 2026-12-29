@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Sanitize worker panel responses, pushed `revive.changed` payloads, and `observed_sessions` storage writes to strict JSON (omitting `undefined` object properties preserved across V8 structured-clone IPC) and omit unset optional fields in core snapshot/preview/restore/copy/journal records, fixing `revive.status answered with a non-JSON value`.
+- Bound cold-boot host and CLI metadata probes during worker activation (`startupTimeouts`) so slow Orca startups do not exceed the 10-second worker readiness timeout.
+
 ## [0.6.0] - 2026-12-29
 
 ### Upgrade note

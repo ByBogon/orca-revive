@@ -231,7 +231,7 @@ function waitingForReview(draft: StageDraft, status: ReviveStatusResult) {
 
 function confirmTargets(rows: Pane[]) {
   return rows.map(({ key, command, targetHandle, targetPtyId, requiresSelection, location }) => ({
-    key, command, ...(location ? { location } : {}), ...(requiresSelection ? { requiresSelection } : {}),
+    key, ...(command !== undefined ? { command } : {}), ...(location ? { location } : {}), ...(requiresSelection ? { requiresSelection } : {}),
     ...(targetHandle ? { targetHandle } : {}), ...(targetPtyId ? { targetPtyId } : {})
   }))
 }

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import type { HostParams, HostResult } from 'orca/host'
-import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import type { HostParams, HostResult, PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca/host'
+import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
+import { sanitizeJsonValue } from './core/json'
 import { buildSupportSummary, runDiagnostics, shareDiagnostics } from './core/doctor'
 import { compareRetained, compareSnapshots } from './core/compare'
 import { captureRuntime, inspectLiveOrcaProcesses } from './core/capture'
@@ -76,6 +77,38 @@ type CheckFixture = {
 
 let activeDisposables: Disposable[] = []
 let activeFixtureState: CheckFixture | null = null
+
+export const startupTimeouts = {
+  runtimeMs: 4_500,
+  statusMs: 2_000,
+  focusMs: 1_500,
+  historyMs: 4_000,
+  cliLayoutMs: 5_000
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms)
+  })
+  return Promise.race([
+    promise.catch(() => fallback),
+    timeout
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
+function handlePanelRequest<K extends keyof PluginRequests>(
+  orca: OrcaWorkerApi,
+  name: K,
+  handler: (
+    input: PluginRequestInput<K>,
+    context: PanelRequestContext
+  ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
+): Disposable {
+  return orca.panels.handle(name, async (input, context) => sanitizeJsonValue(await handler(input, context)))
+}
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -171,10 +204,16 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
   })
   const mapObj: Record<string, JsonValue> = {}
   for (const item of pruned) {
-    mapObj[item.terminalId] = item as unknown as JsonValue
+    mapObj[item.terminalId] = {
+      ...item,
+      agent: item.agent ?? null,
+      sessionId: item.sessionId ?? null,
+      title: item.title ?? null,
+      state: item.state ?? null
+    } as unknown as JsonValue
   }
   try {
-    await orca.storage.set(OBSERVED_KEY, mapObj)
+    await orca.storage.set(OBSERVED_KEY, sanitizeJsonValue(mapObj))
   } catch {
     // Ignore if storage:own is not granted in a test override.
   }
@@ -196,7 +235,7 @@ async function recordObservedSession(orca: OrcaWorkerApi, entry: ObservedAgentSe
 async function resolveFocusedWorkspaceId(orca: OrcaWorkerApi): Promise<string | null> {
   if (!orca.host.has('workspace.readContext')) return null
   try {
-    const ctx = await orca.host.call('workspace.readContext')
+    const ctx = await withTimeout(orca.host.call('workspace.readContext'), startupTimeouts.focusMs, null)
     return ctx?.workspaceId ?? null
   } catch {
     return null
@@ -209,10 +248,14 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     orca.host.call('workspace.list', { includeStatus: true }),
     observeOnly ? Promise.resolve([]) : readObservedFromStorage(orca),
     orca.host.has('agent.listSessions')
-      ? orca.host.call('agent.listSessions', { limit: 100 }).catch(() => ({ sessions: [] }))
+      ? withTimeout(
+          orca.host.call('agent.listSessions', { limit: 100 }).catch(() => ({ sessions: [] })),
+          startupTimeouts.historyMs,
+          { sessions: [] }
+        )
       : Promise.resolve({ sessions: [] }),
     !fixture
-      ? Promise.resolve().then(() => createOrcaCliClient().readTerminalLayouts()).catch(() => null)
+      ? Promise.resolve().then(() => createOrcaCliClient().readTerminalLayouts(startupTimeouts.cliLayoutMs)).catch(() => null)
       : Promise.resolve(null)
   ])
 
@@ -221,8 +264,8 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     id: ws.id,
     name: ws.name,
     path: ws.path,
-    branch: ws.branch,
-    hostId: ws.hostId,
+    branch: ws.branch ?? null,
+    hostId: ws.hostId ?? null,
     projectId: ws.projectId ?? null,
     project: ws.project ?? null,
     kind: ws.kind,
@@ -276,10 +319,10 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     observedMap.set(agent.terminalId, {
       terminalId: agent.terminalId,
       workspaceId,
-      agent: agent.agent,
+      agent: agent.agent ?? null,
       sessionId: agent.sessionId ?? null,
-      title: agent.title,
-      state: agent.state,
+      title: agent.title ?? null,
+      state: agent.state ?? null,
       updatedAt: agent.stateStartedAt
     })
   }
@@ -365,10 +408,16 @@ async function readRuntimeFromHost(orca: OrcaWorkerApi, observeOnly = false): Pr
     if (roots.length && !pruned.length) return runtime
     const mapObj: Record<string, JsonValue> = {}
     for (const item of pruned) {
-      mapObj[item.terminalId] = item as unknown as JsonValue
+      mapObj[item.terminalId] = {
+        ...item,
+        agent: item.agent ?? null,
+        sessionId: item.sessionId ?? null,
+        title: item.title ?? null,
+        state: item.state ?? null
+      } as unknown as JsonValue
     }
     try {
-      await orca.storage.set(OBSERVED_KEY, mapObj)
+      await orca.storage.set(OBSERVED_KEY, sanitizeJsonValue(mapObj))
     } catch {
       // Ignore if storage:own is unavailable.
     }
@@ -407,7 +456,11 @@ function createWorkerExecutor(orca: OrcaWorkerApi): RestoreExecutor {
       if (!result.accepted) throw new Error(`Terminal ${terminalId} rejected the command`)
     },
     async createTerminal(params: { workspaceId: string; title?: string; command?: string }) {
-      const res = await orca.host.call('terminal.create', params)
+      const res = await orca.host.call('terminal.create', {
+        workspaceId: params.workspaceId,
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.command !== undefined ? { command: params.command } : {})
+      })
       return { terminalId: res.terminalId }
     },
     async resumeAgent(params: { workspaceId: string; agent: string; sessionId: string }) {
@@ -418,7 +471,12 @@ function createWorkerExecutor(orca: OrcaWorkerApi): RestoreExecutor {
       })
     },
     async createWorkspace(params: { projectId: string; name?: string; baseBranch?: string; open?: boolean }) {
-      const res = await orca.host.call('workspace.create', params)
+      const res = await orca.host.call('workspace.create', {
+        projectId: params.projectId,
+        ...(params.name !== undefined ? { name: params.name } : {}),
+        ...(params.baseBranch !== undefined ? { baseBranch: params.baseBranch } : {}),
+        ...(params.open !== undefined ? { open: params.open } : {})
+      })
       return { workspaceId: res.workspaceId }
     }
   }
@@ -604,12 +662,13 @@ async function computeStatus(
     status.focusedWorkspaceId = focusedWorkspaceId
   }
 
-  return status
+  return sanitizeJsonValue(status)
 }
 
 async function emitChanged(orca: OrcaWorkerApi, status: ReviveStatusResult): Promise<void> {
-  orca.panels.post('revive.changed', status)
-  await updateStatusBar(orca, status)
+  const safe = sanitizeJsonValue(status)
+  orca.panels.post('revive.changed', safe)
+  await updateStatusBar(orca, safe)
 }
 
 function createAutosave(orca: OrcaWorkerApi, runtime: RuntimeStateSnapshot | null, bootReady: () => boolean) {
@@ -753,10 +812,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.log('Windows shell startup unavailable. Check the Revive state directory.')
     }
   }
-  const initialRuntime = fixture ? null : await readRuntimeFromHost(orca).catch(() => null)
+  const initialRuntime = fixture
+    ? null
+    : await withTimeout(readRuntimeFromHost(orca), startupTimeouts.runtimeMs, null)
   autosave = fixture ? null : createAutosave(orca, initialRuntime, () => !bootPending && !powerShell?.busy)
   if (autosave) activeDisposables.push(autosave)
-  const initialStatus = await computeStatus(orca, undefined, initialRuntime).catch(() => null)
+  const initialStatus = await withTimeout(
+    computeStatus(orca, undefined, initialRuntime),
+    startupTimeouts.statusMs,
+    null
+  )
   if (initialStatus) {
     await updateStatusBar(orca, initialStatus)
   }
@@ -819,9 +884,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await recordObservedSession(orca, {
           terminalId: payload.terminalId,
           workspaceId: payload.workspaceListId ?? payload.workspaceId,
+          agent: null,
           sessionId: payload.sessionId ?? null,
           title: payload.title ?? null,
-          state: payload.state,
+          state: payload.state ?? null,
           updatedAt: payload.receivedAt
         })
       }
@@ -864,12 +930,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Panel request handlers.
   let changingWsl = false
   activeDisposables.push(
-    orca.panels.handle('revive.wsl.inspect', async input => {
+    handlePanelRequest(orca, 'revive.wsl.inspect', async input => {
       const fixture = await readFixture(orca)
       if (fixture) return fixture.wsl ?? { distros: [], connection: 'empty' as const, shells: [], message: 'No WSL2 fixture.' }
       return inspectWsl(resolvePaths(), input)
     }),
-    orca.panels.handle('revive.wsl.change', async input => {
+    handlePanelRequest(orca, 'revive.wsl.change', async input => {
       if (await readFixture(orca)) throw new Error('Guest profile changes are unavailable in panel checks.')
       if (process.platform !== 'win32') throw new Error('WSL2 setup requires Windows.')
       if (changingWsl) throw new Error('A WSL2 profile change is already in progress.')
@@ -880,7 +946,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   )
   activeDisposables.push(
-    orca.panels.handle('revive.doctor.share', async () => {
+    handlePanelRequest(orca, 'revive.doctor.share', async () => {
       const manifest = fileURLToPath(new URL('../orca-plugin.json', import.meta.url))
       const { version } = JSON.parse(readFileSync(manifest, 'utf8')) as { version: string }
       if (await readFixture(orca)) {
@@ -893,7 +959,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.doctor', async () => {
+    handlePanelRequest(orca, 'revive.doctor', async () => {
       const fixture = await readFixture(orca)
       if (fixture) {
         return {
@@ -906,7 +972,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.snapshots.page', async ({ cursor }) => {
+    handlePanelRequest(orca, 'revive.snapshots.page', async ({ cursor }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const start = fixture.status.snapshots.findIndex(s => s.id === cursor) + 1
@@ -918,7 +984,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.status', async (input) => {
+    handlePanelRequest(orca, 'revive.status', async (input) => {
       const status = await computeStatus(orca, input?.snapshotId)
       autosave?.configure(status.config)
       await updateStatusBar(orca, status)
@@ -927,7 +993,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.save', async () => {
+    handlePanelRequest(orca, 'revive.save', async () => {
       const fixture = await readFixture(orca)
       if (fixture) {
         if (fixture.status.recovery.pending) {
@@ -990,7 +1056,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.snapshot.diff', async ({ fromId, toId }) => {
+    handlePanelRequest(orca, 'revive.snapshot.diff', async ({ fromId, toId }) => {
       const fixture = await readFixture(orca)
       if (!fixture) return compareRetained(resolvePaths(), fromId, toId)
       const from = fixture.snapshots?.find((s) => s.id === fromId)
@@ -1001,7 +1067,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.snapshot.release', async ({ snapshotId }) => {
+    handlePanelRequest(orca, 'revive.snapshot.release', async ({ snapshotId }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         if (fixture.status.protection?.protectedId !== snapshotId) throw new Error('Protected snapshot changed.')
@@ -1014,7 +1080,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.snapshot.pin', async ({ snapshotId, pinned }) => {
+    handlePanelRequest(orca, 'revive.snapshot.pin', async ({ snapshotId, pinned }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const item = fixture.status.snapshots.find((s) => s.id === snapshotId)
@@ -1034,7 +1100,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.snapshot.delete', async ({ snapshotId }) => {
+    handlePanelRequest(orca, 'revive.snapshot.delete', async ({ snapshotId }) => {
       const trimmed = snapshotId.trim()
       if (!trimmed) {
         const err = new Error('Snapshot ID is required.') as Error & { code: string }
@@ -1088,7 +1154,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.preview', async (input) => {
+    handlePanelRequest(orca, 'revive.preview', async (input) => {
       const fixture = await readFixture(orca)
       const mode: RestoreMode = input?.mode ?? 'rehydrate'
       if (fixture) {
@@ -1113,7 +1179,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.stages.plan', async ({ snapshotId, stages }) => {
+    handlePanelRequest(orca, 'revive.stages.plan', async ({ snapshotId, stages }) => {
       if (await readFixture(orca)) {
         const status = await computeStatus(orca, snapshotId)
         if (status.latest?.id !== snapshotId || status.recovery.pending) throw new Error('Refresh recovery before planning.')
@@ -1135,7 +1201,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.restore', async ({ mode, snapshotId, worktreeFilter, paneKeys, expectedTargets }) => {
+    handlePanelRequest(orca, 'revive.restore', async ({ mode, snapshotId, worktreeFilter, paneKeys, expectedTargets }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         if (fixture.status.recovery.pending) {
@@ -1204,7 +1270,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.recovery.recheck', async (input) => {
+    handlePanelRequest(orca, 'revive.recovery.recheck', async (input) => {
       if (await readFixture(orca)) return { state: 'unverified' as const, reasonCode: 'fixture' }
       const { config } = await loadEffectiveConfig(orca)
       return recheckLaunch(resolvePaths(), input, config, () => readRuntimeFromHost(orca, true))
@@ -1212,7 +1278,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.recovery.ack', async ({ generation }) => {
+    handlePanelRequest(orca, 'revive.recovery.ack', async ({ generation }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         if (!fixture.status.recovery.pending || fixture.status.recovery.pending.generation !== generation) {
@@ -1235,7 +1301,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.space.save', async ({ name, worktreeId }) => {
+    handlePanelRequest(orca, 'revive.space.save', async ({ name, worktreeId }) => {
       const trimmed = name.trim()
       if (!trimmed) {
         const err = new Error('Space name is required.') as Error & { code: string }
@@ -1303,7 +1369,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.space.preview', async ({ name }) => {
+    handlePanelRequest(orca, 'revive.space.preview', async ({ name }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         return {
@@ -1331,13 +1397,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.space.open', async ({ name, targetWorktreeId, newWorktreeName, dryRun, expectedPlanId }) => {
+    handlePanelRequest(orca, 'revive.space.open', async ({ name, targetWorktreeId, newWorktreeName, dryRun, expectedPlanId }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const report: MigrationReport = {
           sourceWorktreeId: fixture.status.workspaces[0]?.id ?? 'ws-1',
-          targetWorktreeId,
-          targetName: newWorktreeName,
+          ...(targetWorktreeId !== undefined ? { targetWorktreeId } : {}),
+          ...(newWorktreeName !== undefined ? { targetName: newWorktreeName } : {}),
           newWorktree: Boolean(newWorktreeName),
           dryRun: Boolean(dryRun),
           rows: [
@@ -1387,7 +1453,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.space.delete', async ({ name }) => {
+    handlePanelRequest(orca, 'revive.space.delete', async ({ name }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const before = fixture.status.spaces.length
@@ -1405,15 +1471,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.clone.plan', async ({ paneHandles, sourceWorktreeId, targetWorktreeId, newWorktreeName }) => {
+    handlePanelRequest(orca, 'revive.clone.plan', async ({ paneHandles, sourceWorktreeId, targetWorktreeId, newWorktreeName }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         if (fixture.clonePlan) return cloneJson(fixture.clonePlan)
         const src = fixture.status.workspaces.find((w) => w.id === sourceWorktreeId) ?? fixture.status.workspaces[0]
         const report: MigrationReport = {
           sourceWorktreeId: src?.id ?? 'ws-1',
-          targetWorktreeId,
-          targetName: newWorktreeName,
+          ...(targetWorktreeId !== undefined ? { targetWorktreeId } : {}),
+          ...(newWorktreeName !== undefined ? { targetName: newWorktreeName } : {}),
           newWorktree: Boolean(newWorktreeName),
           dryRun: true,
           rows: [
@@ -1450,13 +1516,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.clone.apply', async ({ paneHandles, sourceWorktreeId, targetWorktreeId, newWorktreeName, expectedPlanId }) => {
+    handlePanelRequest(orca, 'revive.clone.apply', async ({ paneHandles, sourceWorktreeId, targetWorktreeId, newWorktreeName, expectedPlanId }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         const plan = fixture.clonePlan ?? {
           sourceWorktreeId: sourceWorktreeId ?? 'ws-1',
-          targetWorktreeId,
-          targetName: newWorktreeName,
+          ...(targetWorktreeId !== undefined ? { targetWorktreeId } : {}),
+          ...(newWorktreeName !== undefined ? { targetName: newWorktreeName } : {}),
           newWorktree: Boolean(newWorktreeName),
           dryRun: false,
           rows: [
@@ -1509,7 +1575,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.terminal.focus', async ({ terminalId }) => {
+    handlePanelRequest(orca, 'revive.terminal.focus', async ({ terminalId }) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         return { focused: true }
@@ -1519,7 +1585,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   activeDisposables.push(
-    orca.panels.handle('revive.install.setup', async (input) => {
+    handlePanelRequest(orca, 'revive.install.setup', async (input) => {
       const fixture = await readFixture(orca)
       if (fixture) {
         fixture.status.install = {

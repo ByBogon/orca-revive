@@ -309,7 +309,7 @@ export function previewRestore(params: {
         ...(pane.ptyId ? { ptyId: pane.ptyId } : {}),
         worktreeId: ws.worktreeId,
         workspaceName: ws.name,
-        tabTitle: pane.tabTitle,
+        ...(pane.tabTitle !== undefined ? { tabTitle: pane.tabTitle } : {}),
         cwd: pane.cwd,
         program,
         ...(pane.agent ? { agent: pane.agent.agent, sessionId: pane.agent.sessionId } : {}),
@@ -474,7 +474,9 @@ export async function runRestore(params: {
         status = res.started ? 'created' : 'skipped'
       } else {
         const created = await params.executor.createTerminal({
-          workspaceId: row.worktreeId, title: row.tabTitle, command
+          workspaceId: row.worktreeId,
+          ...(row.tabTitle !== undefined ? { title: row.tabTitle } : {}),
+          command
         })
         handle = created.terminalId
         status = 'created'
@@ -487,8 +489,14 @@ export async function runRestore(params: {
         verification: status === 'skipped' ? undefined : 'unverified'
       })
       outcomes.push({
-        targetKey: row.key, handle, ptyId: row.targetPtyId, worktreeId: row.worktreeId,
-        command, status, detail, updatedAt
+        targetKey: row.key,
+        ...(handle !== undefined ? { handle } : {}),
+        ...(row.targetPtyId !== undefined ? { ptyId: row.targetPtyId } : {}),
+        worktreeId: row.worktreeId,
+        command,
+        status,
+        detail,
+        updatedAt
       })
       if (status === 'skipped') skipped += 1
     } catch (err) {
@@ -814,11 +822,12 @@ function planCopy(params: CopyOptions, source: CopySource) {
     host: target?.hostId, targetBranch: target?.branch, boot: params.runtime.daemonGenerationId ?? params.runtime.runtimeId,
     name: params.newWorktreeName
   })).digest('hex')
+  const targetName = target?.name ?? params.newWorktreeName
   const report: MigrationReport = {
     planId,
     sourceWorktreeId: ws.worktreeId,
-    targetWorktreeId: target?.id,
-    targetName: target?.name ?? params.newWorktreeName,
+    ...(target?.id !== undefined ? { targetWorktreeId: target.id } : {}),
+    ...(targetName !== undefined ? { targetName } : {}),
     newWorktree: !target,
     dryRun: true,
     rows: [row],
@@ -888,9 +897,14 @@ async function copyTerminals(
       }
     }
     if (terminalId === undefined) {
+      const leafTitle = title ?? pane.tabTitle ?? pane.title
       const result = split && executor.splitTerminal
-        ? await executor.splitTerminal({ ...split, command })
-        : await executor.createTerminal({ workspaceId, title: title ?? pane.tabTitle ?? pane.title, command })
+        ? await executor.splitTerminal({ ...split, ...(command !== undefined ? { command } : {}) })
+        : await executor.createTerminal({
+            workspaceId,
+            ...(leafTitle !== undefined ? { title: leafTitle } : {}),
+            ...(command !== undefined ? { command } : {})
+          })
       terminalId = result.terminalId
     }
     if (!terminalId || sourceHandles.has(terminalId)) throw new Error('Expected a new destination terminal')
@@ -947,7 +961,10 @@ async function applyCopy(params: CopyExecution, source: CopySource, dryRun = fal
     let targetPath = target?.path ?? ''
     if (!targetId) {
       const created = await executor.createWorkspace!({
-        projectId: projectId!, name: targetName, baseBranch: ws.branch ?? undefined, open: false
+        projectId: projectId!,
+        name: targetName,
+        ...(ws.branch ? { baseBranch: ws.branch } : {}),
+        open: false
       })
       targetId = created.workspaceId
       if (!targetId) throw new Error('Host did not return a workspace ID')

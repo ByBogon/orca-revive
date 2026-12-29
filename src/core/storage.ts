@@ -580,13 +580,13 @@ export function beginMutation(
     state: 'in_progress',
     startedAt: now,
     runtimeId,
-    snapshotId,
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
     targets: targets.map((t) => ({
       targetKey: t.targetKey,
-      handle: t.handle,
-      ptyId: t.ptyId,
+      ...(t.handle !== undefined ? { handle: t.handle } : {}),
+      ...(t.ptyId !== undefined ? { ptyId: t.ptyId } : {}),
       worktreeId: t.worktreeId,
-      command: t.command,
+      ...(t.command !== undefined ? { command: t.command } : {}),
       status: 'planned',
       updatedAt: now
     }))
@@ -623,7 +623,8 @@ export function recordTargetProgress(
   const target = journal.pending.targets.find((item) => item.targetKey === targetKey)
   if (!target) throw new Error('Recovery target missing')
   target.status = status
-  target.detail = detail
+  if (detail !== undefined) target.detail = detail
+  else delete target.detail
   if (progress.verification) target.verification = progress.verification
   if (progress.createdHandle) {
     target.handle = progress.createdHandle
@@ -641,8 +642,12 @@ export function recordTargetProgress(
   }
   if (progress.launchKey && target.handle && progress.verification) {
     rememberLaunch(journal, journal.pending.runtimeId, progress.launchKey, {
-      snapshotId: journal.pending.snapshotId, paneKey: target.targetKey,
-      state: progress.verification, handle: target.handle, ptyId: target.ptyId, updatedAt: target.updatedAt
+      ...(journal.pending.snapshotId !== undefined ? { snapshotId: journal.pending.snapshotId } : {}),
+      paneKey: target.targetKey,
+      state: progress.verification,
+      handle: target.handle,
+      ...(target.ptyId !== undefined ? { ptyId: target.ptyId } : {}),
+      updatedAt: target.updatedAt
     })
   }
   if (status === 'failed') {
@@ -736,7 +741,12 @@ export function markBootPaneClaimed(
     panes[launchKey] = decision
     if (decision === 'queued' || decision === 'unverified') {
       rememberLaunch(journal, runtimeId, launchKey, {
-        state: decision, snapshotId, paneKey: savedKey, handle: paneKey, ptyId, updatedAt: new Date().toISOString()
+        state: decision,
+        ...(snapshotId !== undefined ? { snapshotId } : {}),
+        ...(savedKey !== undefined ? { paneKey: savedKey } : {}),
+        handle: paneKey,
+        ...(ptyId !== undefined ? { ptyId } : {}),
+        updatedAt: new Date().toISOString()
       })
     }
   }

@@ -334,11 +334,12 @@ export function analyzeProcessTree(
     const foregroundStartedAtMs =
       foregroundPid !== undefined ? options.startTimes?.get(foregroundPid) : undefined
 
+    const worktreeId = envHints.ORCA_WORKTREE_ID ?? envHints.ORCA_WORKSPACE_ID
     results.push({
-      handle: envHints.ORCA_TERMINAL_HANDLE,
-      paneKey: envHints.ORCA_PANE_KEY,
-      ptyId: envHints.ORCA_PTY_ID,
-      worktreeId: envHints.ORCA_WORKTREE_ID ?? envHints.ORCA_WORKSPACE_ID,
+      ...(envHints.ORCA_TERMINAL_HANDLE !== undefined ? { handle: envHints.ORCA_TERMINAL_HANDLE } : {}),
+      ...(envHints.ORCA_PANE_KEY !== undefined ? { paneKey: envHints.ORCA_PANE_KEY } : {}),
+      ...(envHints.ORCA_PTY_ID !== undefined ? { ptyId: envHints.ORCA_PTY_ID } : {}),
+      ...(worktreeId !== undefined ? { worktreeId } : {}),
       tty: shell.tty,
       shellPid: shell.pid,
       shellPgid: shell.pgid,
@@ -715,19 +716,20 @@ export function buildSnapshotFromInputs(input: CaptureSnapshotInput): ReviveSnap
         : !finalAgent && previous && !previous.agent && command && command === previous.command && cwd === previous.cwd &&
           (previous.autoRestoreBlocked || input.acknowledgedPreviousKeys?.has(`${previous.worktreeId}::${previous.handle}`))
 
+      const tabId = term.tabId ?? layoutInfo?.tabId
       panes.push({
         handle: term.handle,
-        ptyId: term.ptyId,
-        incarnationId: term.incarnationId,
+        ...(term.ptyId !== undefined ? { ptyId: term.ptyId } : {}),
+        ...(term.incarnationId !== undefined ? { incarnationId: term.incarnationId } : {}),
         worktreeId: term.worktreeId,
         worktreePath: term.worktreePath || meta?.path || cwd,
         workspaceName: meta?.name ?? basename(term.worktreePath || cwd),
         branch: term.branch ?? meta?.branch ?? null,
-        tabId: term.tabId ?? layoutInfo?.tabId,
-        tabTitle: layoutInfo?.tabTitle,
-        leafId: term.leafId,
+        ...(tabId !== undefined ? { tabId } : {}),
+        ...(layoutInfo?.tabTitle !== undefined ? { tabTitle: layoutInfo.tabTitle } : {}),
+        ...(term.leafId !== undefined ? { leafId: term.leafId } : {}),
         paneIndex: layoutInfo?.paneIndex ?? i,
-        title: term.title,
+        ...(term.title !== undefined ? { title: term.title } : {}),
         cwd,
         isIdleShell: finalIsIdle,
         ...(wsl ? { wsl } : {}),

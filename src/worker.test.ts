@@ -2,9 +2,11 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { deserialize, serialize } from 'node:v8'
 import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { performSave } from './core/engine'
+import { findNonJsonPaths } from './core/json'
 import { resolvePaths } from './core/paths'
 import { listSnapshots, loadJournal, loadObservedSessions, saveNamedSpace, savePaneHookRecord } from './core/storage'
 import { DEFAULT_CONFIG } from './core/toml'
@@ -1339,4 +1341,304 @@ test('a stalled worker capture cannot overtake an explicit empty save with reten
     assert.equal(worker.posts.filter(p => p.event === 'revive.changed').length, 0)
     await waitFor(() => worker.logs.some(line => String(line).includes('Incomplete terminal list')), () => JSON.stringify(worker.logs), 4000)
   } finally { clearTimeout(watchdog); release(); await worker.deactivate() }
+})
+
+function assertStrictV8Json(label: string, value: unknown): void {
+  const cloned = deserialize(serialize(value))
+  const paths = findNonJsonPaths(cloned)
+  assert.deepEqual(paths, [], `${label} contained non-JSON fields: ${paths.join(', ')}`)
+}
+
+test('non-fixture worker responses, posts, and storage stay strictly JSON without optional terminal metadata', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-json-'))
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  const wsPath = join(root, 'repo-main')
+  const mockOrca = join(root, 'mock-orca-bare.sh')
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+  mkdirSync(configDir, { recursive: true })
+  mkdirSync(wsPath, { recursive: true })
+  writeFileSync(
+    join(configDir, 'config.toml'),
+    [
+      'restore_commands = true',
+      'allowed_programs = ["npm"]',
+      'timeout_ms = 50',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+
+  const writeMockOrca = (terminalsJson: string) => {
+    writeFileSync(
+      mockOrca,
+      `#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"runtime":{"id":"rt-json-test"}}}'
+elif [ "$1" = "terminal" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"terminals":${terminalsJson}}}'
+elif [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"agents":[]}}'
+elif [ "$1" = "worktree" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '{"ok":true,"result":{"worktrees":[{"id":"repo::main","displayName":"main","path":"${wsPath}","branch":"refs/heads/main","repoId":"repo"}]}}'
+else
+  printf '%s\\n' '{"ok":true,"result":{"terminal":{"handle":"term_split_bare"}}}'
+fi
+`,
+      'utf8'
+    )
+    chmodSync(mockOrca, 0o755)
+  }
+
+  let terminals: Array<{ id: string; title?: string }> = [{ id: 'term_bare_1' }]
+  writeMockOrca('[{"handle":"term_bare_1","worktreeId":"repo::main","worktreePath":"' + wsPath + '","branch":"refs/heads/main"}]')
+
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = mockOrca
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'repo::main',
+            name: 'main',
+            path: wsPath,
+            branch: 'refs/heads/main',
+            projectId: 'repo',
+            project: 'demo',
+            kind: 'worktree',
+            hostId: 'local',
+            status: { state: 'inactive', unread: false, terminalCount: 1, lastActivityAt: null }
+          }
+        ],
+        truncated: false
+      },
+      'terminal.list': () => ({ terminals, truncated: false }),
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 'term_bare_1',
+            state: 'done',
+            stateStartedAt: 1798290001000
+          }
+        ]
+      },
+      'agent.listSessions': { sessions: [], truncated: false },
+      'terminal.sendText': { accepted: true },
+      'terminal.create': () => {
+        terminals = [{ id: 'term_created_2' }]
+        writeMockOrca('[{"handle":"term_created_2","worktreeId":"repo::main","worktreePath":"' + wsPath + '","branch":"refs/heads/main"}]')
+        return { terminalId: 'term_created_2' }
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const paths = resolvePaths()
+    savePaneHookRecord(paths, {
+      handle: 'term_bare_1',
+      worktreeId: 'repo::main',
+      cwd: wsPath,
+      state: 'running',
+      executable: 'npm',
+      argv: ['npm', 'test'],
+      command: 'npm test',
+      updatedAt: new Date().toISOString()
+    })
+
+    const saved1 = await worker.request('revive.save')
+    assertStrictV8Json('revive.save', saved1)
+    assert.equal('tabTitle' in saved1.status.panes[0], false)
+
+    savePaneHookRecord(paths, {
+      handle: 'term_bare_1',
+      worktreeId: 'repo::main',
+      cwd: wsPath,
+      state: 'idle',
+      updatedAt: new Date(Date.now() + 1000).toISOString()
+    })
+
+    const status = await worker.request('revive.status')
+    assertStrictV8Json('revive.status', status)
+    assert.equal('tabTitle' in status.panes[0], false)
+
+    const preview = await worker.request('revive.preview', { snapshotId: saved1.snapshotId })
+    assertStrictV8Json('revive.preview', preview)
+    assert.equal('tabTitle' in preview.rows[0], false)
+
+    const row = preview.rows[0]
+    const stagePlan = await worker.request('revive.stages.plan', {
+      snapshotId: saved1.snapshotId,
+      stages: [{ id: 's1', paneKeys: [row.key], mode: 'rehydrate' }]
+    })
+    assertStrictV8Json('revive.stages.plan', stagePlan)
+
+    const rehydrated = await worker.request('revive.restore', {
+      mode: 'rehydrate',
+      snapshotId: saved1.snapshotId,
+      paneKeys: [row.key],
+      expectedTargets: [row]
+    })
+    assertStrictV8Json('revive.restore (rehydrate)', rehydrated)
+    const observedAt = rehydrated.status.panes[0].observedAt
+    assert.ok(observedAt)
+
+    const rechecked = await worker.request('revive.recovery.recheck', {
+      snapshotId: saved1.snapshotId,
+      paneKey: row.key,
+      observedAt
+    })
+    assertStrictV8Json('revive.recovery.recheck', rechecked)
+
+    // Remove the live terminal so missing-tab restore executes terminal.create.
+    terminals = []
+    writeMockOrca('[]')
+    const missingPreview = await worker.request('revive.preview', {
+      snapshotId: saved1.snapshotId,
+      mode: 'restore',
+      paneKeys: [row.key]
+    })
+    assertStrictV8Json('revive.preview (restore)', missingPreview)
+    const restoredMissing = await worker.request('revive.restore', {
+      mode: 'restore',
+      snapshotId: saved1.snapshotId,
+      paneKeys: [row.key],
+      expectedTargets: missingPreview.rows
+    })
+    assertStrictV8Json('revive.restore (restore)', restoredMissing)
+
+    const pinned = await worker.request('revive.snapshot.pin', { snapshotId: saved1.snapshotId, pinned: true })
+    assertStrictV8Json('revive.snapshot.pin', pinned)
+
+    const saved2 = await worker.request('revive.save')
+    assertStrictV8Json('revive.save (second)', saved2)
+
+    const diff = await worker.request('revive.snapshot.diff', { fromId: saved1.snapshotId, toId: saved2.snapshotId })
+    assertStrictV8Json('revive.snapshot.diff', diff)
+
+    const spaceSaved = await worker.request('revive.space.save', { name: 'bare-space', worktreeId: 'repo::main' })
+    assertStrictV8Json('revive.space.save', spaceSaved)
+
+    const spacePreview = await worker.request('revive.space.preview', { name: 'bare-space' })
+    assertStrictV8Json('revive.space.preview', spacePreview)
+
+    const spaceOpened = await worker.request('revive.space.open', {
+      name: 'bare-space',
+      targetWorktreeId: 'repo::main',
+      dryRun: true
+    })
+    assertStrictV8Json('revive.space.open', spaceOpened)
+
+    const spaceDeleted = await worker.request('revive.space.delete', { name: 'bare-space' })
+    assertStrictV8Json('revive.space.delete', spaceDeleted)
+
+    const clonePlan = await worker.request('revive.clone.plan', {
+      sourceWorktreeId: 'repo::main',
+      newWorktreeName: 'bare-copy'
+    })
+    assertStrictV8Json('revive.clone.plan', clonePlan)
+
+    const doctor = await worker.request('revive.doctor')
+    assertStrictV8Json('revive.doctor', doctor)
+
+    const doctorShare = await worker.request('revive.doctor.share')
+    assertStrictV8Json('revive.doctor.share', doctorShare)
+
+    const wsl = await worker.request('revive.wsl.inspect', {})
+    assertStrictV8Json('revive.wsl.inspect', wsl)
+
+    const deleted = await worker.request('revive.snapshot.delete', { snapshotId: saved2.snapshotId })
+    assertStrictV8Json('revive.snapshot.delete', deleted)
+
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'repo::main',
+      paneKey: 'tab-1:pane-1',
+      terminalId: 'term_created_2',
+      state: 'working',
+      receivedAt: 1798290009000
+    })
+
+    for (const post of worker.posts) {
+      assertStrictV8Json(`post:${post.event}`, post.payload)
+    }
+    assertStrictV8Json('storage.observed_sessions', host.data().storage.observed_sessions)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('worker finishes activation promptly when host startup calls stall', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-revive-timeout-'))
+  const configDir = join(root, 'config')
+  const stateDir = join(root, 'state')
+  const prevConfigDir = process.env.ORCA_REVIVE_CONFIG_DIR
+  const prevStateDir = process.env.ORCA_REVIVE_STATE_DIR
+  const prevOrcaBin = process.env.ORCA_BIN
+  const savedTimeouts = { ...main.startupTimeouts }
+  mkdirSync(configDir, { recursive: true })
+  process.env.ORCA_REVIVE_CONFIG_DIR = configDir
+  process.env.ORCA_REVIVE_STATE_DIR = stateDir
+  process.env.ORCA_BIN = createFastMockOrcaBin(root)
+  main.startupTimeouts.runtimeMs = 40
+  main.startupTimeouts.statusMs = 40
+  main.startupTimeouts.focusMs = 40
+
+  let stalled = true
+  let releaseGate!: () => void
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+  const watchdog = setTimeout(() => releaseGate(), 5000)
+
+  const host = mockHost({
+    results: {
+      'workspace.list': async () => {
+        if (stalled) await gate
+        return { workspaces: [], truncated: false }
+      },
+      'workspace.readContext': async () => {
+        if (stalled) await gate
+        return null
+      },
+      'agents.list': { agents: [] },
+      'agent.listSessions': { sessions: [], truncated: false }
+    }
+  })
+
+  const start = Date.now()
+  const worker = await mountWorker(main, { host })
+  const elapsedMs = Date.now() - start
+  try {
+    assert.ok(elapsedMs < 1500, `expected bounded startup, took ${elapsedMs}ms`)
+    stalled = false
+    releaseGate()
+    const status = await worker.request('revive.status')
+    assertStrictV8Json('revive.status (post-stall)', status)
+    const cmdOut = await worker.command('revive.inspectStatus')
+    assert.match(String(cmdOut), /No snapshot saved yet/)
+  } finally {
+    clearTimeout(watchdog)
+    stalled = false
+    releaseGate()
+    Object.assign(main.startupTimeouts, savedTimeouts)
+    await worker.deactivate()
+    if (prevConfigDir === undefined) delete process.env.ORCA_REVIVE_CONFIG_DIR
+    else process.env.ORCA_REVIVE_CONFIG_DIR = prevConfigDir
+    if (prevStateDir === undefined) delete process.env.ORCA_REVIVE_STATE_DIR
+    else process.env.ORCA_REVIVE_STATE_DIR = prevStateDir
+    if (prevOrcaBin === undefined) delete process.env.ORCA_BIN
+    else process.env.ORCA_BIN = prevOrcaBin
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -168,3 +168,8 @@ declare module 'node:readline/promises' {
     output: NodeJS.WritableStream
   }): Interface
 }
+
+declare module 'node:v8' {
+  export function serialize(value: unknown): Uint8Array
+  export function deserialize(buffer: Uint8Array): unknown
+}
